@@ -388,3 +388,106 @@ def duration_severity(ms) -> str:
     if v > 1000:
         return 'warn'
     return 'normal'
+
+
+def _clip_card_block(text: str, max_chars: int) -> str:
+    s = str(text or '').strip()
+    if not s:
+        return '（无）'
+    if len(s) <= max_chars:
+        return s
+    return s[:max_chars] + f'\n…（已截断，完整共 {len(s)} 字符）'
+
+
+def build_bug_repro_card(rec: dict | None, *, max_body_chars: int = 1800) -> dict[str, str]:
+    """生成已自动脱敏的接口缺陷复现证据卡（供直接粘贴给开发）及随手记单行摘要。"""
+    import datetime as _dt
+    from tools.browser_debug import mask_sensitive_value, mask_url_query
+    from tools.sql_guard import redact_error
+
+    item = dict(rec or {})
+    method = str(item.get('method') or 'GET').upper()
+    raw_url = str(item.get('url') or '')
+    safe_url = mask_url_query(raw_url, False) or host_path_display(item)
+    status = item.get('status')
+    status_str = str(status) if status is not None and status != '' else 'ERR'
+    dur = item.get('duration_ms')
+    dur_str = f'{dur} ms' if dur is not None and dur != '' else '—'
+    failure = str(item.get('failure') or '').strip()
+    started = item.get('started_at')
+    try:
+        ts_str = _dt.datetime.fromtimestamp(float(started)).strftime('%Y-%m-%d %H:%M:%S') if started else ''
+    except Exception:
+        ts_str = ''
+
+    # 提取关键诊断请求头（强制脱敏 Authorization / Cookie / Token / Secret）
+    req_headers = item.get('request_headers') or {}
+    keep_header_keys = {
+        'content-type', 'accept', 'x-trace-id', 'traceid', 'trace-id', 'x-request-id',
+        'request-id', 'x-b3-traceid', 'authorization', 'cookie', 'token', 'x-auth-token',
+    }
+    header_lines: list[str] = []
+    trace_hint = ''
+    for k, v in req_headers.items():
+        kl = str(k or '').strip().lower()
+        masked_v = mask_sensitive_value(str(k), str(v), False)
+        if kl in ('x-trace-id', 'traceid', 'trace-id', 'x-request-id', 'request-id', 'x-b3-traceid') and str(v or '').strip():
+            trace_hint = f'{k}={masked_v}'
+        if kl in keep_header_keys:
+            header_lines.append(f'{k}: {masked_v}')
+
+    req_body = str(item.get('request_body') or '')
+    resp_body = str(item.get('response_body') or '')
+    try:
+        from tools.iface_request_test import plaintext_bodies
+        decrypted = plaintext_bodies(item)
+        req_body = str(decrypted.get('request_body') or req_body)
+        resp_body = str(decrypted.get('response_body') or resp_body)
+    except Exception:
+        pass
+
+    _, pretty_req, _ = pretty_body(req_body)
+    _, pretty_resp, _ = pretty_body(resp_body)
+    safe_req = redact_error(pretty_req or req_body)
+    safe_resp = redact_error(pretty_resp or resp_body)
+
+    # 提取响应中的简短报错摘要供单行随手记使用
+    err_brief = failure
+    if not err_brief and resp_body.strip():
+        try:
+            parsed_resp = json.loads(resp_body)
+            if isinstance(parsed_resp, dict):
+                for err_k in ('message', 'msg', 'errorMsg', 'errMsg', 'error', 'detail'):
+                    val = parsed_resp.get(err_k)
+                    if val and isinstance(val, (str, int, float)):
+                        err_brief = redact_error(str(val)).strip()
+                        break
+        except Exception:
+            pass
+    if not err_brief and safe_resp.strip():
+        first_ln = next((ln.strip() for ln in safe_resp.splitlines() if ln.strip()), '')
+        err_brief = first_ln[:60]
+
+    short_path = url_path_display(item).split('?', 1)[0]
+    card_lines = [
+        f'### 【接口异常复现卡】{method} {short_path} → {status_str} ({dur_str})',
+        f'- **请求地址**：`{method} {safe_url}`',
+        f'- **状态 / 耗时**：`{status_str}` · `{dur_str}`' + (f' · 时间 `{ts_str}`' if ts_str else ''),
+    ]
+    if trace_hint:
+        card_lines.append(f'- **链路标识**：`{trace_hint}`')
+    if failure:
+        card_lines.append(f'- **网络/连接异常**：`{redact_error(failure)}`')
+    if header_lines:
+        card_lines.extend(['', '**关键请求头（敏感凭证已脱敏）**', '```http', *header_lines, '```'])
+    if safe_req.strip():
+        card_lines.extend(['', '**请求入参（Request Body）**', '```json', _clip_card_block(safe_req, max_body_chars), '```'])
+    card_lines.extend(['', '**响应结果（Response Body）**', '```json', _clip_card_block(safe_resp, max_body_chars), '```'])
+
+    card_md = '\n'.join(card_lines).strip() + '\n'
+    brief_tail = f' — {err_brief[:48]}' if err_brief else ''
+    jot_line = f'接口异常：{method} {short_path} 返回 {status_str}（{dur_str}）{brief_tail}'
+    return {
+        'card_markdown': card_md,
+        'jot_line': jot_line,
+    }

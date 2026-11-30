@@ -76,6 +76,7 @@ AI_LOCAL_FILE = os.path.join(CONFIG_DIR, 'ai_local.json')
 SCHEMA_SNAPSHOT_DIR = os.path.join(CONFIG_DIR, 'schema_snapshots')
 MODEL_CHAT_DIR = os.path.join(CONFIG_DIR, 'model_chat')
 SQL_DRAFTS_DIR = os.path.join(CONFIG_DIR, 'sql_drafts')
+SQL_QUICK_CARDS_FILE = os.path.join(CONFIG_DIR, 'sql_quick_cards.json')
 # PTools Harness：用户技能/项目包（不打进 EXE）；内置约定在 resources/harness/
 HARNESS_DIR = os.path.join(CONFIG_DIR, 'harness')
 HARNESS_SKILLS_DIR = os.path.join(HARNESS_DIR, 'skills')

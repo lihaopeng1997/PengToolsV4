@@ -86,15 +86,15 @@ def describe_agent_status(jar: str = '', java_bin: str = '') -> str:
     jar = jar or saved_jar or suggested_agent_jar()
     java_bin = java_bin or saved_java
     if not jar:
-        return '未导入 OceanBase Java Agent。可在设置中选择 dbx-agent-oceanbase-oracle 的 JAR。'
+        return '当前数据中心与只读 AI 固定使用 Windows ODBC 驱动连接 OceanBase（Java Agent JAR 为预留实验项，无需导入）。'
     if not os.path.isfile(jar):
-        return f'找不到 JAR：{jar}'
+        return f'预留 JAR 路径不存在：{jar}（当前实际连接固定走下方 Windows ODBC 驱动）。'
     major = java_major(java_bin)
     if major is None:
-        return '找不到 Java。请在设置中选择 Java 21 或更高版本的 java.exe。'
+        return f'已记录预留 JAR：{os.path.basename(jar)}（未检测到 Java 21+；当前实际连接固定走下方 Windows ODBC 驱动）。'
     if major < 21:
-        return f'当前 Java 是 {major}，这个 JAR 需要 Java 21 或更高版本。'
-    return f'将使用 Java Agent（Java {major}）：{os.path.basename(jar)}'
+        return f'已记录预留 JAR：{os.path.basename(jar)}（当前 Java {major} < 21；当前实际连接固定走下方 Windows ODBC 驱动）。'
+    return f'已记录预留 JAR（Java {major} · {os.path.basename(jar)}）；当前数据中心与只读 AI 默认仍走下方 Windows ODBC 驱动。'
 
 
 class OceanBaseAgentConnection:

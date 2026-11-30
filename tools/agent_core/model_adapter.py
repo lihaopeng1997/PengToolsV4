@@ -59,6 +59,10 @@ class ModelProtocolError(ModelAdapterError):
     """The gateway returned a response that cannot safely be interpreted."""
 
 
+class MalformedToolCallError(ModelProtocolError):
+    """A streamed tool call had truncated or invalid JSON arguments."""
+
+
 class ModelTransportError(ModelAdapterError):
     """A network/transport failure, retaining only a safe status code."""
 
@@ -105,6 +109,35 @@ class _DeadlineReached(Exception):
 
 
 _PUMP_DONE = object()
+_TOOLS_FALLBACK_CACHE_LOCK = threading.Lock()
+_TOOLS_FALLBACK_MODEL_KEYS: set[str] = set()
+
+
+def _tools_fallback_cache_key(config: Mapping[str, Any]) -> str:
+    cfg_id = str(config.get("id") or "").strip()
+    base_url = str(config.get("base_url") or "").strip().rstrip("/").lower()
+    model = str(config.get("model") or "").strip()
+    if not model and not cfg_id:
+        return ""
+    return f"{cfg_id}|{base_url}|{model}"
+
+
+def _is_tools_fallback_cached(config: Mapping[str, Any]) -> bool:
+    key = _tools_fallback_cache_key(config)
+    if not key:
+        return False
+    with _TOOLS_FALLBACK_CACHE_LOCK:
+        return key in _TOOLS_FALLBACK_MODEL_KEYS
+
+
+def _mark_tools_fallback_cached(config: Mapping[str, Any]) -> None:
+    key = _tools_fallback_cache_key(config)
+    if not key:
+        return
+    with _TOOLS_FALLBACK_CACHE_LOCK:
+        if len(_TOOLS_FALLBACK_MODEL_KEYS) >= 256:
+            _TOOLS_FALLBACK_MODEL_KEYS.clear()
+        _TOOLS_FALLBACK_MODEL_KEYS.add(key)
 
 
 def _finite_float(value: Any, *, default: float, minimum: float, maximum: float) -> float:
@@ -476,7 +509,11 @@ def _strict_response_format(config: Mapping[str, Any]) -> dict[str, Any]:
     return {"type": kind} if kind in {"json_object", "json_schema"} else {"type": "json_object"}
 
 
-def _messages_without_native_tool_roles(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _messages_without_native_tool_roles(
+    messages: list[dict[str, Any]],
+    *,
+    merge_assistant_turns: bool = False,
+) -> list[dict[str, Any]]:
     """Encode completed native tool exchanges as ordinary text-protocol chat.
 
     Strict-JSON and text-only gateways cannot be assumed to accept OpenAI's
@@ -546,16 +583,21 @@ def _messages_without_native_tool_roles(messages: list[dict[str, Any]]) -> list[
             raise ModelProtocolError("incomplete native tool exchange in conversation history")
 
         visible_text = str(message.get("content") or "")
-        if visible_text:
-            result.append({"role": "assistant", "content": visible_text})
-        result.append({
-            "role": "assistant",
-            "content": json.dumps(
-                {"tool_calls": normalized_calls, "final_answer": ""},
-                ensure_ascii=False,
-                separators=(",", ":"),
-            ),
-        })
+        envelope_json = json.dumps(
+            {"tool_calls": normalized_calls, "final_answer": ""},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        if merge_assistant_turns:
+            combined_content = f"{visible_text}\n{envelope_json}".strip() if visible_text else envelope_json
+            result.append({"role": "assistant", "content": combined_content})
+        else:
+            if visible_text:
+                result.append({"role": "assistant", "content": visible_text})
+            result.append({
+                "role": "assistant",
+                "content": envelope_json,
+            })
         result.append({
             "role": "user",
             "content": json.dumps(
@@ -899,20 +941,41 @@ class ModelAdapter:
         messages = [dict(message) for message in request.messages]
         capability = self.effective_capability
         provider = self._provider()
-        if capability is not AgentModelCapability.NATIVE_TOOLS:
-            messages = _messages_without_native_tool_roles(messages)
+        runtime_fallback = bool(
+            getattr(self, "_runtime_tools_fallback", False)
+            or _is_tools_fallback_cached(self.config)
+        )
+        if runtime_fallback:
+            self._runtime_tools_fallback = True
+        if capability is not AgentModelCapability.NATIVE_TOOLS or runtime_fallback:
+            messages = _messages_without_native_tool_roles(
+                messages,
+                merge_assistant_turns=bool(runtime_fallback and not self.strict_tool_envelope),
+            )
         elif provider == "deepseek":
             messages = self._deepseek_request_messages(messages, request)
         # Store ids/timestamps and future host metadata stay local. Only fields
         # in the OpenAI chat message shape cross the model boundary; native
         # tool-call contents themselves remain unchanged.
         allowed_message_fields = {"role", "content", "name", "tool_calls", "tool_call_id"}
-        if provider == "deepseek" and capability is AgentModelCapability.NATIVE_TOOLS:
+        if provider == "deepseek" and capability is AgentModelCapability.NATIVE_TOOLS and not runtime_fallback:
             allowed_message_fields.add("reasoning_content")
-        messages = [
-            {key: value for key, value in message.items() if key in allowed_message_fields}
-            for message in messages
-        ]
+        sanitized_messages: list[dict[str, Any]] = []
+        for message in messages:
+            msg_role = str(message.get("role") or "").strip().lower()
+            wire_msg: dict[str, Any] = {}
+            for key, value in message.items():
+                if key not in allowed_message_fields:
+                    continue
+                if key == "tool_call_id" and (msg_role != "tool" or not str(value or "").strip()):
+                    continue
+                if key == "tool_calls" and (msg_role != "assistant" or not value):
+                    continue
+                if key == "name" and not str(value or "").strip():
+                    continue
+                wire_msg[key] = value
+            sanitized_messages.append(wire_msg)
+        messages = sanitized_messages
         system_prompt = str(request.system_prompt or "")
         if system_prompt:
             already_system = bool(messages) and messages[0].get("role") == "system"
@@ -923,11 +986,11 @@ class ModelAdapter:
             "messages": messages,
             "stream": True,
         }
-        if provider == "deepseek":
+        if provider == "deepseek" and not runtime_fallback:
             body["thinking"] = {"type": "enabled"}
-        if capability is AgentModelCapability.NATIVE_TOOLS and request.tools and not getattr(self, "_runtime_tools_fallback", False):
+        if capability is AgentModelCapability.NATIVE_TOOLS and request.tools and not runtime_fallback:
             body["tools"] = [dict(tool) for tool in request.tools]
-        elif capability is AgentModelCapability.NATIVE_TOOLS and request.tools and getattr(self, "_runtime_tools_fallback", False):
+        elif capability is AgentModelCapability.NATIVE_TOOLS and request.tools and runtime_fallback:
             # Runtime HTTP 400/422 fallback: omit native `tools` field and inject a concise
             # text-protocol reminder so the outer text-tool-call recovery adapter can proceed.
             from tools.agent_core.text_protocol import build_text_tool_instruction
@@ -1382,7 +1445,9 @@ class ModelAdapter:
                 ToolCall(call_id=str(item["call_id"]), name=str(item["name"]), arguments=item["arguments"])
                 for item in raw_calls
             )
-        except (ToolArgumentsError, StreamingError, ValueError) as exc:
+        except ToolArgumentsError as exc:
+            raise MalformedToolCallError(str(exc)) from exc
+        except (StreamingError, ValueError) as exc:
             raise ModelProtocolError(str(exc)) from exc
         if calls and self.effective_capability is not AgentModelCapability.NATIVE_TOOLS:
             # A gateway must not be able to turn an omitted or strict request
@@ -1527,6 +1592,7 @@ class ModelAdapter:
                     and time.monotonic() < deadline
                 ):
                     self._runtime_tools_fallback = True
+                    _mark_tools_fallback_cached(self.config)
                     log_agent_event(
                         'model_tools_fallback',
                         run_id=request.context.run_id,
@@ -1548,9 +1614,26 @@ class ModelAdapter:
                     raise error
                 raise ModelTransportError("model transport failed", status_code=_status_code(error)) from error
             except (SSEProtocolError, ToolArgumentsError, StreamingLimitError) as exc:
+                if (
+                    isinstance(exc, SSEProtocolError)
+                    and not getattr(self, "_runtime_tools_fallback", False)
+                    and self.effective_capability is AgentModelCapability.NATIVE_TOOLS
+                    and request.tools
+                    and time.monotonic() < deadline
+                    and any(
+                        token in str(exc).lower()
+                        for token in ("tool", "function", "parser", "schema", "unsupported", "not support", "extra_forbidden")
+                    )
+                ):
+                    self._runtime_tools_fallback = True
+                    _mark_tools_fallback_cached(self.config)
+                    log_agent_event('model_tools_fallback', run_id=request.context.run_id)
+                    continue
                 self.release_run(request.context)
                 if isinstance(exc, StreamingLimitError):
                     raise ModelLimitExceeded(str(exc)) from exc
+                if isinstance(exc, ToolArgumentsError):
+                    raise MalformedToolCallError(str(exc)) from exc
                 raise ModelProtocolError(str(exc)) from exc
             except Exception:
                 self.release_run(request.context)
@@ -1772,6 +1855,7 @@ class UrlLibStreamingTransport:
 
 
 __all__ = [
+    "MalformedToolCallError",
     "ModelAdapter",
     "ModelAdapterError",
     "ModelCancelled",

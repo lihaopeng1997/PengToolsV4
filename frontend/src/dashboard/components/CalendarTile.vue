@@ -20,9 +20,10 @@ const emit = defineEmits<{
   (e: 'openRequirement', id: string): void
   (e: 'openRequirementSection', id: string, section: 'completion' | 'test_points'): void
   (e: 'setReleaseDate', id: string, date: string): void
-  (e: 'addDayNote', date: string, text: string): void
+  (e: 'addDayNote', date: string, text: string, field?: string): void
   (e: 'deleteDayNote', date: string, item: MonthlyWorkLogItem): void
   (e: 'openDaily', date?: string): void
+  (e: 'openQuickJot'): void
   (e: 'createRequirement'): void
   (e: 'openManager'): void
 }>()
@@ -39,6 +40,28 @@ const hoveredDay = ref<number | null>(null)
 const selectedDay = ref<number | null>(null)
 const pickedId = ref('')
 const noteDraft = ref('')
+const todayDraft = ref('')
+const todayIso = `${monthKey}-${String(today.getDate()).padStart(2, '0')}`
+const todayLog = computed(() => logsByDay.value.get(today.getDate()) ?? null)
+const todayWorkItems = computed<MonthlyWorkLogItem[]>(() => {
+  const log = todayLog.value
+  if (!log) return []
+  if (log.items?.length) return log.items
+  return (log.lines ?? []).map((text, index) => ({ text, field: 'completed', index }))
+})
+
+function submitTodayNote(): void {
+  const text = todayDraft.value.trim()
+  if (!text) return
+  emit('addDayNote', todayIso, text, 'completed')
+  todayDraft.value = ''
+}
+
+function removeTodayNote(item: MonthlyWorkLogItem): void {
+  if (!props.busyNoteKey || props.busyNoteKey !== noteBusyKey(todayIso, item)) {
+    emit('deleteDayNote', todayIso, item)
+  }
+}
 
 const tasksByDay = computed(() => {
   const map = new Map<number, DayTask[]>()
@@ -118,7 +141,7 @@ const hoverSummary = computed(() => {
   const parts: string[] = []
   if (log && filterMode.value !== 'release') parts.push(`做了 ${log.count} 件事：${log.summary}`)
   if (tasks.length && filterMode.value !== 'work') parts.push(`上线 ${tasks.length} 项：${tasks.map((t) => t.title).join('、')}`)
-  return parts.length ? `${hoveredDay.value} 日 · ${parts.join(' ｜ ')}` : ''
+  return parts.length ? `${hoveredDay.value} 日 · ${parts.join(' ｜ ')}`.replace(/\s+/g, ' ').trim() : ''
 })
 
 const selectedTasks = computed(() => (selectedDay.value ? tasksByDay.value.get(selectedDay.value) ?? [] : []))
@@ -235,7 +258,7 @@ function schedule(): void {
       <span v-for="w in ['一', '二', '三', '四', '五', '六', '日']" :key="w">{{ w }}</span>
     </div>
 
-    <div class="grid">
+    <div class="grid" @mouseleave="hoveredDay = null">
       <button
         v-for="(cell, index) in cells"
         :key="index"
@@ -253,7 +276,8 @@ function schedule(): void {
         :aria-label="cell.day ? `${month + 1} 月 ${cell.day} 日` : undefined"
         :title="cellTooltip(cell)"
         @mouseenter="hoveredDay = cell.day"
-        @mouseleave="hoveredDay = null"
+        @focus="hoveredDay = cell.day"
+        @blur="hoveredDay = null"
         @click="select(cell.day)"
       >
         <span class="day-num">{{ cell.day ?? '' }}</span>
@@ -266,6 +290,52 @@ function schedule(): void {
           />
         </span>
       </button>
+    </div>
+
+    <!-- 今日记录速览条：无需点开日历即可直观查看/秒记，与随手记和日报实时同步 -->
+    <div v-if="!selectedDay" class="today-strip" data-testid="today-notes-strip">
+      <div class="today-strip-head">
+        <span class="sub-title">
+          <i class="lg-dot work" />今日记录
+          <em class="sync-tag">{{ todayWorkItems.length ? `${todayWorkItems.length} 条` : '与日报同步' }}</em>
+        </span>
+        <div class="today-strip-acts">
+          <button type="button" class="btn-jot-pop" title="唤出随手记浮窗（Alt+Shift+D）" @click="emit('openQuickJot')">
+            + 随手记
+          </button>
+          <button type="button" class="link-xs" @click="emit('openDaily', todayIso)">日报 →</button>
+        </div>
+      </div>
+      <TransitionGroup v-if="todayWorkItems.length" name="note-slide" tag="ul" class="work-list today-work-list">
+        <li
+          v-for="item in todayWorkItems"
+          :key="`today-${item.field}-${item.text}`"
+          class="work-item"
+        >
+          <span class="work-bullet" aria-hidden="true" />
+          <span v-if="item.tag" class="work-tag">{{ item.tag }}</span>
+          <span class="work-text" :title="item.text">{{ item.text }}</span>
+          <button
+            type="button"
+            class="btn-del-note"
+            title="删除这条记录"
+            aria-label="删除这条记录"
+            @click="removeTodayNote(item)"
+          >
+            ×
+          </button>
+        </li>
+      </TransitionGroup>
+      <p v-else class="empty">今天还没记录做了什么，按 Alt+Shift+D 或在下方直接记一笔</p>
+      <form class="quick-note-form" @submit.prevent="submitTodayNote">
+        <input
+          v-model="todayDraft"
+          type="text"
+          maxlength="300"
+          placeholder="直接输入今天做了什么，回车秒存…"
+        />
+        <button type="submit" class="btn-save-note" :disabled="!todayDraft.trim()">记一笔</button>
+      </form>
     </div>
 
     <div v-if="selectedDay" class="day-sheet-backdrop" @click.self="selectedDay = null">
@@ -289,13 +359,14 @@ function schedule(): void {
             </span>
             <button type="button" class="link-xs" @click="emit('openDaily', selectedDate)">打开当天日报 →</button>
           </div>
-          <ul v-if="selectedWorkItems.length" class="work-list">
+          <TransitionGroup v-if="selectedWorkItems.length" name="note-slide" tag="ul" class="work-list">
             <li
-              v-for="(item, i) in selectedWorkItems"
-              :key="`${item.field}-${item.index}-${i}`"
+              v-for="item in selectedWorkItems"
+              :key="`${item.field}-${item.text}`"
               class="work-item"
             >
               <span class="work-bullet" aria-hidden="true" />
+              <span v-if="item.tag" class="work-tag">{{ item.tag }}</span>
               <span class="work-text" :title="item.text">{{ item.text }}</span>
               <button
                 type="button"
@@ -308,7 +379,7 @@ function schedule(): void {
                 ×
               </button>
             </li>
-          </ul>
+          </TransitionGroup>
           <p v-else-if="selectedLog?.tomorrow" class="empty">当天仅填写了明日计划，可点右侧打开完整日报查看</p>
           <p v-else class="empty">还没有记录这天做了什么</p>
           <form class="quick-note-form" @submit.prevent="submitDayNote">
@@ -357,10 +428,14 @@ function schedule(): void {
       </div>
     </div>
 
-    <p class="calendar-foot">
+    <p
+      class="calendar-foot"
+      :class="{ active: Boolean(hoverSummary) }"
+      :title="hoverSummary || undefined"
+    >
       <template v-if="hoverSummary">{{ hoverSummary }}</template>
-      <template v-else-if="upcoming">下一个上线：{{ upcoming }} 日 · 点任意日期记一笔或查看足迹</template>
-      <template v-else>点任意日期即可记录「今天做了什么」或安排上线任务</template>
+      <template v-else-if="upcoming">下一个上线：{{ upcoming }} 日 · 点任意日期查看足迹或排期</template>
+      <template v-else>悬停日期预览足迹 · 点击日期可补记或安排上线</template>
     </p>
   </section>
 </template>
@@ -722,6 +797,90 @@ function schedule(): void {
   flex-shrink: 0;
 }
 
+.today-strip {
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.today-strip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.today-strip-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.btn-jot-pop {
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(108, 88, 217, 0.28);
+  background: var(--primary-soft, #EDE9FE);
+  color: var(--primary-active, #5B21B6);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), background 140ms ease, border-color 140ms ease, box-shadow 160ms ease;
+}
+
+.btn-jot-pop:hover {
+  transform: translateY(-1px);
+  border-color: var(--primary, #6C58D9);
+  background: #E4DDFD;
+  box-shadow: 0 3px 8px rgba(108, 88, 217, 0.16);
+}
+
+.btn-jot-pop:active {
+  transform: scale(0.96);
+}
+
+/* 记录增删弹性过渡动效 */
+.note-slide-enter-active {
+  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1), transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.note-slide-leave-active {
+  transition: opacity 150ms ease, transform 150ms ease;
+}
+
+.note-slide-enter-from {
+  opacity: 0;
+  transform: translateY(-6px) scale(0.98);
+}
+
+.note-slide-leave-to {
+  opacity: 0;
+  transform: translateX(10px) scale(0.98);
+}
+
+.note-slide-move {
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.today-work-list {
+  max-height: 92px;
+}
+
+.work-tag {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: #EDE9FE;
+  color: #5B21B6;
+  margin-top: 1px;
+}
+
 .work-text {
   flex: 1;
   min-width: 0;
@@ -797,6 +956,16 @@ function schedule(): void {
   font-weight: 600;
   cursor: pointer;
   flex-shrink: 0;
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 160ms ease, opacity 140ms ease;
+}
+
+.btn-save-note:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 10px rgba(108, 88, 217, 0.28);
+}
+
+.btn-save-note:active:not(:disabled) {
+  transform: scale(0.96);
 }
 
 .btn-save-note:disabled {
@@ -913,10 +1082,19 @@ function schedule(): void {
 
 .calendar-foot {
   margin: auto 0 0;
+  height: 18px;
+  line-height: 18px;
+  flex-shrink: 0;
   font-size: 11px;
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  transition: color 140ms ease;
+}
+
+.calendar-foot.active {
+  color: var(--primary-active, #5B21B6);
+  font-weight: 500;
 }
 </style>

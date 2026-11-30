@@ -94,10 +94,12 @@ class QueryResult:
     truncated: bool = False
     elapsed_ms: int | float | None = None
     evidence_id: str | None = None
+    error_message: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "columns", tuple(dict(item) for item in self.columns))
         object.__setattr__(self, "rows", tuple(tuple(row) for row in self.rows))
+        object.__setattr__(self, "error_message", str(self.error_message or ""))
 
 
 # Preserve the import/introspection paths used by the existing package API.

@@ -5,7 +5,7 @@ from copy import deepcopy
 from PyQt6.QtCore import QEvent, QRectF, QThread, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPen
 from PyQt6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLayout,
+    QAbstractSpinBox, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLayout,
     QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton, QSlider,
     QScrollArea, QSizePolicy, QStackedWidget, QStyle, QStyleOptionComboBox,
     QVBoxLayout, QWidget,
@@ -213,8 +213,11 @@ class SettingsPanel(QWidget):
         self._settings_save_in_progress = False
         self._settings_save_result = None
         self._ai_save_in_progress = False
+        self._reminder_save_in_progress = False
         self._save_feedback_source = None
         self._save_button_states = None
+        self._save_badge_gen = 0
+        self._settings_label_hosts = []
         self._pending_settings_save_values = None
         self._pending_reminder_save = None
         self._pending_ai_save = None
@@ -427,16 +430,68 @@ class SettingsPanel(QWidget):
             self.reminder_time.setObjectName('settings-reminder-time')
             self.reminder_time.setDisplayFormat('HH:mm')
             size_field_height(self.reminder_time)
+            self.reminder_time.setFixedWidth(124)
+            self.reminder_time.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             self._reminder_uses_timeedit = True
         except Exception:
             self.reminder_time = CompactStepper(0, 23, 17)
             self._reminder_uses_timeedit = False
         self.reminder_time_label = QLabel()
         reminder_form.addRow(self.reminder_time_label, self.reminder_time)
+
+        noon_row = QWidget()
+        noon_l = QHBoxLayout(noon_row)
+        noon_l.setContentsMargins(0, 0, 0, 0)
+        noon_l.setSpacing(10)
+        self.reminder_noon_enabled = QCheckBox()
+        noon_l.addWidget(self.reminder_noon_enabled)
+        if getattr(self, '_reminder_uses_timeedit', False):
+            from PyQt6.QtWidgets import QTimeEdit
+            self.reminder_noon_time = QTimeEdit()
+            self.reminder_noon_time.setObjectName('settings-reminder-time')
+            self.reminder_noon_time.setDisplayFormat('HH:mm')
+            size_field_height(self.reminder_noon_time)
+            self.reminder_noon_time.setFixedWidth(124)
+            self.reminder_noon_time.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        else:
+            self.reminder_noon_time = CompactStepper(0, 23, 12)
+        noon_l.addWidget(self.reminder_noon_time)
+        noon_l.addStretch(1)
+        self.reminder_noon_label = QLabel()
+        reminder_form.addRow(self.reminder_noon_label, noon_row)
+
+        self.quick_jot_hotkey = QComboBox()
+        self.quick_jot_hotkey.setEditable(True)
+        self.quick_jot_hotkey.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        size_enum_combo(self.quick_jot_hotkey, min_w=200, max_w=280)
+        for hk_label, hk_val in (
+            ('Alt+Shift+D（推荐）', 'Alt+Shift+D'),
+            ('Ctrl+Alt+D', 'Ctrl+Alt+D'),
+            ('Alt+Q', 'Alt+Q'),
+            ('Ctrl+Shift+J', 'Ctrl+Shift+J'),
+            ('关闭热键', ''),
+        ):
+            self.quick_jot_hotkey.addItem(hk_label, hk_val)
+        self.quick_jot_hotkey_label = QLabel()
+        reminder_form.addRow(self.quick_jot_hotkey_label, self.quick_jot_hotkey)
+
+        self.quick_jot_timestamp = QCheckBox()
+        self.quick_jot_timestamp_label = QLabel()
+        reminder_form.addRow(self.quick_jot_timestamp_label, self.quick_jot_timestamp)
+
         self.reminder_save_btn = QPushButton()
         size_compact_button(self.reminder_save_btn)
+        self.reminder_save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.reminder_save_btn.clicked.connect(self._save_reminder_settings)
-        reminder_form.addRow(self.reminder_save_btn)
+        reminder_save_row = QWidget()
+        reminder_save_l = QHBoxLayout(reminder_save_row)
+        reminder_save_l.setContentsMargins(0, 4, 0, 0)
+        reminder_save_l.setSpacing(10)
+        reminder_save_l.addWidget(self.reminder_save_btn)
+        self.reminder_save_hint = QLabel('也可直接点右下角「应用并保存偏好」统一保存')
+        self.reminder_save_hint.setObjectName('field-hint')
+        reminder_save_l.addWidget(self.reminder_save_hint, 1)
+        reminder_form.addRow('', reminder_save_row)
 
         self.behavior_group = QGroupBox()
         self.behavior_group.setObjectName('settings-behavior-card')
@@ -827,7 +882,11 @@ class SettingsPanel(QWidget):
         self.action_bar.setObjectName('settings-action-bar')
         buttons = QHBoxLayout(self.action_bar)
         buttons.setContentsMargins(0, 4, 0, 0)
-        buttons.addStretch()
+        buttons.setSpacing(10)
+        self.save_status_badge = QLabel('')
+        self.save_status_badge.setObjectName('field-hint')
+        self.save_status_badge.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        buttons.addWidget(self.save_status_badge, 1)
         self.restore_btn = QPushButton()
         self.restore_btn.setObjectName('btn-secondary')
         self.restore_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -839,12 +898,17 @@ class SettingsPanel(QWidget):
         self.save_btn.clicked.connect(self._save)
         buttons.addWidget(self.save_btn)
         root.addWidget(self.action_bar)
-        self._save_loading = AuroraProgress(self)
+        self._save_loading = AuroraProgress(
+            self,
+            delay_show_ms=0,
+            min_visible_ms=420,
+            success_linger_ms=1100,
+        )
         self._save_loading.setObjectName('settings-save-loading')
 
     @staticmethod
     def _settings_field_expands(field) -> bool:
-        """Fill the shared field column for text/path/secret/slider; keep pickers intrinsic-width."""
+        """Fill the shared field column for text/path/secret/slider; keep pickers & spin/time edits intrinsic-width."""
         if field is None:
             return False
         if (
@@ -852,20 +916,26 @@ class SettingsPanel(QWidget):
             or bool(field.findChildren(QWidget, 'compact-stepper'))
         ):
             return False
-        if isinstance(field, (QComboBox, QCheckBox, QPushButton)):
+        if isinstance(field, (QComboBox, QCheckBox, QPushButton, QAbstractSpinBox)):
             return False
         if isinstance(field, (QLineEdit, QSlider, QLabel)):
             return True
-        if field.findChildren(QSlider) or field.findChildren(QLineEdit):
+        if field.findChildren(QSlider):
             return True
+        for child_edit in field.findChildren(QLineEdit):
+            parent = child_edit.parentWidget()
+            if not isinstance(parent, (QAbstractSpinBox, QComboBox)):
+                return True
         return False
 
-    @staticmethod
-    def _apply_settings_row_minimums(forms, minimum_height: int = 72):
-        """Give each settings form row the V2.1 reading target without stretching controls."""
+    def _apply_settings_row_minimums(self, forms, minimum_height: int = 40):
+        """对齐各分组表单标签列与行高，保持紧凑舒朗而不撑出大段留白。"""
+        label_hosts = []
         for form in forms:
             if form is None:
                 continue
+            form.setHorizontalSpacing(14)
+            form.setVerticalSpacing(6)
             for row in range(form.rowCount() - 1, -1, -1):
                 field_item = form.itemAt(row, QFormLayout.ItemRole.FieldRole)
                 field = field_item.widget() if field_item is not None else None
@@ -880,13 +950,21 @@ class SettingsPanel(QWidget):
                 label_item = taken.labelItem
                 field = field_item.widget() if field_item is not None else field
                 label = label_item.widget() if label_item is not None else label
+                # 单行说明/提示块不强加固定最小行高，避免空白行撑大卡片
+                is_spanning_note = label is None and isinstance(field, QLabel)
+                row_min_h = 0 if is_spanning_note else int(minimum_height)
                 host = QWidget()
                 host.setObjectName('settings-form-row')
-                host.setMinimumHeight(int(minimum_height))
+                if row_min_h > 0:
+                    host.setMinimumHeight(row_min_h)
                 host.setStyleSheet('background-color: transparent;')
                 host.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+                host.setMinimumWidth(0)
+                if isinstance(field, QLabel):
+                    field.setMinimumWidth(0)
+                    field.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
                 row_layout = QHBoxLayout(host)
-                row_layout.setContentsMargins(0, 0, 0, 0)
+                row_layout.setContentsMargins(0, 2 if is_spanning_note else 0, 0, 2 if is_spanning_note else 0)
                 expands = SettingsPanel._settings_field_expands(field)
                 if expands:
                     row_layout.addWidget(field, 1, Qt.AlignmentFlag.AlignVCenter)
@@ -900,12 +978,11 @@ class SettingsPanel(QWidget):
                 if label is None:
                     form.insertRow(row, host)
                 else:
-                    # QFormLayout's default label role is top-aligned. Keep
-                    # the existing label widget and place it in an equal-height
-                    # host so its baseline stays centered against the control.
                     label_host = QWidget()
                     label_host.setObjectName('settings-form-label')
-                    label_host.setMinimumHeight(int(minimum_height))
+                    if row_min_h > 0:
+                        label_host.setMinimumHeight(row_min_h)
+                    label_host.setMinimumWidth(196)
                     label_host.setStyleSheet('background-color: transparent;')
                     label_host.setSizePolicy(
                         QSizePolicy.Policy.Preferred,
@@ -918,7 +995,9 @@ class SettingsPanel(QWidget):
                         1,
                         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                     )
+                    label_hosts.append(label_host)
                     form.insertRow(row, label_host, host)
+        self._settings_label_hosts = label_hosts
 
     def values(self):
         # XR-06: 以当前已加载/落盘设置作为基底，仅覆盖本表单声明管理的键，
@@ -1008,6 +1087,8 @@ class SettingsPanel(QWidget):
         )
         for form in getattr(self, '_settings_forms', ()):
             form.setRowWrapPolicy(wrap_policy)
+        for label_host in getattr(self, '_settings_label_hosts', ()):
+            label_host.setMinimumWidth(0 if is_compact else 196)
         if self.sections_stack.count() == 0:
             categories = (
                 (self.appearance_group,),
@@ -1024,7 +1105,7 @@ class SettingsPanel(QWidget):
                 host = QWidget()
                 column = QVBoxLayout(host)
                 column.setContentsMargins(0, 0, 8, 8)
-                column.setSpacing(24)
+                column.setSpacing(16)
                 for group in groups:
                     group.setMinimumWidth(0)
                     column.addWidget(group)
@@ -1058,6 +1139,8 @@ class SettingsPanel(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._schedule_ai_provider_control_fit()
+        if hasattr(self, '_save_loading') and self._save_loading.isVisible():
+            self._save_loading.place_overlay()
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -1423,6 +1506,36 @@ class SettingsPanel(QWidget):
                 self.reminder_time.blockSignals(True)
                 self.reminder_time.setValue(max(0, min(23, hour)))
                 self.reminder_time.blockSignals(False)
+            self.reminder_noon_enabled.blockSignals(True)
+            self.reminder_noon_enabled.setChecked(bool(reminder.get('noon_enabled', False)))
+            self.reminder_noon_enabled.blockSignals(False)
+            noon_text = str(reminder.get('noon_time') or '12:00')
+            if getattr(self, '_reminder_uses_timeedit', False):
+                parsed_noon = QTime.fromString(noon_text, 'HH:mm')
+                if not parsed_noon.isValid():
+                    parsed_noon = QTime.fromString('12:00', 'HH:mm')
+                self.reminder_noon_time.blockSignals(True)
+                self.reminder_noon_time.setTime(parsed_noon)
+                self.reminder_noon_time.blockSignals(False)
+            else:
+                try:
+                    noon_hour = int(noon_text.split(':', 1)[0])
+                except (TypeError, ValueError, IndexError):
+                    noon_hour = 12
+                self.reminder_noon_time.blockSignals(True)
+                self.reminder_noon_time.setValue(max(0, min(23, noon_hour)))
+                self.reminder_noon_time.blockSignals(False)
+            hk_val = str(reminder.get('quick_jot_hotkey') or '')
+            self.quick_jot_hotkey.blockSignals(True)
+            matched_idx = self.quick_jot_hotkey.findData(hk_val)
+            if matched_idx >= 0:
+                self.quick_jot_hotkey.setCurrentIndex(matched_idx)
+            else:
+                self.quick_jot_hotkey.setEditText(hk_val)
+            self.quick_jot_hotkey.blockSignals(False)
+            self.quick_jot_timestamp.blockSignals(True)
+            self.quick_jot_timestamp.setChecked(bool(reminder.get('quick_jot_timestamp', False)))
+            self.quick_jot_timestamp.blockSignals(False)
         except Exception:
             pass
 
@@ -1868,7 +1981,7 @@ class SettingsPanel(QWidget):
     def _save_intranet_model(self):
         from ui.confirm_dialog import show_error
         zh = self.language == 'zh'
-        if self._ai_save_in_progress or self._settings_save_in_progress:
+        if self._ai_save_in_progress or self._settings_save_in_progress or self._reminder_save_in_progress:
             return
         try:
             pending_cfg = self._ai_cfg_from_ui()
@@ -1880,12 +1993,13 @@ class SettingsPanel(QWidget):
         self._disable_save_actions()
         self._save_feedback_source = 'ai'
         self._pending_ai_save = (deepcopy(pending_cfg), self._ai_token_action())
+        self._set_inline_save_status('正在保存模型配置…' if zh else 'Saving model profile…', tone='busy')
         self._save_loading.start_busy(
             '正在保存内网模型…' if zh else 'Saving intranet model…',
+            immediate=True,
         )
-        # Let the busy chip receive a paint event before doing the synchronous
-        # local file write. No artificial delay or nested processEvents is used.
-        QTimer.singleShot(0, self._commit_intranet_model_save)
+        self._save_loading.repaint()
+        QTimer.singleShot(40, self._commit_intranet_model_save)
 
     def _commit_intranet_model_save(self):
         from ui.confirm_dialog import show_error, show_success
@@ -1919,6 +2033,7 @@ class SettingsPanel(QWidget):
             self._save_feedback_source = None
             self._pending_ai_save = None
             self._save_loading.finish('模型已保存' if zh else 'Model saved')
+            self._set_inline_save_status('模型配置已保存' if zh else 'Model profile saved', tone='ok')
             show_success(self, '模型服务' if zh else 'Model service', '已写入 data/ai_local.json' if zh else 'Saved to data/ai_local.json')
         except Exception as exc:
             self.ai_status.setText(str(exc))
@@ -1927,6 +2042,7 @@ class SettingsPanel(QWidget):
             self._save_feedback_source = None
             self._pending_ai_save = None
             self._save_loading.fail(str(exc))
+            self._set_inline_save_status(str(exc), tone='err')
             show_error(self, '模型服务' if zh else 'Model service', str(exc))
 
     def _new_model_config(self):
@@ -2102,6 +2218,24 @@ class SettingsPanel(QWidget):
             hour = int(str(DEFAULT_REMINDER.get('time') or '17:30').split(':', 1)[0])
         return f'{max(0, min(23, hour)):02d}:00'
 
+    def _current_noon_time_text(self) -> str:
+        if getattr(self, '_reminder_uses_timeedit', False):
+            return self.reminder_noon_time.time().toString('HH:mm')
+        try:
+            hour = int(self.reminder_noon_time.value())
+        except Exception:
+            hour = 12
+        return f'{max(0, min(23, hour)):02d}:00'
+
+    def _current_quick_jot_hotkey_value(self) -> str:
+        from tools.daily_reports import normalize_hotkey_spec
+        idx = self.quick_jot_hotkey.currentIndex()
+        raw_text = self.quick_jot_hotkey.currentText().strip()
+        if idx >= 0 and self.quick_jot_hotkey.itemText(idx) == raw_text:
+            data = self.quick_jot_hotkey.itemData(idx)
+            return '' if data == '' else normalize_hotkey_spec(data)
+        return normalize_hotkey_spec(raw_text)
+
     def _persist_reminder_settings(
         self,
         *,
@@ -2114,16 +2248,39 @@ class SettingsPanel(QWidget):
         current = load_reminder_settings()
         draft = draft if isinstance(draft, dict) else {}
         time_text = str(draft.get('time') or self._current_reminder_time_text())
+        noon_enabled = (
+            bool(draft['noon_enabled']) if 'noon_enabled' in draft
+            else self.reminder_noon_enabled.isChecked()
+        )
+        noon_time = str(draft.get('noon_time') or self._current_noon_time_text())
+        hotkey_spec = (
+            str(draft['quick_jot_hotkey']) if 'quick_jot_hotkey' in draft
+            else self._current_quick_jot_hotkey_value()
+        )
+        with_ts = (
+            bool(draft['quick_jot_timestamp']) if 'quick_jot_timestamp' in draft
+            else self.quick_jot_timestamp.isChecked()
+        )
         previous_time = current.get('time')
         previous_enabled = bool(current.get('enabled'))
+        previous_noon_time = current.get('noon_time')
+        previous_noon_enabled = bool(current.get('noon_enabled'))
         current['enabled'] = (
             bool(draft['enabled']) if 'enabled' in draft
             else self.reminder_enabled.isChecked()
         )
         current['time'] = time_text
+        current['noon_enabled'] = noon_enabled
+        current['noon_time'] = noon_time
+        current['quick_jot_hotkey'] = hotkey_spec
+        current['quick_jot_timestamp'] = with_ts
         # 改时间或重新开启时允许当天再提醒一次
         if previous_time != time_text or (not previous_enabled and current['enabled']):
             current['last_reminder_date'] = ''
+            current['snooze_until'] = ''
+        if previous_noon_time != noon_time or (not previous_noon_enabled and noon_enabled):
+            current['last_noon_reminder_date'] = ''
+            current['snooze_until'] = ''
         normalized = save_reminder_settings(current)
         if notify_ui:
             self.reminder_settings_changed.emit(normalized)
@@ -2137,14 +2294,75 @@ class SettingsPanel(QWidget):
             )
         return normalized
 
+    def _set_inline_save_status(self, text: str, *, tone: str = 'muted'):
+        badge = getattr(self, 'save_status_badge', None)
+        if badge is None:
+            return
+        if tone == 'ok':
+            from datetime import datetime
+            stamp = datetime.now().strftime('%H:%M:%S')
+            badge.setText(f'✓ {text}（{stamp}）')
+            badge.setStyleSheet('color: #247F75; font-weight: 600;')
+        elif tone == 'busy':
+            badge.setText(f'⏳ {text}')
+            badge.setStyleSheet('color: #6C58D9; font-weight: 600;')
+        elif tone == 'err':
+            badge.setText(f'✕ {text}')
+            badge.setStyleSheet('color: #C45371; font-weight: 600;')
+        else:
+            badge.setText(text)
+            badge.setStyleSheet('')
+
+    def _flash_button_saved(self, button: QPushButton, restore_cb):
+        self._save_badge_gen += 1
+        gen = self._save_badge_gen
+        zh = self.language == 'zh'
+        button.setText('✓ 已保存' if zh else '✓ Saved')
+
+        def _revert():
+            if gen != self._save_badge_gen:
+                return
+            restore_cb()
+
+        QTimer.singleShot(1600, _revert)
+
     def _save_reminder_settings(self):
-        if self._settings_save_in_progress or self._ai_save_in_progress:
+        if self._settings_save_in_progress or self._ai_save_in_progress or self._reminder_save_in_progress:
+            return
+        zh = self.language == 'zh'
+        self._reminder_save_in_progress = True
+        self._disable_save_actions()
+        self.reminder_save_btn.setText('保存中…' if zh else 'Saving…')
+        self._set_inline_save_status('正在保存提醒与热键…' if zh else 'Saving reminder & hotkey…', tone='busy')
+        self._save_loading.start_busy('正在保存提醒与热键…' if zh else 'Saving reminder & hotkey…', immediate=True)
+        self._save_loading.repaint()
+        QTimer.singleShot(40, self._commit_reminder_save)
+
+    def _commit_reminder_save(self):
+        zh = self.language == 'zh'
+        if not self._reminder_save_in_progress:
             return
         try:
-            self._persist_reminder_settings(notify_ui=True, show_toast=True)
+            self._persist_reminder_settings(notify_ui=True, show_toast=False)
+            self._reminder_save_in_progress = False
+            self._restore_save_actions()
+            self._save_loading.finish('提醒与热键已保存' if zh else 'Reminder saved')
+            self._set_inline_save_status(
+                '提醒与热键已保存并同步' if zh else 'Reminder & hotkey saved',
+                tone='ok',
+            )
+            self._flash_button_saved(
+                self.reminder_save_btn,
+                lambda: self.reminder_save_btn.setText('保存提醒与热键' if self.language == 'zh' else 'Save reminder & hotkey'),
+            )
         except Exception as exc:
+            self._reminder_save_in_progress = False
+            self._restore_save_actions()
+            self.reminder_save_btn.setText('保存提醒与热键' if zh else 'Save reminder & hotkey')
+            self._save_loading.fail(str(exc))
+            self._set_inline_save_status(str(exc), tone='err')
             from ui.confirm_dialog import show_warning
-            show_warning(self, '日报提醒', str(exc))
+            show_warning(self, '日报提醒' if zh else 'Daily reminder', str(exc))
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -2204,14 +2422,17 @@ class SettingsPanel(QWidget):
         zh = self.language == 'zh'
         if success:
             self._save_loading.finish('设置已保存' if zh else 'Settings saved')
+            self._set_inline_save_status('设置已应用并保存' if zh else 'Settings applied and saved', tone='ok')
+            self._flash_button_saved(self.save_btn, self._refresh_general_save_scope_text)
         else:
-            self._save_loading.fail(
-                message or ('设置保存失败' if zh else 'Settings save failed')
-            )
+            err_msg = message or ('设置保存失败' if zh else 'Settings save failed')
+            self._save_loading.fail(err_msg)
+            self._set_inline_save_status(err_msg, tone='err')
+            self._refresh_general_save_scope_text()
 
     def _save(self):
         """Commit general preferences and the current reminder draft as one user action."""
-        if self._settings_save_in_progress or self._ai_save_in_progress:
+        if self._settings_save_in_progress or self._ai_save_in_progress or self._reminder_save_in_progress:
             return
         zh = self.language == 'zh'
         self._settings_save_result = None
@@ -2221,15 +2442,21 @@ class SettingsPanel(QWidget):
         self._pending_reminder_save = {
             'enabled': self.reminder_enabled.isChecked(),
             'time': self._current_reminder_time_text(),
+            'noon_enabled': self.reminder_noon_enabled.isChecked(),
+            'noon_time': self._current_noon_time_text(),
+            'quick_jot_hotkey': self._current_quick_jot_hotkey_value(),
+            'quick_jot_timestamp': self.quick_jot_timestamp.isChecked(),
         }
         self._disable_save_actions()
+        self.save_btn.setText('保存中…' if zh else 'Saving…')
+        self._set_inline_save_status('正在保存并应用设置…' if zh else 'Saving and applying settings…', tone='busy')
         self._save_loading.start_busy(
             '正在保存设置…' if zh else 'Saving settings…',
+            immediate=True,
         )
-        # Give the loading surface a normal Qt paint turn before the local
-        # persistence/apply callback runs. This keeps feedback real without
-        # re-entering the event loop or inventing a progress duration.
-        QTimer.singleShot(0, self._commit_settings_save)
+        self._save_loading.repaint()
+        # 给动画浮层留出真实首帧绘制窗口，再执行本地落盘与主窗口应用
+        QTimer.singleShot(40, self._commit_settings_save)
 
     def _commit_settings_save(self):
         zh = self.language == 'zh'
@@ -2395,11 +2622,22 @@ class SettingsPanel(QWidget):
         self._refresh_shortcuts_summary()
         self.reset_position_label.setText('位置异常时' if zh else 'If position is lost')
         self.reset_position_btn.setText('重置到屏幕右侧' if zh else 'Reset to screen right')
-        self.reminder_group.setTitle('日报提醒' if zh else 'Daily report reminder')
-        self.reminder_enabled_label.setText('每日提醒' if zh else 'Daily reminder')
-        self.reminder_enabled.setText('启用' if zh else 'Enabled')
-        self.reminder_time_label.setText('提醒时间' if zh else 'Time')
-        self.reminder_save_btn.setText('保存提醒' if zh else 'Save reminder')
+        self.reminder_group.setTitle('日报提醒与随手记' if zh else 'Daily Reminder & Quick Jot')
+        self.reminder_enabled_label.setText('每日到点提醒' if zh else 'Daily reminder')
+        self.reminder_enabled.setText('启用（到点轻弹随手记卡片）' if zh else 'Enabled (gentle Quick Jot prompt)')
+        self.reminder_time_label.setText('下班提醒时间' if zh else 'Evening time')
+        self.reminder_noon_label.setText('午间小结提醒' if zh else 'Midday check-in')
+        self.reminder_noon_enabled.setText('启用' if zh else 'Enable')
+        self.quick_jot_hotkey_label.setText('随手记全局热键' if zh else 'Quick Jot hotkey')
+        self.quick_jot_timestamp_label.setText('随手记时间前缀' if zh else 'Timestamp prefix')
+        self.quick_jot_timestamp.setText('默认附带 [HH:mm]' if zh else 'Prepend [HH:mm] by default')
+        self.reminder_save_btn.setText('保存提醒与热键' if zh else 'Save reminder & hotkey')
+        if hasattr(self, 'reminder_save_hint'):
+            self.reminder_save_hint.setText(
+                '也可直接点右下角「应用并保存偏好」统一保存'
+                if zh else
+                'Or click Apply preferences below to save all together'
+            )
         self.behavior_group.setTitle('关闭与交互' if zh else 'Close & interaction')
         self.close_ask_label.setText('关闭提示' if zh else 'Close prompt')
         self.close_ask.setText('恢复关闭提示' if zh else 'Restore close prompt')

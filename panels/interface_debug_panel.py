@@ -62,9 +62,9 @@ from tools.interface_drafts import (
 )
 from tools.interface_session_view import (
     COLUMN_DEFS, COLUMN_KEYS, FILTER_ALL, FILTER_FAILED, FILTER_JSON_XML, FILTER_SLOW,
-    FILTER_STATIC, FILTER_XHR, content_kind, duration_severity, filter_and_sort,
-    format_size, host_of, host_path_display, is_failed, name_of, pretty_body, protocol_of,
-    query_pairs, response_size_bytes, split_cookies, url_path_display,
+    FILTER_STATIC, FILTER_XHR, build_bug_repro_card, content_kind, duration_severity,
+    filter_and_sort, format_size, host_of, host_path_display, is_failed, name_of,
+    pretty_body, protocol_of, query_pairs, response_size_bytes, split_cookies, url_path_display,
 )
 from ui.aurora_progress import AuroraProgress
 from ui.confirm_dialog import (
@@ -192,6 +192,7 @@ class InterfaceDebugPanel(QWidget):
     open_gateway = pyqtSignal(object)  # str 或 {cipher, key}
     open_format_json = pyqtSignal(str)
     open_format_xml = pyqtSignal(str)
+    record_issue_requested = pyqtSignal(str)
     # 抓包后台线程 → 主线程（必须用信号，不能用 QTimer.singleShot）
     _sig_capture_record = pyqtSignal(int, dict)
     _sig_capture_error = pyqtSignal(int, str)
@@ -610,6 +611,14 @@ class InterfaceDebugPanel(QWidget):
         apply_button(self.copy_safe_url_btn, 'secondary', compact=True, icon='copy', icon_size=16)
         self.copy_safe_url_btn.clicked.connect(self._copy_safe_url)
         ov_tools.addWidget(self.copy_safe_url_btn)
+        self.copy_bug_card_btn = QPushButton()
+        apply_button(self.copy_bug_card_btn, 'primary', compact=True, icon='copy', icon_size=16)
+        self.copy_bug_card_btn.clicked.connect(self._copy_bug_repro_card)
+        ov_tools.addWidget(self.copy_bug_card_btn)
+        self.jot_issue_btn = QPushButton()
+        apply_button(self.jot_issue_btn, 'secondary', compact=True, icon='edit', icon_size=16)
+        self.jot_issue_btn.clicked.connect(self._record_issue_to_jot)
+        ov_tools.addWidget(self.jot_issue_btn)
         ov_tools.addStretch(1)
         ov.addLayout(ov_tools)
         self.overview_edit = QPlainTextEdit()
@@ -2930,13 +2939,20 @@ class InterfaceDebugPanel(QWidget):
             return
         zh = self.language == 'zh'
         menu = QMenu(self)
+        act_bug_card = menu.addAction('复制 Bug 复现证据卡（已脱敏）' if zh else 'Copy Redacted Bug Card')
+        act_jot_issue = menu.addAction('记入今日问题（随手记）' if zh else 'Log to Today\'s Issues')
+        menu.addSeparator()
         act_copy_url = menu.addAction('复制 URL' if zh else 'Copy URL')
         act_copy_path = menu.addAction('复制路径' if zh else 'Copy path')
         act_format = menu.addAction('送格式工具' if zh else 'Send to Format')
         menu.addSeparator()
         act_delete = menu.addAction('删除此条会话' if zh else 'Delete session item')
         chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
-        if chosen == act_copy_url:
+        if chosen == act_bug_card:
+            self._copy_bug_repro_card(rec)
+        elif chosen == act_jot_issue:
+            self._record_issue_to_jot(rec)
+        elif chosen == act_copy_url:
             self._copy_text(mask_url_query(rec.get('url') or '', True), sensitive=True)
         elif chosen == act_copy_path:
             self._copy_text(host_path_display(rec), sensitive=False)
@@ -3104,6 +3120,37 @@ class InterfaceDebugPanel(QWidget):
         if not rec:
             return
         self._copy_text(mask_url_query(rec.get('url') or '', False), sensitive=False)
+
+    def _copy_bug_repro_card(self, rec: dict | None = None):
+        target = rec if isinstance(rec, dict) else self._selected_record()
+        zh = self.language == 'zh'
+        if not target:
+            show_warning(self, '接口排查' if zh else 'API Debug', '请先选择一条会话记录' if zh else 'Select a session first')
+            return
+        card = build_bug_repro_card(target)
+        QApplication.clipboard().setText(card['card_markdown'])
+        show_success(
+            self,
+            'Bug 复现证据卡' if zh else 'Bug Repro Card',
+            '已生成并复制脱敏复现证据卡（敏感 Header / Token 已遮蔽，可直接贴给开发排查）。'
+            if zh else 'Copied redacted bug reproduction card to clipboard.',
+        )
+
+    def _record_issue_to_jot(self, rec: dict | None = None):
+        target = rec if isinstance(rec, dict) else self._selected_record()
+        zh = self.language == 'zh'
+        if not target:
+            show_warning(self, '接口排查' if zh else 'API Debug', '请先选择一条会话记录' if zh else 'Select a session first')
+            return
+        card = build_bug_repro_card(target)
+        jot_line = card.get('jot_line') or ''
+        if jot_line:
+            self.record_issue_requested.emit(jot_line)
+            show_success(
+                self,
+                '随手记' if zh else 'Quick Jot',
+                f'已记入今日「问题与风险」：\n{jot_line}' if zh else f'Logged issue:\n{jot_line}',
+            )
 
     def _copy_text(self, text: str, *, sensitive: bool = False):
         if not text:
@@ -4714,6 +4761,18 @@ class InterfaceDebugPanel(QWidget):
         ])
         self.reveal_cb.setText('显示敏感内容' if zh else 'Reveal secrets')
         self.copy_safe_url_btn.setText('复制安全 URL' if zh else 'Copy safe URL')
+        if hasattr(self, 'copy_bug_card_btn'):
+            self.copy_bug_card_btn.setText('复制 Bug 复现证据卡' if zh else 'Copy Bug Card')
+            self.copy_bug_card_btn.setToolTip(
+                '提取 URL、状态耗时、脱敏请求头、入参与响应报错，排版为可直接贴给开发的复现卡片'
+                if zh else 'Copy redacted Markdown bug reproduction card'
+            )
+        if hasattr(self, 'jot_issue_btn'):
+            self.jot_issue_btn.setText('记入今日问题' if zh else 'Log Issue')
+            self.jot_issue_btn.setToolTip(
+                '将该接口异常摘要一键记入随手记/日报的「问题与风险」'
+                if zh else 'Append interface error summary to today\'s Issues in Daily Report'
+            )
         self.copy_req_btn.setText('复制请求' if zh else 'Copy request')
         self.format_req_btn.setText('送格式工具' if zh else 'Format tools')
         self.gateway_req_btn.setText('送入加解密' if zh else 'Crypto')

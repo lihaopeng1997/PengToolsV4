@@ -189,10 +189,16 @@ def requirement_progress(requirements, *, limit: int = 8, month: str = '') -> di
 
 
 def monthly_work_logs(reports, month: str) -> list[dict]:
-    """Extract current-month daily work logs (for both developers and non-developers)."""
+    """Extract current-month daily work logs across all 4 daily report categories."""
     if not isinstance(reports, dict) or not month:
         return []
     prefix = f'{month}-'
+    tag_map = {
+        'completed': '',
+        'notes': '备注',
+        'issues': '问题',
+        'tomorrow': '明日计划',
+    }
     entries: list[dict] = []
     for key, raw in sorted(reports.items()):
         day_str = str(key or '').strip()
@@ -205,29 +211,36 @@ def monthly_work_logs(reports, month: str) -> list[dict]:
         issues = str(raw.get('issues') or '').strip()
         tomorrow = str(raw.get('tomorrow') or '').strip()
         items: list[dict] = []
-        for field_name, block in (('completed', completed), ('notes', notes)):
+        for field_name, block in (
+            ('completed', completed),
+            ('issues', issues),
+            ('tomorrow', tomorrow),
+            ('notes', notes),
+        ):
             if not block:
                 continue
             field_idx = 0
+            tag = tag_map.get(field_name, '')
             for line in block.splitlines():
                 cleaned = line.strip().lstrip('-•*· ').strip()
                 if cleaned:
-                    items.append({'text': cleaned, 'field': field_name, 'index': field_idx})
+                    items.append({
+                        'text': cleaned,
+                        'field': field_name,
+                        'tag': tag,
+                        'index': field_idx,
+                    })
                     field_idx += 1
-        if not items and issues:
-            field_idx = 0
-            for line in issues.splitlines():
-                cleaned = line.strip().lstrip('-•*· ').strip()
-                if cleaned:
-                    items.append({'text': cleaned, 'field': 'issues', 'index': field_idx})
-                    field_idx += 1
-        lines = [item['text'] for item in items]
-        if not lines and not tomorrow:
+        lines = [
+            f"[{item['tag']}] {item['text']}" if item.get('tag') else item['text']
+            for item in items
+        ]
+        if not lines:
             continue
         entries.append({
             'date': day_str[:10],
-            'count': len(items) if items else 1,
-            'summary': lines[0] if lines else tomorrow.splitlines()[0].strip(),
+            'count': len(items),
+            'summary': lines[0],
             'lines': lines[:50],
             'items': items[:50],
             'issues': issues[:300],

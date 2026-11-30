@@ -1485,7 +1485,7 @@ class DataCenterAgentPanel(QWidget):
         from tools.app_logging import redact_text
         args = payload.get("arguments")
         if not isinstance(args, Mapping):
-            args = payload
+            return ""
         sensitive = ("password", "passwd", "secret", "token", "auth", "credential", "key_file", "private")
         parts: list[str] = []
         for key in ("sql", "query", "statement", "query_text"):
@@ -1494,7 +1494,11 @@ class DataCenterAgentPanel(QWidget):
                 one_line = " ".join(val.split())
                 parts.append(f"sql={_bounded_label(redact_text(one_line), 90)}")
                 break
-        for key in ("keyword", "pattern", "schema", "owner", "object_name", "name", "object_type", "operation", "collection", "key", "row_limit"):
+        for key in (
+            "object_id", "table_name", "table", "keyword", "pattern",
+            "schema", "owner", "object_name", "name", "object_type",
+            "operation", "collection", "key", "row_limit",
+        ):
             if key not in args:
                 continue
             if any(bad in key.lower() for bad in sensitive):

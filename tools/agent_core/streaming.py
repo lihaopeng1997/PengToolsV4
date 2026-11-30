@@ -391,6 +391,8 @@ class ModelStreamParser:
             max_event_bytes=max_event_bytes,
         )
         self._tools: dict[int, _ToolAccumulator] = {}
+        self._tool_list: list[_ToolAccumulator] = []
+        self._tools_by_id: dict[str, _ToolAccumulator] = {}
         self._next_order = 0
         self._usage: dict[str, Any] = {}
         self._finish_reason: str | None = None
@@ -451,9 +453,42 @@ class ModelStreamParser:
         if payload == "[DONE]":
             self._done = True
             return [{"kind": "turn_done"}]
+        event_kind = str(event.event or "").strip().lower()
+        if event_kind in {"ping", "heartbeat", "keepalive"} and not payload.startswith("{"):
+            return []
         try:
             value = json.loads(payload)
         except (TypeError, ValueError) as exc:
+            # Intranet proxies/gateways occasionally flush adjacent `data:`
+            # frames separated by `\n` instead of `\n\n` (e.g. final chunk +
+            # `[DONE]` or two chunk objects). Accept only when every non-empty
+            # line is a valid JSON object or `[DONE]`.
+            if "\n" in payload:
+                lines = [ln.strip() for ln in payload.splitlines() if ln.strip()]
+                parsed_lines: list[Mapping[str, Any] | str] = []
+                all_valid = bool(lines)
+                for ln in lines:
+                    if ln == "[DONE]":
+                        parsed_lines.append("[DONE]")
+                        continue
+                    try:
+                        item = json.loads(ln)
+                    except (TypeError, ValueError):
+                        all_valid = False
+                        break
+                    if not isinstance(item, Mapping):
+                        all_valid = False
+                        break
+                    parsed_lines.append(item)
+                if all_valid:
+                    combined: list[dict[str, Any]] = []
+                    for item in parsed_lines:
+                        if item == "[DONE]":
+                            self._done = True
+                            combined.append({"kind": "turn_done"})
+                            break
+                        combined.extend(self._consume_payload(item))
+                    return combined
             raise SSEProtocolError("SSE data is not valid JSON") from exc
         if not isinstance(value, Mapping):
             raise SSEProtocolError("SSE JSON payload must be an object")
@@ -541,34 +576,87 @@ class ModelStreamParser:
                 result.extend(self._consume_tool_delta(function_call, 0))
         return result
 
-    def _consume_tool_delta(self, call: Mapping[str, Any], position: int) -> list[dict[str, Any]]:
-        raw_index = call.get("index", position)
-        try:
-            index = int(raw_index)
-        except (TypeError, ValueError):
-            raise ToolArgumentsError("tool call index is invalid")
-        state = self._tools.get(index)
-        if state is None:
-            state = _ToolAccumulator(index=index, order=self._next_order)
-            self._next_order += 1
-            self._tools[index] = state
+    def _new_tool_accumulator(self, index: int) -> _ToolAccumulator:
+        state = _ToolAccumulator(index=index, order=self._next_order)
+        self._next_order += 1
+        self._tools[index] = state
+        self._tool_list.append(state)
+        return state
 
-        call_id = call.get("id", call.get("call_id"))
-        if call_id:
-            call_id = str(call_id)
-            if state.call_id and state.call_id != call_id:
-                raise ToolArgumentsError("tool call id changed for one index")
-            state.call_id = call_id
+    def _consume_tool_delta(self, call: Mapping[str, Any], position: int) -> list[dict[str, Any]]:
+        raw_index = call.get("index")
+        if raw_index is None:
+            index = position
+        else:
+            try:
+                index = int(raw_index)
+            except (TypeError, ValueError):
+                raise ToolArgumentsError("tool call index is invalid")
+
+        raw_id = call.get("id", call.get("call_id"))
+        call_id = str(raw_id).strip() if raw_id is not None and str(raw_id).strip() else ""
 
         function = call.get("function")
         if not isinstance(function, Mapping):
             function = call
-        name = function.get("name")
+        raw_name = function.get("name")
+        name = str(raw_name) if raw_name is not None and str(raw_name) else ""
+
+        state: _ToolAccumulator | None = None
+        current = self._tools.get(index)
+        existing_by_id = self._tools_by_id.get(call_id) if call_id else None
+        if (
+            existing_by_id is not None
+            and (raw_index is None or existing_by_id.index == index)
+        ):
+            # Guard against gateways reusing a dummy `id` (e.g. "call_0") for a
+            # second complete tool call frame after the first call's JSON closed.
+            incoming_frag = function.get("arguments", call.get("arguments"))
+            prev_raw = existing_by_id.arguments.strip()
+            is_new_call_reusing_id = False
+            if name and prev_raw and isinstance(incoming_frag, (str, Mapping)):
+                try:
+                    prev_obj = json.loads(prev_raw)
+                except (TypeError, ValueError):
+                    prev_obj = None
+                frag_text = (
+                    json.dumps(incoming_frag, ensure_ascii=False, separators=(",", ":"))
+                    if isinstance(incoming_frag, Mapping)
+                    else str(incoming_frag).strip()
+                )
+                if (
+                    isinstance(prev_obj, Mapping)
+                    and frag_text
+                    and frag_text != prev_raw
+                    and (existing_by_id.name != name or frag_text.startswith("{"))
+                ):
+                    is_new_call_reusing_id = True
+            state = self._new_tool_accumulator(index) if is_new_call_reusing_id else existing_by_id
+        elif current is None:
+            state = self._new_tool_accumulator(index)
+        elif call_id and current.call_id and current.call_id != call_id:
+            # Parallel tool calls on vLLM/OneAPI/Qwen gateways often reuse
+            # `index=0` (or omit `index`) while supplying a new `id`.
+            # Allocate a fresh accumulator slot instead of failing the turn.
+            state = self._new_tool_accumulator(index)
+        elif name and current.name and current.name != name and current.arguments.strip():
+            # Arguments for the previous call on this index already arrived;
+            # a new function name starts a distinct sequential tool call.
+            state = self._new_tool_accumulator(index)
+        else:
+            state = current
+
+        if call_id:
+            state.call_id = call_id
+            self._tools_by_id[call_id] = state
+
         if name:
-            name = str(name)
-            if state.name and state.name != name:
-                raise ToolArgumentsError("tool name changed for one index")
-            state.name = name
+            if not state.name:
+                state.name = name
+            elif state.name != name:
+                # OpenAI-compatible gateways may stream `function.name` in token
+                # chunks before `arguments` starts (e.g. "query" + "_readonly").
+                state.name += name
 
         fragment = function.get("arguments", call.get("arguments"))
         if fragment is None:
@@ -619,6 +707,58 @@ class ModelStreamParser:
         self._finished = True
         return result
 
+    @staticmethod
+    def _decode_tool_arguments(raw: str, call_label: str) -> list[dict[str, Any]]:
+        cleaned = raw.strip()
+        if not cleaned:
+            return [{}]
+        if cleaned.startswith("```"):
+            lines = cleaned.splitlines()
+            if len(lines) >= 2 and lines[0].startswith("```") and lines[-1].strip() == "```":
+                cleaned = "\n".join(lines[1:-1]).strip()
+        try:
+            parsed = json.loads(cleaned, strict=False)
+        except (TypeError, ValueError) as exc:
+            # Handle concatenated JSON objects on a shared index (e.g. `{"a":1}{"b":2}`).
+            decoder = json.JSONDecoder(strict=False)
+            pos = 0
+            objects: list[dict[str, Any]] = []
+            while pos < len(cleaned):
+                while pos < len(cleaned) and cleaned[pos].isspace():
+                    pos += 1
+                if pos >= len(cleaned):
+                    break
+                try:
+                    obj, next_pos = decoder.raw_decode(cleaned, pos)
+                except (TypeError, ValueError):
+                    objects = []
+                    break
+                if not isinstance(obj, Mapping):
+                    objects = []
+                    break
+                objects.append(dict(obj))
+                pos = next_pos
+            if len(objects) >= 2 and pos == len(cleaned):
+                return objects
+            raise ToolArgumentsError(
+                f"tool arguments are incomplete or invalid for {call_label}"
+            ) from exc
+        if isinstance(parsed, str):
+            inner = parsed.strip()
+            if not inner:
+                return [{}]
+            try:
+                parsed = json.loads(inner, strict=False)
+            except (TypeError, ValueError) as exc:
+                raise ToolArgumentsError(
+                    f"tool arguments are incomplete or invalid for {call_label}"
+                ) from exc
+        if parsed is None:
+            return [{}]
+        if not isinstance(parsed, Mapping):
+            raise ToolArgumentsError(f"tool arguments must be a JSON object for {call_label}")
+        return [dict(parsed)]
+
     def finalize_tool_calls(self) -> tuple[dict[str, Any], ...]:
         """Validate and return complete tool calls in arrival order.
 
@@ -629,36 +769,36 @@ class ModelStreamParser:
 
         calls: list[dict[str, Any]] = []
         by_id: dict[str, str] = {}
-        for state in sorted(self._tools.values(), key=lambda item: item.order):
-            if not state.call_id:
-                raise ToolArgumentsError("tool call is missing an id")
-            if not state.name:
-                raise ToolArgumentsError("tool call is missing a name")
+        accumulators = self._tool_list if self._tool_list else sorted(self._tools.values(), key=lambda item: item.order)
+        for state in accumulators:
+            clean_name = state.name.strip()
             raw = state.arguments.strip()
-            if not raw:
-                arguments: Mapping[str, Any] = {}
-            else:
-                try:
-                    arguments = json.loads(raw)
-                except (TypeError, ValueError) as exc:
-                    raise ToolArgumentsError(
-                        f"tool arguments are incomplete or invalid for {state.call_id}"
-                    ) from exc
-            if not isinstance(arguments, Mapping):
-                raise ToolArgumentsError(f"tool arguments must be a JSON object for {state.call_id}")
-            canonical = json.dumps(dict(arguments), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-            previous = by_id.get(state.call_id)
-            if previous is not None:
-                if previous != canonical:
-                    raise ToolArgumentsError("same tool call id was used with different arguments")
+            if not clean_name and not raw and not state.call_id:
                 continue
-            by_id[state.call_id] = canonical
-            calls.append({
-                "index": state.index,
-                "call_id": state.call_id,
-                "name": state.name,
-                "arguments": dict(arguments),
-            })
+            if not clean_name:
+                raise ToolArgumentsError("tool call is missing a name")
+            base_call_id = state.call_id or f"call_{state.order + 1}"
+            arg_objects = self._decode_tool_arguments(raw, base_call_id)
+            for part_idx, arguments in enumerate(arg_objects):
+                effective_id = base_call_id if part_idx == 0 else f"{base_call_id}_{part_idx + 1}"
+                canonical = json.dumps(
+                    {"name": clean_name, "arguments": dict(arguments)},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                previous = by_id.get(effective_id)
+                if previous is not None:
+                    if previous == canonical:
+                        continue
+                    effective_id = f"{effective_id}_{state.order + 1}"
+                by_id[effective_id] = canonical
+                calls.append({
+                    "index": state.index,
+                    "call_id": effective_id,
+                    "name": clean_name,
+                    "arguments": dict(arguments),
+                })
         return tuple(calls)
 
     # Friendly aliases for adapter code that calls the operation ``finalize``.

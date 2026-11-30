@@ -27,10 +27,30 @@ from config import (
 )
 
 REPORT_FIELDS = ('completed', 'issues', 'tomorrow', 'notes')
+REPORT_FIELD_LABELS = {
+    'completed': '今日完成',
+    'issues': '问题与风险',
+    'tomorrow': '明日计划',
+    'notes': '备注',
+}
+QUICK_JOT_HOTKEY_OPTIONS = (
+    'Alt+Shift+D',
+    'Ctrl+Alt+D',
+    'Alt+Q',
+    'Ctrl+Shift+J',
+    '',
+)
 DEFAULT_REMINDER = {
     'enabled': True,
     'time': '17:30',
+    'noon_enabled': False,
+    'noon_time': '12:00',
     'last_reminder_date': '',
+    'last_noon_reminder_date': '',
+    'snooze_until': '',
+    'muted_date': '',
+    'quick_jot_hotkey': 'Alt+Shift+D',
+    'quick_jot_timestamp': False,
     # 历史树折叠偏好
     'history_collapsed_months': [],   # 当前月被用户折叠
     'history_expanded_months': [],    # 非当前月被用户展开
@@ -234,10 +254,10 @@ def remove_report_line(
     target_raw = str(text or '').strip()
     target_clean = _clean_note_line(target_raw)
 
-    if field in ('completed', 'notes', 'issues'):
-        candidates = [field] + [f for f in ('completed', 'notes', 'issues') if f != field]
+    if field in REPORT_FIELDS:
+        candidates = [field] + [f for f in REPORT_FIELDS if f != field]
     else:
-        candidates = ['completed', 'notes', 'issues']
+        candidates = list(REPORT_FIELDS)
 
     idx_val: int | None = None
     if line_index is not None:
@@ -346,6 +366,39 @@ def is_report_dirty(saved: dict | None, current: dict | None) -> bool:
     return False
 
 
+def normalize_hotkey_spec(value: Any) -> str:
+    raw = str(value if value is not None else DEFAULT_REMINDER['quick_jot_hotkey']).strip()
+    if not raw or raw.lower() in {'none', 'off', 'disabled', '关闭'}:
+        return ''
+    parts = [p.strip() for p in raw.replace(' ', '').split('+') if p.strip()]
+    if len(parts) < 2:
+        return DEFAULT_REMINDER['quick_jot_hotkey']
+    mods = []
+    key_token = ''
+    for part in parts:
+        low = part.lower()
+        if low in ('ctrl', 'control'):
+            if 'Ctrl' not in mods:
+                mods.append('Ctrl')
+        elif low == 'alt':
+            if 'Alt' not in mods:
+                mods.append('Alt')
+        elif low == 'shift':
+            if 'Shift' not in mods:
+                mods.append('Shift')
+        elif len(part) == 1 and part.isalnum():
+            key_token = part.upper()
+        else:
+            return DEFAULT_REMINDER['quick_jot_hotkey']
+    if not mods or not key_token:
+        return DEFAULT_REMINDER['quick_jot_hotkey']
+    ordered = [m for m in ('Ctrl', 'Alt', 'Shift') if m in mods]
+    spec = '+'.join([*ordered, key_token])
+    if spec == 'Ctrl+Shift+P':
+        return DEFAULT_REMINDER['quick_jot_hotkey']
+    return spec
+
+
 def normalize_reminder(settings):
     result = dict(DEFAULT_REMINDER)
     if isinstance(settings, dict):
@@ -353,7 +406,17 @@ def normalize_reminder(settings):
     result['enabled'] = bool(result['enabled'])
     if not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', str(result['time'])):
         result['time'] = DEFAULT_REMINDER['time']
-    result['last_reminder_date'] = str(result.get('last_reminder_date', ''))
+    result['noon_enabled'] = bool(result.get('noon_enabled', False))
+    if not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', str(result.get('noon_time') or '')):
+        result['noon_time'] = DEFAULT_REMINDER['noon_time']
+    result['last_reminder_date'] = str(result.get('last_reminder_date', ''))[:10]
+    result['last_noon_reminder_date'] = str(result.get('last_noon_reminder_date', ''))[:10]
+    snooze = str(result.get('snooze_until') or '').strip()[:16]
+    result['snooze_until'] = snooze if re.fullmatch(r'20\d{2}-\d{2}-\d{2}T\d{2}:\d{2}', snooze) else ''
+    muted = str(result.get('muted_date') or '').strip()[:10]
+    result['muted_date'] = muted if re.fullmatch(r'20\d{2}-\d{2}-\d{2}', muted) else ''
+    result['quick_jot_hotkey'] = normalize_hotkey_spec(result.get('quick_jot_hotkey'))
+    result['quick_jot_timestamp'] = bool(result.get('quick_jot_timestamp', False))
     def _month_list(value):
         raw = value if isinstance(value, list) else []
         return [
@@ -381,14 +444,175 @@ def save_reminder_settings(settings, path=None):
     return normalized
 
 
-def is_reminder_due(settings, now=None):
+def check_due_reminder_slot(settings, now=None) -> str:
+    """Return 'noon' or 'evening' when a scheduled daily prompt is due, else ''."""
     now = now or datetime.datetime.now()
     normalized = normalize_reminder(settings)
-    return (
+    if not normalized['enabled']:
+        return ''
+    today_iso = now.date().isoformat()
+    if normalized['muted_date'] == today_iso:
+        return ''
+    now_stamp = now.strftime('%Y-%m-%dT%H:%M')
+    if normalized['snooze_until'] and now_stamp < normalized['snooze_until']:
+        return ''
+    hhmm = now.strftime('%H:%M')
+    if (
         normalized['enabled']
-        and now.strftime('%H:%M') >= normalized['time']
-        and normalized['last_reminder_date'] != now.date().isoformat()
-    )
+        and hhmm >= normalized['time']
+        and normalized['last_reminder_date'] != today_iso
+    ):
+        return 'evening'
+    if (
+        normalized['noon_enabled']
+        and hhmm >= normalized['noon_time']
+        and hhmm < normalized['time']
+        and normalized['last_noon_reminder_date'] != today_iso
+    ):
+        return 'noon'
+    return ''
+
+
+def mark_reminder_handled(
+    settings,
+    *,
+    slot: str = 'evening',
+    action: str = 'done',
+    snooze_minutes: int = 30,
+    now=None,
+) -> dict:
+    """Update reminder state after firing, snoozing, or muting for today."""
+    now = now or datetime.datetime.now()
+    updated = normalize_reminder(settings)
+    today_iso = now.date().isoformat()
+    if action == 'mute_today':
+        updated['muted_date'] = today_iso
+        updated['snooze_until'] = ''
+        return updated
+    if action == 'snooze':
+        minutes = max(5, min(240, int(snooze_minutes or 30)))
+        wake = now + datetime.timedelta(minutes=minutes)
+        updated['snooze_until'] = wake.strftime('%Y-%m-%dT%H:%M')
+        return updated
+    updated['snooze_until'] = ''
+    if slot == 'noon':
+        updated['last_noon_reminder_date'] = today_iso
+    else:
+        updated['last_reminder_date'] = today_iso
+    return updated
+
+
+def is_reminder_due(settings, now=None):
+    return bool(check_due_reminder_slot(settings, now=now))
+
+
+def extract_day_items(report: dict | None) -> list[dict[str, Any]]:
+    """Return all non-empty logged lines across all 4 daily report fields."""
+    entry = normalize_report(report or {})
+    tag_map = {
+        'completed': '',
+        'issues': '问题',
+        'tomorrow': '明日计划',
+        'notes': '备注',
+    }
+    items: list[dict[str, Any]] = []
+    for field_name in ('completed', 'issues', 'tomorrow', 'notes'):
+        block = str(entry.get(field_name) or '').strip()
+        if not block:
+            continue
+        field_idx = 0
+        for raw_line in block.splitlines():
+            cleaned = _clean_note_line(raw_line)
+            if not cleaned:
+                continue
+            items.append({
+                'text': cleaned,
+                'field': field_name,
+                'field_label': REPORT_FIELD_LABELS.get(field_name, field_name),
+                'tag': tag_map.get(field_name, ''),
+                'index': field_idx,
+            })
+            field_idx += 1
+    return items
+
+
+def quick_jot_context(
+    *,
+    today: datetime.date | str | None = None,
+    reports_path=None,
+    drafts_path=None,
+    requirements_path=None,
+    settings_path=None,
+) -> dict[str, Any]:
+    """Assemble lightweight context for Quick Jot (active requirements, yesterday's plan, today's items)."""
+    if isinstance(today, datetime.date):
+        day_obj = today
+    elif isinstance(today, str) and re.fullmatch(r'20\d{2}-\d{2}-\d{2}', today.strip()):
+        day_obj = datetime.date.fromisoformat(today.strip())
+    else:
+        day_obj = datetime.date.today()
+    today_key = day_obj.isoformat()
+    yesterday_key = (day_obj - datetime.timedelta(days=1)).isoformat()
+
+    reports = load_reports(reports_path)
+    drafts = load_drafts(drafts_path)
+    today_source = drafts.get(today_key) if today_key in drafts else reports.get(today_key)
+    today_items = extract_day_items(today_source)
+    existing_texts = {item['text'] for item in today_items}
+
+    yesterday_source = drafts.get(yesterday_key) if yesterday_key in drafts else reports.get(yesterday_key)
+    yesterday_entry = normalize_report(yesterday_source or {})
+    yesterday_plans: list[str] = []
+    for line in str(yesterday_entry.get('tomorrow') or '').splitlines():
+        cleaned = _clean_note_line(line)
+        if cleaned and cleaned not in existing_texts and cleaned not in yesterday_plans:
+            yesterday_plans.append(cleaned)
+            if len(yesterday_plans) >= 6:
+                break
+
+    active_reqs: list[dict[str, str]] = []
+    try:
+        from tools.requirement_stages import ACTIVE_GROUPS, status_group
+        from tools.requirements import load_requirements
+        loaded_reqs = load_requirements(requirements_path)
+        candidates = [
+            item for item in (loaded_reqs or [])
+            if isinstance(item, dict)
+            and not item.get('is_demo')
+            and status_group(item.get('status')) in ACTIVE_GROUPS
+        ]
+        candidates.sort(
+            key=lambda r: str(r.get('updated_at') or r.get('created_at') or ''),
+            reverse=True,
+        )
+        for req in candidates[:8]:
+            title = str(req.get('title') or '').strip()
+            code = str(req.get('code') or '').strip()
+            display = title or code
+            if not display:
+                continue
+            short = display if len(display) <= 14 else (display[:13] + '…')
+            prefix_tag = f'【{title or code}】'
+            active_reqs.append({
+                'id': str(req.get('id') or ''),
+                'code': code,
+                'title': title,
+                'short': short,
+                'prefix': prefix_tag,
+                'status': str(req.get('status') or ''),
+            })
+    except Exception:
+        active_reqs = []
+
+    reminder = load_reminder_settings(settings_path)
+    return {
+        'date': today_key,
+        'today_items': today_items,
+        'yesterday_plans': yesterday_plans,
+        'active_requirements': active_reqs,
+        'with_timestamp': bool(reminder.get('quick_jot_timestamp', False)),
+        'hotkey': str(reminder.get('quick_jot_hotkey') or ''),
+    }
 
 
 def month_key(date_value: str) -> str:
@@ -549,3 +773,237 @@ def report_markdown(date_value, report, *, data_root=None):
         else:
             lines.append(plain or '无')
     return '\n'.join(lines).strip() + '\n'
+
+
+_LEADING_JOT_TIME_RE = re.compile(r'^\[(?:[01]\d|2[0-3]):[0-5]\d\]\s*')
+_REQ_TAG_PREFIX_RE = re.compile(r'^【([^】]{1,80})】\s*(.*)$')
+
+
+def _coerce_date(value: datetime.date | str | None, fallback: datetime.date | None = None) -> datetime.date:
+    if isinstance(value, datetime.datetime):
+        return value.date()
+    if isinstance(value, datetime.date):
+        return value
+    raw = str(value or '').strip()[:10]
+    if re.fullmatch(r'20\d{2}-\d{2}-\d{2}', raw):
+        try:
+            return datetime.date.fromisoformat(raw)
+        except ValueError:
+            pass
+    return fallback or datetime.date.today()
+
+
+def period_date_range(
+    preset: str = 'this_week',
+    reference_date: datetime.date | str | None = None,
+) -> tuple[datetime.date, datetime.date]:
+    """Return (start_date, end_date) for common weekly/monthly report presets."""
+    ref = _coerce_date(reference_date)
+    mode = str(preset or 'this_week').strip().lower()
+    if mode == 'last_week':
+        this_monday = ref - datetime.timedelta(days=ref.weekday())
+        start = this_monday - datetime.timedelta(days=7)
+        return start, start + datetime.timedelta(days=6)
+    if mode == 'this_month':
+        start = ref.replace(day=1)
+        last_day = calendar.monthrange(ref.year, ref.month)[1]
+        return start, ref.replace(day=last_day)
+    if mode == 'last_month':
+        first_this = ref.replace(day=1)
+        last_prev = first_this - datetime.timedelta(days=1)
+        return last_prev.replace(day=1), last_prev
+    # default: this_week (Monday ~ Sunday)
+    start = ref - datetime.timedelta(days=ref.weekday())
+    return start, start + datetime.timedelta(days=6)
+
+
+def _strip_jot_timestamp(line: str) -> str:
+    cleaned = _clean_note_line(line)
+    return _LEADING_JOT_TIME_RE.sub('', cleaned).strip()
+
+
+def aggregate_period_report(
+    reports: dict | None,
+    start_date: datetime.date | str,
+    end_date: datetime.date | str,
+    *,
+    drafts: dict | None = None,
+    title: str = '',
+) -> dict[str, Any]:
+    """Aggregate daily reports & drafts across a date range, grouped by 【需求名】."""
+    start = _coerce_date(start_date)
+    end = _coerce_date(end_date, fallback=start)
+    if start > end:
+        start, end = end, start
+
+    reports_map = reports if isinstance(reports, dict) else {}
+    drafts_map = drafts if isinstance(drafts, dict) else {}
+
+    group_order: list[str] = []
+    grouped_completed: dict[str, list[str]] = {}
+    general_items: list[str] = []
+    issues: list[str] = []
+    notes: list[str] = []
+    latest_tomorrow: list[str] = []
+    days_logged: list[str] = []
+
+    def _append_unique(bucket: list[str], item: str) -> None:
+        norm = re.sub(r'\s+', ' ', item).strip()
+        if not norm:
+            return
+        if not any(re.sub(r'\s+', ' ', existing).strip() == norm for existing in bucket):
+            bucket.append(item.strip())
+
+    span_days = min(370, (end - start).days + 1)
+    for offset in range(span_days):
+        day_key = (start + datetime.timedelta(days=offset)).isoformat()
+        raw_entry = drafts_map.get(day_key) if day_key in drafts_map else reports_map.get(day_key)
+        if not raw_entry:
+            continue
+        entry = normalize_report(raw_entry)
+        if is_report_empty(entry):
+            continue
+        days_logged.append(day_key)
+
+        for raw_line in str(entry.get('completed') or '').splitlines():
+            text = _strip_jot_timestamp(raw_line)
+            if not text:
+                continue
+            tag_match = _REQ_TAG_PREFIX_RE.match(text)
+            if tag_match:
+                req_tag = tag_match.group(1).strip()
+                rest = _clean_note_line(tag_match.group(2))
+                if not rest:
+                    rest = f'推进【{req_tag}】相关工作'
+                if req_tag not in grouped_completed:
+                    grouped_completed[req_tag] = []
+                    group_order.append(req_tag)
+                _append_unique(grouped_completed[req_tag], rest)
+            else:
+                _append_unique(general_items, text)
+
+        for raw_line in str(entry.get('issues') or '').splitlines():
+            text = _strip_jot_timestamp(raw_line)
+            if text and text != '无':
+                _append_unique(issues, text)
+
+        day_plans: list[str] = []
+        for raw_line in str(entry.get('tomorrow') or '').splitlines():
+            text = _strip_jot_timestamp(raw_line)
+            if text and text != '无':
+                _append_unique(day_plans, text)
+        if day_plans:
+            latest_tomorrow = day_plans
+
+        for raw_line in str(entry.get('notes') or '').splitlines():
+            text = _strip_jot_timestamp(raw_line)
+            if text and text != '无':
+                _append_unique(notes, text)
+
+    requirement_groups = [
+        {'tag': tag, 'items': grouped_completed[tag]}
+        for tag in group_order
+        if grouped_completed.get(tag)
+    ]
+    total_completed = sum(len(g['items']) for g in requirement_groups) + len(general_items)
+
+    range_label = f'{start.isoformat()} ~ {end.isoformat()}'
+    heading = str(title or '').strip() or (
+        '工作周报' if (end - start).days <= 7 else '阶段工作汇总'
+    )
+
+    # 1. Markdown 格式
+    md_lines = [f'# {heading}（{range_label}）', '']
+    md_lines.append('## 一、重点工作产出')
+    if not requirement_groups and not general_items:
+        md_lines.append('- 暂无记录')
+    else:
+        for group in requirement_groups:
+            md_lines.append(f"### 【{group['tag']}】")
+            for idx, item in enumerate(group['items'], 1):
+                md_lines.append(f'{idx}. {item}')
+            md_lines.append('')
+        if general_items:
+            if requirement_groups:
+                md_lines.append('### 日常推进与排查支撑')
+            for idx, item in enumerate(general_items, 1):
+                md_lines.append(f'{idx}. {item}')
+            md_lines.append('')
+
+    md_lines.append('## 二、问题与风险')
+    if issues:
+        for idx, item in enumerate(issues, 1):
+            md_lines.append(f'{idx}. {item}')
+    else:
+        md_lines.append('- 无阻塞风险')
+    md_lines.append('')
+
+    md_lines.append('## 三、下阶段计划')
+    if latest_tomorrow:
+        for idx, item in enumerate(latest_tomorrow, 1):
+            md_lines.append(f'{idx}. {item}')
+    else:
+        md_lines.append('- 按计划持续推进在途需求与联调验证')
+
+    if notes:
+        md_lines.extend(['', '## 四、补充备注'])
+        for item in notes:
+            md_lines.append(f'- {item}')
+
+    markdown_text = '\n'.join(md_lines).strip() + '\n'
+
+    # 2. 纯文本格式（适合直接粘贴到内网 OA / 企业微信 / 邮件）
+    txt_lines = [f'【{heading}】{range_label}', '']
+    txt_lines.append('一、重点工作产出')
+    if not requirement_groups and not general_items:
+        txt_lines.append('  暂无记录')
+    else:
+        sec_idx = 1
+        for group in requirement_groups:
+            txt_lines.append(f"{sec_idx}. 【{group['tag']}】")
+            for sub_idx, item in enumerate(group['items'], 1):
+                txt_lines.append(f'   ({sub_idx}) {item}')
+            sec_idx += 1
+        if general_items:
+            if requirement_groups:
+                txt_lines.append(f'{sec_idx}. 日常推进与排查支撑')
+                for sub_idx, item in enumerate(general_items, 1):
+                    txt_lines.append(f'   ({sub_idx}) {item}')
+            else:
+                for sub_idx, item in enumerate(general_items, 1):
+                    txt_lines.append(f'{sub_idx}. {item}')
+    txt_lines.append('')
+    txt_lines.append('二、问题与风险')
+    if issues:
+        for idx, item in enumerate(issues, 1):
+            txt_lines.append(f'{idx}. {item}')
+    else:
+        txt_lines.append('无')
+    txt_lines.append('')
+    txt_lines.append('三、下阶段计划')
+    if latest_tomorrow:
+        for idx, item in enumerate(latest_tomorrow, 1):
+            txt_lines.append(f'{idx}. {item}')
+    else:
+        txt_lines.append('按计划推进在途需求与日常支撑')
+    if notes:
+        txt_lines.extend(['', '四、补充备注'])
+        for idx, item in enumerate(notes, 1):
+            txt_lines.append(f'{idx}. {item}')
+
+    plain_text = '\n'.join(txt_lines).strip() + '\n'
+
+    return {
+        'start_date': start.isoformat(),
+        'end_date': end.isoformat(),
+        'days_logged': days_logged,
+        'days_count': len(days_logged),
+        'total_completed': total_completed,
+        'requirement_groups': requirement_groups,
+        'general_items': general_items,
+        'issues': issues,
+        'next_plans': latest_tomorrow,
+        'notes': notes,
+        'markdown': markdown_text,
+        'plain_text': plain_text,
+    }

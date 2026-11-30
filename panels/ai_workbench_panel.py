@@ -336,6 +336,9 @@ class AiWorkbenchPanel(QWidget):
         self.history_btn = QPushButton()
         apply_button(self.history_btn, 'ghost', compact=True)
         self.history_btn.clicked.connect(self._open_query_history)
+        self.quick_card_btn = QPushButton()
+        apply_button(self.quick_card_btn, 'secondary', compact=True)
+        self.quick_card_btn.clicked.connect(self._open_quick_cards_dialog)
         self.conn_meta = QLabel()
         self.conn_meta.setObjectName('status-pill')
         header_trail = QWidget()
@@ -484,6 +487,8 @@ class AiWorkbenchPanel(QWidget):
         self.editor_format_action.triggered.connect(self._format_sql)
         self.editor_clear_action.triggered.connect(self._clear_editor)
         self.editor_more_menu.addSeparator()
+        self.editor_quick_cards_action = self.editor_more_menu.addAction('业务速查卡（零 SQL 填空）…')
+        self.editor_quick_cards_action.triggered.connect(self._open_quick_cards_dialog)
         self.editor_history_action = self.editor_more_menu.addAction('查询历史与收藏…')
         self.editor_history_action.triggered.connect(self._open_query_history)
         self.editor_legacy_panels_action = self.editor_more_menu.addAction('显示 SQL 草稿与对象详情')
@@ -495,6 +500,7 @@ class AiWorkbenchPanel(QWidget):
         self.risk_chip.setObjectName('status-pill')
         editor_row.addWidget(self.run_btn)
         editor_row.addWidget(self.new_tab_btn)
+        editor_row.addWidget(self.quick_card_btn)
         editor_row.addWidget(self.history_btn)
         editor_row.addWidget(self.format_btn)
         editor_row.addWidget(self.clear_btn)
@@ -774,6 +780,14 @@ class AiWorkbenchPanel(QWidget):
         self.new_tab_btn.setToolTip('新建一个 SQL 查询编辑器标签页' if zh else 'Create a new SQL editor tab')
         self.history_btn.setText('历史' if zh else 'History')
         self.history_btn.setToolTip('打开查询历史与收藏' if zh else 'Open query history and favorites')
+        if hasattr(self, 'quick_card_btn'):
+            self.quick_card_btn.setText('速查卡' if zh else 'Quick Lookup')
+            self.quick_card_btn.setToolTip(
+                '零 SQL 业务速查收藏卡：保存带 :参数 的只读查询，填空即查码表或单号'
+                if zh else 'Parameterized read-only SQL quick-lookup cards'
+            )
+        if hasattr(self, 'editor_quick_cards_action'):
+            self.editor_quick_cards_action.setText('业务速查卡（零 SQL 填空）…' if zh else 'Quick-Lookup Cards…')
         self.conn_new_btn.setText('新建数据库连接' if zh else 'New connection')
         self.conn_new_btn.setToolTip('新建数据库连接' if zh else 'New connection')
         self.conn_edit_btn.setText('编辑' if zh else 'Edit')
@@ -1039,24 +1053,101 @@ class AiWorkbenchPanel(QWidget):
         tab = self._current_tab()
         return tab.editor if tab is not None else None
 
+    @staticmethod
+    def _default_relational_schemas(item: dict) -> list[str]:
+        """Derive the connection's default authorized schema(s) without requiring a pre-scan."""
+        dialect = str(item.get('dialect') or '').strip().lower()
+        provider = str(item.get('provider') or '').strip().lower()
+        mode = str(item.get('mode') or '').strip().lower()
+        if not provider:
+            if dialect in {'oceanbase', 'ob'}:
+                provider = 'oceanbase_mysql' if mode == 'mysql' else 'oceanbase_oracle'
+            else:
+                provider = dialect
+        if provider in {'mysql', 'oceanbase_mysql'}:
+            db_val = str(item.get('database') or item.get('schema') or '').strip()
+            return [db_val] if db_val else []
+        if provider == 'oceanbase_oracle':
+            explicit = str(item.get('schema') or item.get('owner') or item.get('database') or '').strip()
+            if not explicit:
+                raw_user = str(item.get('username') or '').strip()
+                explicit = raw_user.split('@', 1)[0].strip() if raw_user else ''
+            if not explicit:
+                return []
+            if not (explicit.startswith('"') and explicit.endswith('"')):
+                explicit = explicit.upper()
+            return [explicit.strip('"')] if explicit.strip('"') else []
+        if provider == 'oracle':
+            explicit = str(item.get('schema') or item.get('owner') or '').strip()
+            if not explicit:
+                explicit = str(item.get('username') or '').strip()
+            if not explicit:
+                return []
+            if not (explicit.startswith('"') and explicit.endswith('"')):
+                explicit = explicit.upper()
+            return [explicit.strip('"')] if explicit.strip('"') else []
+        return []
+
     def _data_center_agent_selection(self):
         item = self._current_conn()
         if not item:
             return {'reason': '未选择目标连接'}
+        owners: list[str] = []
+
+        def _add_owner(candidate: str) -> None:
+            cleaned = str(candidate or '').strip()
+            if cleaned and cleaned.casefold() not in {v.casefold() for v in owners}:
+                owners.append(cleaned)
+
+        for default_owner in self._default_relational_schemas(item):
+            _add_owner(default_owner)
+
         status = snapshot_status(item, self._snapshot)
-        if status.get('status') != 'ok' or status.get('stale'):
-            return {
-                'profile': item,
-                'schema_allowlist': (),
-                'reason': '需要当前连接的成功 schema 扫描；不可扩大查询范围',
-            }
-        owners = []
-        for entry in (self._snapshot or {}).get('objects') or ():
-            if not isinstance(entry, dict):
-                continue
-            owner = str(entry.get('owner') or '').strip()
-            if owner and owner.casefold() not in {value.casefold() for value in owners}:
-                owners.append(owner)
+        valid_snapshot = (
+            self._snapshot
+            if status.get('status') == 'ok' and not status.get('stale') and isinstance(self._snapshot, dict)
+            else None
+        )
+        merged_objects: list[dict] = []
+        seen_objects: set[tuple[str, str]] = set()
+        if valid_snapshot is not None:
+            for entry in valid_snapshot.get('objects') or ():
+                if not isinstance(entry, dict):
+                    continue
+                owner = str(entry.get('owner') or '').strip()
+                name = str(entry.get('name') or '').strip()
+                _add_owner(owner)
+                if name:
+                    key = (owner.casefold(), name.casefold())
+                    if key not in seen_objects:
+                        seen_objects.add(key)
+                        merged_objects.append(entry)
+
+        manual_host = getattr(self, 'manual_query_host', None)
+        if manual_host is not None and callable(getattr(manual_host, '_current_state', None)):
+            try:
+                cur_state = manual_host._current_state()
+                if cur_state is not None and callable(getattr(manual_host, '_merged_completion_snapshot', None)):
+                    live_snap = manual_host._merged_completion_snapshot(cur_state)
+                    for entry in (live_snap or {}).get('objects') or ():
+                        if not isinstance(entry, dict):
+                            continue
+                        owner = str(entry.get('owner') or '').strip()
+                        name = str(entry.get('name') or '').strip()
+                        _add_owner(owner)
+                        if name:
+                            key = (owner.casefold(), name.casefold())
+                            if key not in seen_objects:
+                                seen_objects.add(key)
+                                merged_objects.append(entry)
+            except Exception:
+                pass
+
+        effective_snapshot = (
+            {'dialect': str(item.get('dialect') or ''), 'objects': merged_objects}
+            if merged_objects else valid_snapshot
+        )
+
         recent_parts = []
         editor = self._current_editor()
         if editor is not None:
@@ -1066,6 +1157,14 @@ class AiWorkbenchPanel(QWidget):
             )
             if active_sql:
                 recent_parts.append(f'当前编辑器 SQL：\n{active_sql[:400]}')
+        if manual_host is not None and callable(getattr(manual_host, '_current_state', None)):
+            try:
+                cur_state = manual_host._current_state()
+                last_err = str(getattr(cur_state, 'last_error', '') or '').strip()
+                if last_err:
+                    recent_parts.append(f'最近执行报错：\n{last_err[:400]}')
+            except Exception:
+                pass
         msg_view = getattr(self, 'msg_view', None)
         if msg_view is not None:
             msg_text = str(msg_view.toPlainText() or '').strip()
@@ -1075,11 +1174,11 @@ class AiWorkbenchPanel(QWidget):
         return {
             'profile': item,
             'schema_allowlist': tuple(owners),
-            'schema_snapshot': self._snapshot,
+            'schema_snapshot': effective_snapshot,
             'recent_error_context': '\n\n'.join(recent_parts),
         }
 
-    def _put_data_center_agent_sql(self, sql: str):
+    def _put_data_center_agent_sql(self, sql: str, *, select_inserted: bool = False):
         editor = self._current_editor()
         text = str(sql or '').strip()
         if editor is None or not text:
@@ -1091,12 +1190,22 @@ class AiWorkbenchPanel(QWidget):
             sep = '\n\n' if not existing.endswith('\n\n') else ''
             if existing.endswith('\n') and not existing.endswith('\n\n'):
                 sep = '\n'
-            cur.insertText(sep + text)
+            if sep:
+                cur.insertText(sep)
+            start_pos = cur.position()
+            cur.insertText(text)
+            if select_inserted:
+                end_pos = cur.position()
+                cur.setPosition(start_pos)
+                cur.setPosition(end_pos, cur.MoveMode.KeepAnchor)
             editor.setTextCursor(cur)
         else:
             editor.setPlainText(text)
             cur = editor.textCursor()
-            cur.movePosition(cur.MoveOperation.End)
+            if select_inserted:
+                cur.select(cur.SelectionType.Document)
+            else:
+                cur.movePosition(cur.MoveOperation.End)
             editor.setTextCursor(cur)
         editor.setFocus()
 
@@ -1104,10 +1213,10 @@ class AiWorkbenchPanel(QWidget):
         text = str(sql or '').strip()
         if not text:
             return
-        self._put_data_center_agent_sql(text)
+        self._put_data_center_agent_sql(text, select_inserted=True)
         host = getattr(self, 'manual_query_host', None)
         if host is not None and callable(getattr(host, 'run_current', None)):
-            host.run_current()
+            host.run_current(skip_readonly_confirm=True)
         elif callable(getattr(self, '_run_sql', None)):
             self._run_sql()
 
@@ -2424,15 +2533,38 @@ class AiWorkbenchPanel(QWidget):
             host.run_current()
 
     def _send_sql_to_ai_from_editor(self, sql_text: str):
-        """将当前 SQL 发送到右侧 AI 助手输入框。"""
+        """将当前 SQL 发送到可见的 AI 助手输入框（优先数据中心右侧 AI 面板）。"""
         snippet = str(sql_text or '').strip()
         if not snippet:
+            return
+        prompt = f'请帮我分析或优化这条 SQL：\n```sql\n{snippet}\n```'
+        dc_agent = getattr(self, 'data_center_agent', None)
+        if dc_agent is not None and hasattr(dc_agent, 'agent_panel'):
+            opened_in_workspace = False
+            parent = self.parentWidget()
+            while parent is not None:
+                if hasattr(parent, 'set_agent_visible') and getattr(parent, 'agent_widget', None) is dc_agent:
+                    parent.set_agent_visible(True)
+                    opened_in_workspace = True
+                if hasattr(parent, '_sync_actions') and callable(getattr(parent, '_sync_actions', None)):
+                    try:
+                        parent._sync_actions()
+                    except Exception:
+                        pass
+                parent = parent.parentWidget()
+            if not opened_in_workspace and hasattr(self, 'side_tabs'):
+                idx = self.side_tabs.indexOf(dc_agent)
+                if idx >= 0:
+                    self.side_tabs.setVisible(True)
+                    self.side_tabs.setCurrentIndex(idx)
+            dc_agent.agent_panel.prompt_input.setPlainText(prompt)
+            dc_agent.agent_panel.prompt_input.setFocus()
             return
         if hasattr(self, 'side_tabs'):
             self.side_tabs.setVisible(True)
             self.side_tabs.setCurrentIndex(0)
         if hasattr(self, 'nl_input'):
-            self.nl_input.setPlainText(f'请帮我分析或优化这条 SQL：\n{snippet}')
+            self.nl_input.setPlainText(prompt)
             self.nl_input.setFocus()
 
     def _close_sql_tab(self, index: int):
@@ -3252,3 +3384,272 @@ class AiWorkbenchPanel(QWidget):
             self.nl_input.insert_token('field', token, pos)
             pos = self.nl_input.textCursor().position()
         self.side_tabs.setCurrentIndex(0)
+
+    def _open_quick_cards_dialog(self):
+        conn = self._browse_conn() or self._current_conn() or {}
+        dialect = str(conn.get('dialect') or self._dialect or 'oracle').strip().lower() or 'oracle'
+        editor = self._current_editor()
+        seed_sql = editor.toPlainText().strip() if editor is not None else ''
+        dlg = _SqlQuickCardsDialog(
+            dialect=dialect,
+            seed_sql=seed_sql,
+            language=self.language,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        rendered_sql, card_title, auto_run = dlg.chosen_execution()
+        if not rendered_sql:
+            return
+        self._new_sql_tab(rendered_sql, title=f'速查 · {card_title[:16]}')
+        if auto_run:
+            manual_host = getattr(self, 'manual_query_host', None)
+            if manual_host is not None:
+                manual_host.run_current()
+            else:
+                self._run_sql(reset=True)
+
+
+class _SqlQuickCardsDialog(QDialog):
+    """需求 / 测试 / 开发共用：带 `:参数` 的只读业务速查收藏卡弹窗（严格走 sql_guard 只读校验）。"""
+
+    def __init__(self, *, dialect: str = 'oracle', seed_sql: str = '', language: str = 'zh', parent=None):
+        super().__init__(parent)
+        self.language = language
+        self._dialect = dialect
+        self._seed_sql = seed_sql
+        self._cards: list[dict] = []
+        self._param_inputs: dict[str, QLineEdit] = {}
+        self._result_sql = ''
+        self._result_title = ''
+        self._result_auto_run = False
+        zh = language == 'zh'
+        self.setWindowTitle('⚡ 业务速查收藏卡（零 SQL 填空即查 · 严格只读）' if zh else '⚡ Read-Only SQL Quick-Lookup Cards')
+        from ui.dialog_buttons import clamp_dialog_geometry
+        clamp_dialog_geometry(self, 780, 520, min_width=640, min_height=420)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 14, 18, 14)
+        root.setSpacing(10)
+
+        note = QLabel(
+            '开发可将常用码表/保单查询写成带 :参数名 的只读 SELECT 保存；需求/测试点选卡片后直接填值回车即可出表。所有语句均经 sql_guard 强制只读校验。'
+            if zh else
+            'Save read-only SELECT queries with :param_name placeholders; fill values and run without editing SQL.'
+        )
+        note.setObjectName('ops-safety-note')
+        note.setWordWrap(True)
+        root.addWidget(note)
+
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.setChildrenCollapsible(False)
+        split.setHandleWidth(12)
+
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setSpacing(6)
+        self.card_list = QListWidget()
+        self.card_list.setObjectName('ops-command-list')
+        self.card_list.currentRowChanged.connect(self._on_card_selected)
+        ll.addWidget(self.card_list, 1)
+
+        left_btns = QHBoxLayout()
+        left_btns.setSpacing(6)
+        self.new_btn = QPushButton('+ 新建' if zh else '+ New')
+        apply_button(self.new_btn, 'secondary', compact=True)
+        self.new_btn.clicked.connect(self._start_new_card)
+        left_btns.addWidget(self.new_btn)
+        if self._seed_sql:
+            self.from_editor_btn = QPushButton('存当前编辑器 SQL' if zh else 'From Editor')
+            apply_button(self.from_editor_btn, 'secondary', compact=True)
+            self.from_editor_btn.clicked.connect(self._start_from_editor)
+            left_btns.addWidget(self.from_editor_btn)
+        self.del_btn = QPushButton('删除' if zh else 'Delete')
+        apply_button(self.del_btn, 'ghost', compact=True)
+        self.del_btn.clicked.connect(self._delete_current_card)
+        left_btns.addWidget(self.del_btn)
+        ll.addLayout(left_btns)
+        split.addWidget(left)
+
+        right = QWidget()
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(8)
+
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
+        title_row.addWidget(QLabel('卡片名称' if zh else 'Title'))
+        self.title_edit = QLineEdit()
+        self.title_edit.setPlaceholderText('例如：按投保单号查核保状态 / 查险别码表' if zh else 'Card title…')
+        title_row.addWidget(self.title_edit, 1)
+        self.save_card_btn = QPushButton('保存收藏卡' if zh else 'Save Card')
+        apply_button(self.save_card_btn, 'secondary', compact=True)
+        self.save_card_btn.clicked.connect(self._save_card)
+        title_row.addWidget(self.save_card_btn)
+        rl.addLayout(title_row)
+
+        self.params_frame = QFrame()
+        self.params_frame.setObjectName('credit-filter-card')
+        self.params_form = QFormLayout(self.params_frame)
+        self.params_form.setContentsMargins(12, 10, 12, 10)
+        self.params_form.setSpacing(8)
+        rl.addWidget(self.params_frame)
+
+        sql_lbl = QLabel('只读 SQL 模板（使用 :参数名 作为填空占位符）' if zh else 'Read-Only SQL Template (:param_name)')
+        sql_lbl.setObjectName('field-hint')
+        rl.addWidget(sql_lbl)
+        self.sql_edit = QPlainTextEdit()
+        from ui.design_system import mono_font
+        self.sql_edit.setFont(mono_font())
+        self.sql_edit.setPlaceholderText('SELECT * FROM PRPDCODE WHERE CODETYPE = :code_type AND ROWNUM <= 100')
+        self.sql_edit.textChanged.connect(self._rebuild_param_inputs)
+        rl.addWidget(self.sql_edit, 1)
+
+        split.addWidget(right)
+        split.setSizes([250, 500])
+        root.addWidget(split, 1)
+
+        bottom = QHBoxLayout()
+        self.status_lbl = QLabel()
+        self.status_lbl.setObjectName('field-hint')
+        bottom.addWidget(self.status_lbl, 1)
+
+        fill_only_btn = QPushButton('仅填入编辑器' if zh else 'Insert Only')
+        apply_button(fill_only_btn, 'secondary', compact=True)
+        fill_only_btn.clicked.connect(lambda: self._execute(auto_run=False))
+        bottom.addWidget(fill_only_btn)
+
+        run_now_btn = QPushButton('▶ 填空并立即查询' if zh else '▶ Fill & Run')
+        apply_button(run_now_btn, 'primary', compact=True)
+        run_now_btn.clicked.connect(lambda: self._execute(auto_run=True))
+        bottom.addWidget(run_now_btn)
+
+        cancel_btn = QPushButton('取消' if zh else 'Cancel')
+        apply_button(cancel_btn, 'ghost', compact=True)
+        cancel_btn.clicked.connect(self.reject)
+        bottom.addWidget(cancel_btn)
+        root.addLayout(bottom)
+
+        self._editing_card_id = ''
+        self._reload_cards()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        from ui.motion import play_dialog_enter
+        play_dialog_enter(self)
+
+    def _reload_cards(self, select_id: str = ''):
+        from tools.sql_quick_cards import load_quick_cards
+        self._cards = load_quick_cards()
+        self.card_list.blockSignals(True)
+        self.card_list.clear()
+        target_row = 0
+        for idx, card in enumerate(self._cards):
+            params = card.get('params') or []
+            p_badge = f"（{len(params)} 个参数）" if params else '（无参直查）'
+            item = QListWidgetItem(f"{card.get('title') or '未命名'} {p_badge}")
+            item.setData(Qt.ItemDataRole.UserRole, card)
+            self.card_list.addItem(item)
+            if select_id and card.get('id') == select_id:
+                target_row = idx
+        self.card_list.blockSignals(False)
+        if self._cards:
+            self.card_list.setCurrentRow(target_row)
+            self._on_card_selected(target_row)
+        else:
+            self._start_new_card()
+
+    def _on_card_selected(self, row: int):
+        if row < 0 or row >= len(self._cards):
+            return
+        card = self._cards[row]
+        self._editing_card_id = '' if card.get('builtin') else str(card.get('id') or '')
+        self.title_edit.setText(str(card.get('title') or ''))
+        self.sql_edit.blockSignals(True)
+        self.sql_edit.setPlainText(str(card.get('sql') or ''))
+        self.sql_edit.blockSignals(False)
+        self.del_btn.setEnabled(not bool(card.get('builtin')))
+        self._rebuild_param_inputs()
+        if self._param_inputs:
+            first_input = next(iter(self._param_inputs.values()))
+            first_input.setFocus()
+
+    def _start_new_card(self):
+        self._editing_card_id = ''
+        self.card_list.clearSelection()
+        self.title_edit.clear()
+        self.sql_edit.setPlainText('SELECT * FROM TABLE_NAME WHERE BILL_NO = :bill_no')
+        self.title_edit.setFocus()
+
+    def _start_from_editor(self):
+        self._editing_card_id = ''
+        self.card_list.clearSelection()
+        self.title_edit.clear()
+        self.sql_edit.setPlainText(self._seed_sql)
+        self.title_edit.setFocus()
+
+    def _rebuild_param_inputs(self):
+        from tools.sql_quick_cards import extract_sql_named_params
+        old_vals = {k: w.text() for k, w in self._param_inputs.items()}
+        while self.params_form.rowCount():
+            self.params_form.removeRow(0)
+        self._param_inputs.clear()
+        params = extract_sql_named_params(self.sql_edit.toPlainText())
+        if not params:
+            hint = QLabel('当前 SQL 无 :参数 占位符，可直接点击下方「填空并立即查询」运行。' if self.language == 'zh' else 'No :param placeholders; click Run directly.')
+            hint.setObjectName('field-hint')
+            self.params_form.addRow(hint)
+            return
+        for name in params:
+            inp = QLineEdit(old_vals.get(name, ''))
+            inp.setPlaceholderText(f'输入 :{name} 的值（回车直接查询）' if self.language == 'zh' else f'Value for :{name}')
+            inp.returnPressed.connect(lambda: self._execute(auto_run=True))
+            self._param_inputs[name] = inp
+            self.params_form.addRow(f':{name}', inp)
+
+    def _save_card(self):
+        from tools.sql_quick_cards import SqlQuickCardError, upsert_quick_card
+        try:
+            saved = upsert_quick_card(
+                self.title_edit.text(),
+                self.sql_edit.toPlainText(),
+                dialect=self._dialect,
+                card_id=self._editing_card_id,
+            )
+        except SqlQuickCardError as exc:
+            show_warning(self, '保存速查卡', str(exc))
+            return
+        self._reload_cards(select_id=str(saved.get('id') or ''))
+        self.status_lbl.setText(f"✓ 已保存速查卡「{saved.get('title')}」")
+
+    def _delete_current_card(self):
+        from tools.sql_quick_cards import delete_quick_card
+        row = self.card_list.currentRow()
+        if row < 0 or row >= len(self._cards):
+            return
+        card = self._cards[row]
+        if card.get('builtin'):
+            return
+        delete_quick_card(str(card.get('id') or ''))
+        self._reload_cards()
+
+    def _execute(self, *, auto_run: bool):
+        from tools.sql_quick_cards import SqlQuickCardError, render_quick_card_sql
+        values = {name: edit.text() for name, edit in self._param_inputs.items()}
+        try:
+            rendered = render_quick_card_sql(
+                self.sql_edit.toPlainText(),
+                values,
+                dialect=self._dialect,
+            )
+        except SqlQuickCardError as exc:
+            show_warning(self, '业务速查卡', str(exc))
+            return
+        self._result_sql = rendered
+        self._result_title = self.title_edit.text().strip() or '速查'
+        self._result_auto_run = bool(auto_run)
+        self.accept()
+
+    def chosen_execution(self) -> tuple[str, str, bool]:
+        return self._result_sql, self._result_title, self._result_auto_run

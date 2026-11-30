@@ -3,7 +3,7 @@ import csv
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QFrame, QHeaderView,
+    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QHeaderView,
     QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy, QTabWidget,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
@@ -65,11 +65,15 @@ class CreditCodePanel(QWidget):
         root.setSpacing(12)
         self._root_layout = root
 
+        self.bundle_btn = QPushButton()
+        apply_button(self.bundle_btn, 'primary', compact=True)
+        self.bundle_btn.clicked.connect(self._open_test_bundle_dialog)
         self.guide_btn = make_guide_button(self._start_guided_tour, self.language, self)
         header, self.title, self.subtitle = make_page_header(
             '测试数据',
             '个人证件 / 单位证件 / 车辆 VIN 离线模拟生成，不落盘',
             'document-id',
+            primary_button=self.bundle_btn,
             trailing=self.guide_btn,
         )
         root.addWidget(header)
@@ -693,6 +697,12 @@ class CreditCodePanel(QWidget):
             if zh else
             'Offline ID documents & vehicle VIN test data. Nothing is saved.'
         )
+        if hasattr(self, 'bundle_btn'):
+            self.bundle_btn.setText('⚡ 一键人+车全套要素' if zh else '⚡ Full Test Bundle')
+            self.bundle_btn.setToolTip(
+                '一键生成同地域匹配的「姓名 + 身份证 + 手机号 + 车牌 + VIN + 发动机号 + 银行卡 + 企业信用代码」并复制'
+                if zh else 'Generate & copy coherent Person + Vehicle + Company test bundle'
+            )
         if hasattr(self, 'guide_btn'):
             self.guide_btn.setText('引导' if zh else 'Guide')
         self.category_tabs.setTabText(0, '个人证件' if zh else 'Personal Documents')
@@ -756,3 +766,142 @@ class CreditCodePanel(QWidget):
         self._update_table()
         if not self._results:
             self.result_label.setText('选择个人或单位证件后生成' if zh else 'Choose personal or unit documents to generate')
+
+    def _open_test_bundle_dialog(self):
+        dlg = _TestBundleDialog(language=self.language, parent=self)
+        dlg.exec()
+
+
+class _TestBundleDialog(QDialog):
+    """测试录单专用：一键生成并自动复制同地域「人 + 车 + 银行卡 + 企业」全套模拟要素。"""
+
+    def __init__(self, *, language: str = 'zh', parent=None):
+        super().__init__(parent)
+        self.language = language
+        self._bundle: dict = {}
+        zh = language == 'zh'
+        self.setWindowTitle('⚡ 一键人+车全套测试要素包' if zh else '⚡ Coherent Test Data Bundle')
+        from ui.dialog_buttons import clamp_dialog_geometry
+        clamp_dialog_geometry(self, 620, 480, min_width=520, min_height=400)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 14, 18, 14)
+        layout.setSpacing(10)
+
+        top = QHBoxLayout()
+        top.setSpacing(10)
+        self.bank_cb = QCheckBox('含模拟银行卡号（Luhn 校验）' if zh else 'Include Bank Card')
+        self.bank_cb.setChecked(True)
+        self.bank_cb.toggled.connect(self._refresh_table_and_copy)
+        top.addWidget(self.bank_cb)
+
+        self.unit_cb = QCheckBox('含企业名称与统一信用代码' if zh else 'Include Company & USCC')
+        self.unit_cb.setChecked(True)
+        self.unit_cb.toggled.connect(self._refresh_table_and_copy)
+        top.addWidget(self.unit_cb)
+        top.addStretch(1)
+
+        self.regen_btn = QPushButton('🔄 换一套并复制' if zh else '🔄 Regenerate & Copy')
+        apply_button(self.regen_btn, 'primary', compact=True)
+        self.regen_btn.clicked.connect(self._regenerate)
+        top.addWidget(self.regen_btn)
+        layout.addLayout(top)
+
+        self.status_lbl = QLabel()
+        self.status_lbl.setObjectName('field-hint')
+        layout.addWidget(self.status_lbl)
+
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(
+            ['要素字段', '测试值（同省份联动校验有效）', '单拷'] if zh else ['Field', 'Value', 'Copy']
+        )
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(34)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(0, 128)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(2, 76)
+        self.table.itemDoubleClicked.connect(self._on_item_double_clicked)
+        layout.addWidget(self.table, 1)
+
+        bottom = QHBoxLayout()
+        hint = QLabel('打开即已复制整套文本；双击任意行或点右侧「复制」可单独复制单个号码。' if zh else 'Double-click any row to copy single field.')
+        hint.setObjectName('field-hint')
+        bottom.addWidget(hint, 1)
+        copy_all_btn = QPushButton('复制整套文本' if zh else 'Copy Bundle')
+        apply_button(copy_all_btn, 'secondary', compact=True, icon='copy', icon_size=15)
+        copy_all_btn.clicked.connect(self._copy_whole_bundle)
+        bottom.addWidget(copy_all_btn)
+        close_btn = QPushButton('关闭' if zh else 'Close')
+        apply_button(close_btn, 'ghost', compact=True)
+        close_btn.clicked.connect(self.accept)
+        bottom.addWidget(close_btn)
+        layout.addLayout(bottom)
+
+        self._regenerate()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        from ui.motion import play_dialog_enter
+        play_dialog_enter(self)
+
+    def _regenerate(self):
+        from tools.test_bundle import generate_test_bundle
+        self._bundle = generate_test_bundle(include_unit=True, include_bank_card=True)
+        self._refresh_table_and_copy()
+
+    def _refresh_table_and_copy(self):
+        from tools.test_bundle import bundle_preview_rows
+        zh = self.language == 'zh'
+        rows = bundle_preview_rows(
+            self._bundle,
+            include_unit=self.unit_cb.isChecked(),
+            include_bank_card=self.bank_cb.isChecked(),
+            language=self.language,
+        )
+        self.table.setRowCount(len(rows))
+        for r_idx, (label_text, val_text) in enumerate(rows):
+            lbl = QTableWidgetItem(label_text)
+            lbl.setData(Qt.ItemDataRole.UserRole, val_text)
+            val = QTableWidgetItem(val_text)
+            val.setData(Qt.ItemDataRole.UserRole, val_text)
+            self.table.setItem(r_idx, 0, lbl)
+            self.table.setItem(r_idx, 1, val)
+            btn = QPushButton('复制' if zh else 'Copy')
+            apply_button(btn, 'ghost', compact=True)
+            btn.clicked.connect(lambda _=False, v=val_text, k=label_text: self._copy_single(k, v))
+            self.table.setCellWidget(r_idx, 2, btn)
+            self.table.setRowHeight(r_idx, 34)
+        self._copy_whole_bundle()
+
+    def _copy_single(self, label_text: str, value: str):
+        if not value:
+            return
+        QApplication.clipboard().setText(value)
+        self.status_lbl.setText(
+            f'✓ 已单独复制【{label_text}】：{value}' if self.language == 'zh' else f'✓ Copied {label_text}: {value}'
+        )
+
+    def _on_item_double_clicked(self, item: QTableWidgetItem):
+        val = str(item.data(Qt.ItemDataRole.UserRole) or item.text() or '')
+        row = item.row()
+        lbl_item = self.table.item(row, 0)
+        label_text = lbl_item.text() if lbl_item else ''
+        self._copy_single(label_text, val)
+
+    def _copy_whole_bundle(self):
+        from tools.test_bundle import format_test_bundle_text
+        text = format_test_bundle_text(
+            self._bundle,
+            include_unit=self.unit_cb.isChecked(),
+            include_bank_card=self.bank_cb.isChecked(),
+            language=self.language,
+        )
+        QApplication.clipboard().setText(text)
+        self.status_lbl.setText(
+            f"✓ 已自动复制整套要素到剪贴板（{self._bundle.get('name', '')} · {self._bundle.get('plate', '')}）"
+            if self.language == 'zh' else '✓ Copied full bundle to clipboard'
+        )

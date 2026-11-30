@@ -438,6 +438,10 @@ class DashboardPanel(QWidget):
         apply_button(self.hero_daily, 'ghost', compact=True, icon='daily-report')
         self.hero_daily.clicked.connect(lambda: self.navigate_requested.emit(9))
         hero_acts.addWidget(self.hero_daily)
+        self.hero_quick_jot = QPushButton('随手记')
+        apply_button(self.hero_quick_jot, 'ghost', compact=True, icon='edit')
+        self.hero_quick_jot.clicked.connect(self._open_quick_jot)
+        hero_acts.addWidget(self.hero_quick_jot)
         hero_acts.addStretch(1)
         left_hero.addLayout(hero_acts)
 
@@ -846,6 +850,14 @@ class DashboardPanel(QWidget):
         self._quote_offset += 1
         self._update_daily_quote()
 
+    def _open_quick_jot(self):
+        win = self.window()
+        opener = getattr(win, 'open_quick_jot', None)
+        if callable(opener):
+            opener()
+        else:
+            self.navigate_requested.emit(9)
+
     def refresh(self, preferred_release_month=None):
         """刷新工作台。preferred 仅在有明确目标月份时传入；普通刷新保留用户有效月份选择。"""
         self.setUpdatesEnabled(False)
@@ -1224,6 +1236,8 @@ class DashboardPanel(QWidget):
         zh = language == 'zh'
         self.overview_title.setText('上线总览' if zh else 'Release overview')
         self.hero_daily.setText('写日报' if zh else 'Write daily')
+        if hasattr(self, 'hero_quick_jot'):
+            self.hero_quick_jot.setText('随手记' if zh else 'Quick Jot')
         for button, tool in zip(self.prism_tool_buttons, get_dashboard_quick_tools()):
             nav = get_nav_item(tool['i'])
             button.setText(tool['zh'] if zh else nav.name_en)

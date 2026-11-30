@@ -63,6 +63,9 @@ class AgentQueryTool:
         if not isinstance(context, RunContext):
             return _failure("ARGUMENT_INVALID", "工具缺少宿主运行上下文", query_id=call_id)
 
+        if isinstance(arguments, Mapping):
+            from .policy import _relax_model_arguments
+            arguments = _relax_model_arguments("query_readonly", dict(arguments))
         unknown = set(arguments) - _QUERY_ARGUMENTS
         if unknown:
             return _failure("ARGUMENT_INVALID", "工具参数不在固定结构中", query_id=call_id)
@@ -226,15 +229,19 @@ def _as_tool_result(value: Any, query_id: str) -> ToolResult:
             elapsed_ms=value.elapsed_ms,
         )
     if isinstance(value, QueryResult):
-        data = {
-            "columns": tuple(dict(column) for column in value.columns),
-            "rows": tuple(tuple(row) for row in value.rows),
-            "row_count": len(value.rows),
-        }
+        if value.ok:
+            data: Any = {
+                "columns": tuple(dict(column) for column in value.columns),
+                "rows": tuple(tuple(row) for row in value.rows),
+                "row_count": len(value.rows),
+            }
+        else:
+            msg = str(getattr(value, "error_message", "") or "").strip()
+            data = {"message": msg} if msg else None
         return ToolResult(
             ok=value.ok,
             code=value.code,
-            data=data if value.ok else None,
+            data=data,
             evidence_id=value.evidence_id,
             query_id=value.query_id or query_id,
             truncated=value.truncated,

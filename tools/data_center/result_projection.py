@@ -30,8 +30,8 @@ DEFAULT_MAX_ROWS = 50
 HARD_MAX_ROWS = 100
 MAX_FETCH_ROWS = 201
 DEFAULT_MAX_CELL_CHARS = 512
-DEFAULT_MAX_RESULT_BYTES = 12 * 1024
-DEFAULT_MAX_CUMULATIVE_BYTES = 48 * 1024
+DEFAULT_MAX_RESULT_BYTES = 32 * 1024
+DEFAULT_MAX_CUMULATIVE_BYTES = 256 * 1024
 DEFAULT_MAX_COLUMNS = 100
 
 _MISSING = object()
@@ -51,15 +51,15 @@ _HOST_MESSAGE_CODES = frozenset({
 
 
 def _public_failure_message(code: Any, data: Any) -> str:
-    """Show host-authored failures. Hide driver text, paths, and SQL."""
+    """Show host-authored or redacted SQL diagnostics. Hide paths, URLs, and secrets."""
 
     if str(code or "") not in _HOST_MESSAGE_CODES or not isinstance(data, Mapping):
         return _GENERIC_FAILURE
     message = data.get("message")
     if not isinstance(message, str):
         return _GENERIC_FAILURE
-    text = message.strip()
-    if not text or len(text) > 160 or any(ord(char) < 32 for char in text):
+    text = redact_error(mask_private_ipv4(mask_private_ipv6(message.strip())))
+    if not text or len(text) > 240 or any(ord(char) < 32 for char in text):
         return _GENERIC_FAILURE
     if "://" in text or "\\" in text or "/" in text:
         return _GENERIC_FAILURE

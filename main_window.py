@@ -826,7 +826,7 @@ class MainWindow(QMainWindow):
         from panels.personal_panel import PersonalPanel
         panel = PersonalPanel(self.language)
         panel.reminder_due.connect(self._show_private_notification)
-        panel.reports_changed.connect(self._push_dashboard_summary)
+        panel.reports_changed.connect(self._on_personal_reports_changed)
         self._mount_panel(8, panel)
         self.personal_panel = panel
         self._apply_panel_chrome(panel)
@@ -857,6 +857,7 @@ class MainWindow(QMainWindow):
             return self.format_panel
         from panels.format_panel import FormatToolsPanel
         panel = FormatToolsPanel(self.language)
+        panel.send_to_data_center.connect(self._open_sql_in_data_center)
         self._mount_panel(10, panel)
         self.format_panel = panel
         self._apply_panel_chrome(panel)
@@ -866,6 +867,10 @@ class MainWindow(QMainWindow):
         """设置 ↔ 日报提醒 / 悬浮栏：双方都创建后才接线。"""
         settings = self.settings_panel
         personal = self.personal_panel
+        if settings is not None and not getattr(self, '_wired_main_reminder', False):
+            if hasattr(settings, 'reminder_settings_changed'):
+                settings.reminder_settings_changed.connect(self._on_reminder_settings_changed)
+                self._wired_main_reminder = True
         if settings is not None and personal is not None:
             if hasattr(settings, 'reminder_settings_changed') and not getattr(self, '_wired_reminder', False):
                 settings.reminder_settings_changed.connect(personal.reload_reminder_settings)
@@ -904,6 +909,8 @@ class MainWindow(QMainWindow):
             )
         if self.hotkey_service is None:
             self._setup_hotkeys()
+        if getattr(self, '_daily_reminder_timer', None) is None:
+            self._setup_daily_reminder_scheduler()
 
     def _panel_needs_create(self, nav_index: int) -> bool:
         nav_index = canonical_nav_index(nav_index)
@@ -1727,6 +1734,8 @@ class MainWindow(QMainWindow):
         act_en.triggered.connect(lambda: self._set_language(1))
         hotkey = menu.addAction('悬浮栏  Ctrl+Shift+P' if zh else 'Floating bar  Ctrl+Shift+P')
         hotkey.triggered.connect(self.toggle_quick_panel)
+        jot_act = menu.addAction('随手记（记录今日工作）' if zh else 'Quick Jot (Log Today)')
+        jot_act.triggered.connect(self.open_quick_jot)
         menu.addSeparator()
         about = menu.addAction('关于' if zh else 'About')
         about.triggered.connect(self._show_about)
@@ -2078,6 +2087,7 @@ class MainWindow(QMainWindow):
         panel.open_gateway.connect(self._open_gateway_from_iface)
         panel.open_format_json.connect(self._open_format_json)
         panel.open_format_xml.connect(self._open_format_xml)
+        panel.record_issue_requested.connect(self._record_iface_issue_to_daily)
         self._mount_panel(11, panel)
         self.interface_debug_panel = panel
         self._apply_panel_chrome(panel)
@@ -2358,6 +2368,9 @@ class MainWindow(QMainWindow):
             date_str = str(payload.get('date') or '').strip()
             QTimer.singleShot(0, lambda d=date_str: self._open_daily_report(d))
             return {'ok': True}
+        if payload.get('action') == 'open_quick_jot':
+            QTimer.singleShot(0, self.open_quick_jot)
+            return {'ok': True}
         result = home_actions.handle(payload)
         if result.get('changed'):
             # 写入后异步刷新：首页 summary 与已打开的需求管理/日报页同步，不阻塞本次返回
@@ -2381,6 +2394,24 @@ class MainWindow(QMainWindow):
             self.user_chip.setText(_user_initials(name))
         QTimer.singleShot(0, self._push_dashboard_summary)
 
+    def _on_personal_reports_changed(self):
+        self._push_dashboard_summary()
+        self._refresh_quick_jot_surfaces()
+
+    def _refresh_quick_jot_surfaces(self):
+        popup = getattr(self, 'quick_jot_popup', None)
+        if popup is not None and popup.isVisible():
+            try:
+                popup.jot.refresh_context()
+            except Exception:
+                pass
+        qp = getattr(self, 'quick_panel', None)
+        if qp is not None and hasattr(qp, 'refresh_jot'):
+            try:
+                qp.refresh_jot()
+            except Exception:
+                pass
+
     def _after_home_action_change(self, daily_date: str = ''):
         self._push_dashboard_summary()
         panel = getattr(self, 'requirement_panel', None)
@@ -2396,6 +2427,7 @@ class MainWindow(QMainWindow):
                 daily_tab.reload_from_store(force_reload_date=daily_date)
             except Exception:
                 pass
+        self._refresh_quick_jot_surfaces()
 
     def _on_web_create_requirement(self):
         """Web 首页点击 '+ 新建需求'：切换到需求管理并直接弹出新增对话框。"""
@@ -2589,6 +2621,52 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    def _open_sql_in_data_center(self, sql: str):
+        snippet = str(sql or '').strip()
+        if not snippet:
+            return
+        QApplication.clipboard().setText(snippet)
+        self._show_panel(14)
+        panel = getattr(self, _DATA_CENTER_ATTR, None)
+        if panel is not None:
+            try:
+                workspace = panel._active_workspace() if hasattr(panel, '_active_workspace') else None
+                host = getattr(workspace, 'host', None) if workspace is not None else None
+                if host is not None and callable(getattr(host, '_new_sql_tab', None)):
+                    host._new_sql_tab(snippet, title='MyBatis SQL')
+                    self.status_bar.showMessage(
+                        '已将拼装好的 SQL 送入数据中心新建查询页签（未自动执行，核对后点运行）'
+                        if self.language == 'zh' else
+                        'Opened stitched SQL in Data Center query tab',
+                        5000,
+                    )
+                    return
+            except Exception:
+                pass
+        self.status_bar.showMessage(
+            '已切到数据中心并将 SQL 复制到剪贴板，双击左侧连接打开工作区后可直接粘贴查询'
+            if self.language == 'zh' else
+            'Switched to Data Center and copied SQL to clipboard',
+            5000,
+        )
+
+    def _record_iface_issue_to_daily(self, jot_line: str):
+        text = str(jot_line or '').strip()
+        if not text:
+            return
+        res = self._handle_home_action({
+            'action': 'add_day_note',
+            'field': 'issues',
+            'text': text,
+        })
+        if res.get('ok'):
+            self.status_bar.showMessage(
+                '✓ 已将该接口异常记入今日「问题与风险」（可在随手记或日报查看）'
+                if self.language == 'zh' else
+                '✓ Logged interface issue into today\'s Daily Report',
+                4500,
+            )
+
     def _open_gateway_from_iface(self, payload):
         """接口排查送入：支持纯文本报文，或 dict{cipher,key}。"""
         self._show_panel(5)
@@ -2704,14 +2782,13 @@ class MainWindow(QMainWindow):
             from ui.theme_manager import ThemeManager, DEFAULT_THEME_ID, resolve_theme_id
             target_theme = resolve_theme_id(candidate.get('ui_theme', DEFAULT_THEME_ID))
             target_font_size = int(candidate.get('font_size', 12))
-            already_applied = (
-                not persist
-                and app is not None
+            theme_unchanged = (
+                app is not None
                 and app.property('ui_theme') == target_theme
                 and app.property('ui_font_size') == target_font_size
                 and bool(app.styleSheet())
             )
-            if not already_applied:
+            if not theme_unchanged:
                 ThemeManager.instance().apply(
                     app,
                     target_theme,
@@ -2870,6 +2947,7 @@ class MainWindow(QMainWindow):
 
     def _setup_hotkeys(self):
         from ui.hotkey_service import HotkeyService
+        from tools.daily_reports import load_reminder_settings
         if self.quick_panel is None:
             # 热键回调在服务创建时再绑悬浮栏
             self.hotkey_service = HotkeyService(QApplication.instance(), self.toggle_quick_panel)
@@ -2879,6 +2957,126 @@ class MainWindow(QMainWindow):
             lambda: self.status_bar.showMessage('Ctrl+Shift+P 已被其他程序占用', 5000)
         )
         self.hotkey_service.register()
+
+        reminder_cfg = load_reminder_settings()
+        jot_spec = str(reminder_cfg.get('quick_jot_hotkey') or 'Alt+Shift+D').strip()
+        self.quick_jot_hotkey = HotkeyService(
+            QApplication.instance(),
+            self.toggle_quick_jot,
+            hotkey_id=0x504A,
+            spec=jot_spec,
+        )
+        self.quick_jot_hotkey.registration_failed.connect(
+            lambda: self.status_bar.showMessage(f'随手记热键 {self.quick_jot_hotkey.spec} 已被占用，可在设置中修改', 5000)
+        )
+        if jot_spec:
+            self.quick_jot_hotkey.register()
+
+    def _ensure_quick_jot_popup(self):
+        popup = getattr(self, 'quick_jot_popup', None)
+        if popup is not None:
+            return popup
+        from ui.quick_jot_popup import QuickJotPopup
+        popup = QuickJotPopup(
+            language=self.language,
+            add_note_handler=self._handle_home_action,
+            delete_note_handler=self._handle_home_action,
+            open_daily_handler=self._open_daily_from_popup,
+            reminder_action_handler=self._handle_reminder_popup_action,
+        )
+        self.quick_jot_popup = popup
+        return popup
+
+    def _open_daily_from_popup(self, date_str: str = '') -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        self._open_daily_report(date_str)
+
+    def open_quick_jot(self) -> None:
+        if getattr(self, '_shutting_down', False):
+            return
+        popup = self._ensure_quick_jot_popup()
+        popup.set_language(self.language)
+        popup.open_focused()
+
+    def toggle_quick_jot(self) -> None:
+        if getattr(self, '_shutting_down', False):
+            return
+        popup = getattr(self, 'quick_jot_popup', None)
+        if popup is not None and popup.isVisible():
+            if getattr(popup, '_gentle_mode', False):
+                popup.open_focused()
+            else:
+                popup.dismiss()
+            return
+        self.open_quick_jot()
+
+    def _setup_daily_reminder_scheduler(self) -> None:
+        if os.environ.get('QT_QPA_PLATFORM') == 'offscreen':
+            return
+        self._daily_reminder_timer = QTimer(self)
+        self._daily_reminder_timer.setInterval(20000)
+        self._daily_reminder_timer.timeout.connect(self._check_daily_reminder_tick)
+        self._daily_reminder_timer.start()
+        QTimer.singleShot(3500, self._check_daily_reminder_tick)
+
+    def _check_daily_reminder_tick(self) -> None:
+        if getattr(self, '_shutting_down', False):
+            return
+        popup = getattr(self, 'quick_jot_popup', None)
+        if popup is not None and popup.isVisible():
+            return
+        from tools.daily_reports import check_due_reminder_slot, load_reminder_settings
+        settings = load_reminder_settings()
+        slot = check_due_reminder_slot(settings)
+        if not slot:
+            return
+        self.open_quick_jot_reminder(slot)
+
+    def open_quick_jot_reminder(self, slot: str = 'evening') -> None:
+        if getattr(self, '_shutting_down', False):
+            return
+        popup = self._ensure_quick_jot_popup()
+        popup.set_language(self.language)
+        anchor = None
+        qp = getattr(self, 'quick_panel', None)
+        if qp is not None and qp.isVisible():
+            anchor = qp.pos()
+        popup.open_gentle_reminder(slot=slot, anchor_pos=anchor)
+
+    def _handle_reminder_popup_action(self, slot: str, action: str) -> None:
+        from tools.daily_reports import (
+            load_reminder_settings,
+            mark_reminder_handled,
+            save_reminder_settings,
+        )
+        current = load_reminder_settings()
+        updated = mark_reminder_handled(current, slot=slot, action=action)
+        normalized = save_reminder_settings(updated)
+        personal = getattr(self, 'personal_panel', None)
+        if personal is not None and hasattr(personal, 'reload_reminder_settings'):
+            try:
+                personal.reload_reminder_settings(normalized)
+            except Exception:
+                pass
+        sp = getattr(self, 'settings_panel', None)
+        if sp is not None and hasattr(sp, 'reload_reminder_from_store'):
+            try:
+                sp.reload_reminder_from_store()
+            except Exception:
+                pass
+
+    def _on_reminder_settings_changed(self, settings: dict | None = None) -> None:
+        from tools.daily_reports import load_reminder_settings
+        cfg = settings if isinstance(settings, dict) else load_reminder_settings()
+        jot_hk = getattr(self, 'quick_jot_hotkey', None)
+        spec = str(cfg.get('quick_jot_hotkey') or '').strip()
+        if jot_hk is not None:
+            jot_hk.rebind(spec)
+        popup = getattr(self, 'quick_jot_popup', None)
+        if popup is not None:
+            popup.set_hotkey_hint(spec)
 
     def _setup_clock(self):
         self._clock_timer = QTimer(self)
@@ -3100,6 +3298,19 @@ class MainWindow(QMainWindow):
         self._shutdown_finalized = True
         if self.hotkey_service:
             self.hotkey_service.unregister()
+        jot_hotkey = getattr(self, 'quick_jot_hotkey', None)
+        if jot_hotkey is not None:
+            jot_hotkey.unregister()
+        rem_timer = getattr(self, '_daily_reminder_timer', None)
+        if rem_timer is not None:
+            rem_timer.stop()
+        jot_popup = getattr(self, 'quick_jot_popup', None)
+        if jot_popup is not None:
+            try:
+                jot_popup.close()
+                jot_popup.deleteLater()
+            except Exception:
+                pass
         keep_awake_service = getattr(self, 'keep_awake_service', None)
         if keep_awake_service:
             keep_awake_service.stop()

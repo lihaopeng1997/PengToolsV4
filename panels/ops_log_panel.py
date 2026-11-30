@@ -28,13 +28,13 @@ _REMOTE_FILE_ICON_PROVIDER = QFileIconProvider()
 from tools.ops_ssh import (
     DEFAULT_CATEGORY_NAME, UNCATEGORIZED_ID, OpsSshError,
     build_export_jobs, build_remote_grep_command, category_name_map, close_ssh_client,
-    decrypt_secret, delete_category, ensure_category, exec_remote, extract_logs_parallel,
+    decrypt_secret, delete_category, delete_log_preset, ensure_category, exec_remote, extract_logs_parallel,
     download_remote_file, format_connection_ok, list_remote_dir, list_remote_log_files,
     load_categories, load_log_settings, safe_download_filename,
     load_server_store, load_servers, make_job_key, open_ssh_client, paramiko_available,
     parent_remote_path, primary_log_path, remote_home_dir, save_log_settings,
     parse_keywords, save_server_store, save_servers, server_has_credentials, server_services,
-    split_extra_keywords, test_connection,
+    split_extra_keywords, test_connection, upsert_log_preset,
 )
 from tools.ops_cmd_history import append_command, command_list, load_history, save_history
 from ui.button_busy_ring import set_button_busy
@@ -2574,6 +2574,29 @@ class OpsLogPanel(QWidget):
         bar_grid.setColumnStretch(0, 3)
         bar_grid.setColumnStretch(2, 2)
         bar_l.addLayout(bar_grid)
+        # 排障速查预设条：保存常用服务器组+日志路径+上下文，粘贴单号/TraceId 回车即刻捞日志
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(6)
+        self.preset_lbl = QLabel('排障预设:' if self.language == 'zh' else 'Preset:')
+        self.preset_lbl.setObjectName('small-label')
+        preset_row.addWidget(self.preset_lbl)
+        self.preset_combo = QComboBox()
+        size_pick_combo(self.preset_combo, 180)
+        self.preset_combo.currentIndexChanged.connect(self._on_log_preset_selected)
+        preset_row.addWidget(self.preset_combo)
+        self.save_preset_btn = QPushButton('存为预设' if self.language == 'zh' else 'Save preset')
+        apply_button(self.save_preset_btn, 'secondary', compact=True)
+        self.save_preset_btn.setFixedHeight(24)
+        self.save_preset_btn.setToolTip('将左侧当前勾选的服务器服务与上下文行数保存为常用单号排障预设')
+        self.save_preset_btn.clicked.connect(self._save_current_as_log_preset)
+        preset_row.addWidget(self.save_preset_btn)
+        self.del_preset_btn = QPushButton('删除预设' if self.language == 'zh' else 'Delete')
+        apply_button(self.del_preset_btn, 'ghost', compact=True)
+        self.del_preset_btn.setFixedHeight(24)
+        self.del_preset_btn.clicked.connect(self._delete_selected_log_preset)
+        preset_row.addWidget(self.del_preset_btn)
+        preset_row.addStretch(1)
+        bar_l.addLayout(preset_row)
         # 常用异常关键字快捷芯片（一键填入/追加，生产快速排障少敲字）
         quick_kw_row = QHBoxLayout()
         quick_kw_row.setSpacing(6)
@@ -2654,6 +2677,30 @@ class OpsLogPanel(QWidget):
         preview_head.addWidget(self.preview_open_btn)
         preview_head.addWidget(self.preview_copy_btn)
         preview_l.addLayout(preview_head)
+        self.stack_pin_banner = QFrame()
+        self.stack_pin_banner.setObjectName('ops-stack-pin-banner')
+        self.stack_pin_banner.setStyleSheet(
+            'QFrame#ops-stack-pin-banner {'
+            ' background: #F5F1FF; border: 1px solid #D7CCF6; border-radius: 8px;'
+            '}'
+            'QLabel#ops-stack-pin-text { color: #3A2A78; font-size: 12px; font-weight: 600; background: transparent; }'
+        )
+        pin_row = QHBoxLayout(self.stack_pin_banner)
+        pin_row.setContentsMargins(10, 6, 10, 6)
+        pin_row.setSpacing(8)
+        self.stack_pin_label = QLabel()
+        self.stack_pin_label.setObjectName('ops-stack-pin-text')
+        self.stack_pin_label.setWordWrap(True)
+        self.stack_pin_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        pin_row.addWidget(self.stack_pin_label, 1)
+        self.stack_pin_copy_btn = QPushButton('复制首帧' if self.language == 'zh' else 'Copy frame')
+        apply_button(self.stack_pin_copy_btn, 'secondary', compact=True)
+        self.stack_pin_copy_btn.setFixedHeight(24)
+        self.stack_pin_copy_btn.clicked.connect(self._copy_pinned_stack_frame)
+        pin_row.addWidget(self.stack_pin_copy_btn)
+        self._pinned_stack_summary = ''
+        self.stack_pin_banner.hide()
+        preview_l.addWidget(self.stack_pin_banner)
         self.result_preview = QPlainTextEdit()
         self.result_preview.setObjectName('ops-capture-preview')
         self.result_preview.setReadOnly(True)
@@ -3400,6 +3447,7 @@ class OpsLogPanel(QWidget):
             self.tail_spin.setValue(int(s.get('tail_lines') or 100))
         if hasattr(self, 'export_dir_edit'):
             self.export_dir_edit.setText(str(s.get('export_dir') or ''))
+        self._reload_log_presets_combo(s.get('presets'))
         # 会话模式默认展示远端目录；设置项仅控制「是否默认展开」
         if hasattr(self, 'remote_toggle_btn'):
             show = bool(s.get('show_remote_browser', True))
@@ -4434,7 +4482,6 @@ class OpsLogPanel(QWidget):
             host.setFlags(
                 Qt.ItemFlag.ItemIsEnabled
                 | Qt.ItemFlag.ItemIsUserCheckable
-                | Qt.ItemFlag.ItemIsAutoTristate
             )
             host.setCheckState(0, Qt.CheckState.Checked if server.get('enabled', True) else Qt.CheckState.Unchecked)
             host.setData(0, Qt.ItemDataRole.UserRole, {'type': 'server', 'server_id': server.get('id')})
@@ -4490,19 +4537,44 @@ class OpsLogPanel(QWidget):
         if column != 0 or item is None:
             return
         data = item.data(0, Qt.ItemDataRole.UserRole)
-        if not isinstance(data, dict) or data.get('type') != 'server':
+        if not isinstance(data, dict):
             return
-        # 服务器勾选 → 同步子服务
-        state = item.checkState(0)
+        node_type = data.get('type')
         tree = self.export_server_list
-        tree.blockSignals(True)
-        for i in range(item.childCount()):
-            ch = item.child(i)
-            if ch is None or not (ch.flags() & Qt.ItemFlag.ItemIsEnabled):
-                continue
-            if ch.flags() & Qt.ItemFlag.ItemIsUserCheckable:
-                ch.setCheckState(0, state if state != Qt.CheckState.PartiallyChecked else Qt.CheckState.Checked)
-        tree.blockSignals(False)
+        if node_type == 'server':
+            state = item.checkState(0)
+            if state == Qt.CheckState.PartiallyChecked:
+                return
+            tree.blockSignals(True)
+            for i in range(item.childCount()):
+                ch = item.child(i)
+                if ch is None or not (ch.flags() & Qt.ItemFlag.ItemIsEnabled):
+                    continue
+                if ch.flags() & Qt.ItemFlag.ItemIsUserCheckable:
+                    ch.setCheckState(0, state)
+            tree.blockSignals(False)
+        elif node_type == 'service':
+            parent = item.parent()
+            if parent is None:
+                return
+            total = 0
+            checked = 0
+            for i in range(parent.childCount()):
+                ch = parent.child(i)
+                if ch is not None and (ch.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+                    total += 1
+                    if ch.checkState(0) == Qt.CheckState.Checked:
+                        checked += 1
+            if total > 0:
+                if checked == 0:
+                    p_state = Qt.CheckState.Unchecked
+                elif checked == total:
+                    p_state = Qt.CheckState.Checked
+                else:
+                    p_state = Qt.CheckState.PartiallyChecked
+                tree.blockSignals(True)
+                parent.setCheckState(0, p_state)
+                tree.blockSignals(False)
 
     def _on_export_tree_context_menu(self, pos):
         """导出树右键菜单：选择/清除指定日志文件。"""
@@ -4681,11 +4753,14 @@ class OpsLogPanel(QWidget):
         return str(path or '')
 
     def _preview_result_row(self, row: int):
-        """右侧预览选中结果的截取内容，并高亮关键字。"""
+        """右侧预览选中结果的截取内容，并高亮关键字与置顶首个业务异常栈帧。"""
         zh = self.language == 'zh'
         path = self._result_row_path(row)
         if not path or not os.path.isfile(path):
             self.result_preview.clear()
+            if hasattr(self, 'stack_pin_banner'):
+                self.stack_pin_banner.hide()
+                self._pinned_stack_summary = ''
             msg_item = self.result_table.item(row, 2) if row >= 0 else None
             self.preview_title.setText(msg_item.text() if msg_item is not None else '')
             return
@@ -4695,6 +4770,8 @@ class OpsLogPanel(QWidget):
                 raw = stream.read(limit + 1)
         except OSError as exc:
             self.result_preview.setPlainText(str(exc))
+            if hasattr(self, 'stack_pin_banner'):
+                self.stack_pin_banner.hide()
             return
         truncated = len(raw) > limit
         text = raw[:limit].decode('utf-8', errors='replace')
@@ -4703,7 +4780,143 @@ class OpsLogPanel(QWidget):
         name = os.path.basename(path)
         suffix = ('（仅预览前 256KB，完整内容双击打开本地文件）' if zh else ' (first 256KB)') if truncated else ''
         self.preview_title.setText(f'{name} · {lines} 行{suffix}' if zh else f'{name} · {lines} lines{suffix}')
+        self._update_stack_pin_banner(text)
         self._highlight_preview_terms()
+
+    def _update_stack_pin_banner(self, text: str):
+        if not hasattr(self, 'stack_pin_banner'):
+            return
+        sample = str(text or '')[:65536]
+        if ('Exception' not in sample and 'Error' not in sample and 'Throwable' not in sample) or '\tat ' not in sample and '  at ' not in sample:
+            self.stack_pin_banner.hide()
+            self._pinned_stack_summary = ''
+            return
+        try:
+            from tools.text_dev_helpers import extract_java_stack
+            info = extract_java_stack(sample)
+        except Exception:
+            self.stack_pin_banner.hide()
+            self._pinned_stack_summary = ''
+            return
+        exc_name = str(info.get('first_exception') or '').strip()
+        exc_msg = str(info.get('first_message') or '').strip()
+        biz_at = str(info.get('first_business_at') or '').strip()
+        if not exc_name and not biz_at:
+            self.stack_pin_banner.hide()
+            self._pinned_stack_summary = ''
+            return
+        head = f'{exc_name}: {exc_msg[:80]}' if exc_name and exc_msg else (exc_name or 'Java 异常')
+        pin_text = f'📍 业务首帧定位：{head}' + (f'\n    ↳ {biz_at}' if biz_at else '')
+        self._pinned_stack_summary = str(info.get('summary') or pin_text)
+        self.stack_pin_label.setText(pin_text)
+        self.stack_pin_banner.show()
+
+    def _copy_pinned_stack_frame(self):
+        from PyQt6.QtWidgets import QApplication
+        if self._pinned_stack_summary:
+            QApplication.clipboard().setText(self._pinned_stack_summary)
+
+    def _reload_log_presets_combo(self, presets=None, select_id: str = ''):
+        if not hasattr(self, 'preset_combo'):
+            return
+        zh = self.language == 'zh'
+        items = list(presets) if isinstance(presets, list) else list(load_log_settings().get('presets') or [])
+        self.preset_combo.blockSignals(True)
+        self.preset_combo.clear()
+        self.preset_combo.addItem(
+            '选择单号排障预设（自动勾选集群与上下文）…' if zh else 'Select log preset…',
+            None,
+        )
+        sel_idx = 0
+        for idx, p in enumerate(items, 1):
+            n_targets = len(p.get('selected_keys') or [])
+            self.preset_combo.addItem(f"{p.get('name')}（{n_targets} 路）", p)
+            if select_id and p.get('id') == select_id:
+                sel_idx = idx
+        self.preset_combo.setCurrentIndex(sel_idx)
+        self.preset_combo.blockSignals(False)
+        if hasattr(self, 'del_preset_btn'):
+            self.del_preset_btn.setEnabled(sel_idx > 0)
+
+    def _on_log_preset_selected(self, index: int):
+        if not hasattr(self, 'preset_combo'):
+            return
+        preset = self.preset_combo.itemData(index)
+        if hasattr(self, 'del_preset_btn'):
+            self.del_preset_btn.setEnabled(isinstance(preset, dict))
+        if not isinstance(preset, dict):
+            return
+        wanted = set(preset.get('selected_keys') or [])
+        tree = self.export_server_list
+        tree.blockSignals(True)
+
+        def _apply_node(node):
+            for i in range(node.childCount()):
+                ch = node.child(i)
+                data = ch.data(0, Qt.ItemDataRole.UserRole)
+                if isinstance(data, dict) and data.get('type') == 'service':
+                    jk = str(data.get('job_key') or '')
+                    if ch.flags() & Qt.ItemFlag.ItemIsUserCheckable:
+                        ch.setCheckState(0, Qt.CheckState.Checked if jk in wanted else Qt.CheckState.Unchecked)
+                _apply_node(ch)
+                if isinstance(data, dict) and data.get('type') == 'server':
+                    total = sum(1 for k in range(ch.childCount()) if ch.child(k).flags() & Qt.ItemFlag.ItemIsUserCheckable)
+                    checked = sum(1 for k in range(ch.childCount()) if ch.child(k).checkState(0) == Qt.CheckState.Checked)
+                    if total > 0:
+                        ch.setCheckState(
+                            0,
+                            Qt.CheckState.Unchecked if checked == 0 else (
+                                Qt.CheckState.Checked if checked == total else Qt.CheckState.PartiallyChecked
+                            ),
+                        )
+
+        _apply_node(tree.invisibleRootItem())
+        tree.blockSignals(False)
+        self._refresh_export_selection()
+        if hasattr(self, 'export_context'):
+            self.export_context.setValue(int(preset.get('context_lines') or 20))
+        self.export_keyword.setPlaceholderText(
+            f"已套用「{preset.get('name')}」：直接粘贴业务单号 / TraceId 回车即刻捞日志"
+            if self.language == 'zh' else
+            f"Preset [{preset.get('name')}]: paste TraceId / OrderNo and press Enter"
+        )
+        self.export_keyword.setFocus()
+        self.export_keyword.selectAll()
+
+    def _save_current_as_log_preset(self):
+        zh = self.language == 'zh'
+        selected = self._selected_export_keys()
+        if not selected:
+            show_warning(self, '排障预设' if zh else 'Log Preset', '请先在左侧勾选要纳入预设的服务器与服务日志路径。' if zh else 'Check at least one service path first.')
+            return
+        dlg = QInputDialog(self)
+        dlg.setWindowTitle('保存排障速查预设' if zh else 'Save Log Preset')
+        dlg.setLabelText('预设名称（例如：车险核心投保集群 / 支付网关排障）' if zh else 'Preset name:')
+        dlg.setOkButtonText('保存' if zh else 'Save')
+        dlg.setCancelButtonText('取消' if zh else 'Cancel')
+        if not dlg.exec():
+            return
+        name = (dlg.textValue() or '').strip()
+        if not name:
+            return
+        ctx = int(self.export_context.value()) if hasattr(self, 'export_context') else 20
+        try:
+            presets = upsert_log_preset(name, selected, context_lines=ctx)
+        except OpsSshError as exc:
+            show_warning(self, '排障预设' if zh else 'Log Preset', str(exc))
+            return
+        saved_id = next((str(p.get('id') or '') for p in presets if p.get('name') == name), '')
+        self._reload_log_presets_combo(presets, select_id=saved_id)
+        show_success(self, '排障预设' if zh else 'Log Preset', f'已保存预设「{name}」（共 {len(selected)} 路日志），下次选择后粘贴单号回车即可并发截取。')
+
+    def _delete_selected_log_preset(self):
+        if not hasattr(self, 'preset_combo'):
+            return
+        preset = self.preset_combo.currentData()
+        if not isinstance(preset, dict):
+            return
+        presets = delete_log_preset(str(preset.get('id') or ''))
+        self._reload_log_presets_combo(presets)
 
     def _highlight_preview_terms(self):
         from PyQt6.QtGui import QColor, QTextCharFormat, QTextCursor, QTextDocument

@@ -51,7 +51,7 @@ logger = get_logger(__name__)
 # A model that only announces the next step is not finished. Continue in this
 # same run instead of returning that sentence as the answer.
 _CONTINUE_ANNOUNCEMENT = (
-    "请不要只描述下一步计划，现在立刻在同一条回复里调用对应的工具（如 read_file / find_files / search_code / list_dir 等）执行并获取结果。"
+    "请直接调用工具继续执行，不要只描述计划。"
 )
 _CONTINUE_EMPTY = (
     "上一条没有可见回答，也没有成功的查询结果。"
@@ -73,7 +73,7 @@ _TOOL_FAILURE_TEXT = {
     "empty_output": "模型没有输出内容",
 }
 _MAX_TOOL_FORMAT_RETRIES = 2
-_MAX_ANNOUNCEMENT_CONTINUATIONS = 4
+_MAX_ANNOUNCEMENT_CONTINUATIONS = 2
 # A host may reject a text answer as structurally incomplete (for example a
 # heading and an event ID with no cause or next step).  The reason is carried
 # into one more turn so the model can repair its own answer.
@@ -117,15 +117,15 @@ def unfinished_work_announcement(text: str) -> bool:
         return True
     # Inspect both the full text and the trailing sentence/clause after 。/！/；/，/\n
     # so turns like "找到了批改保费计算相关的文件。让我读取核心的批改计算服务和API。" continue automatically.
-    core = body.rstrip("。！! ")
-    if not core:
+    core = body.rstrip("。 ")
+    if not core or body.endswith(("！", "!", "？", "?")):
         return False
     clauses = [body]
     import re as _re
-    parts = [p.strip() for p in _re.split(r"[。！!；;，,\n]+", core) if p.strip()]
+    parts = [p.strip() for p in _re.split(r"[。；;，,\n]+", core) if p.strip()]
     if parts:
         last_part = parts[-1]
-        tail_punct = "。" if body.endswith(("。", "！", "!")) else ""
+        tail_punct = "。" if body.endswith("。") else ""
         candidate = last_part + tail_punct
         if candidate not in clauses:
             clauses.append(candidate)
@@ -134,15 +134,15 @@ def unfinished_work_announcement(text: str) -> bool:
         if not clean_clause:
             continue
         if clean_clause.startswith(_DIRECT_ACTION_PREFIXES):
-            if clean_clause[-1] in "。！!" or not unicodedata.category(clean_clause[-1]).startswith("P"):
+            if clean_clause[-1] == "。" or not unicodedata.category(clean_clause[-1]).startswith("P"):
                 return True
         action = next((clean_clause[len(prefix):].lstrip() for prefix in _LOOSE_PREFIXES if clean_clause.startswith(prefix)), "")
         if not action:
             continue
-        if idx == 0 and any(mark in action for mark in "。，,；;\n"):
+        if idx == 0 and any(mark in action.rstrip("。") for mark in "。，,；;\n"):
             continue
         if action.startswith(_ACTION_STARTS) or action.startswith(("重新", "继续", "先", "进一步", "深入", "全面")):
-            if clean_clause[-1] in "。！!":
+            if clean_clause[-1] == "。":
                 return True
             if not unicodedata.category(clean_clause[-1]).startswith("P"):
                 return True
@@ -843,6 +843,21 @@ class AgentRunner:
                     turn_open = False
                     if token.is_cancelled():
                         return cancellation_result()
+                    if (
+                        type(error).__name__ == "MalformedToolCallError"
+                        and tool_format_repairs < _MAX_TOOL_FORMAT_RETRIES
+                    ):
+                        tool_format_repairs += 1
+                        log_failure(logger, 'MODEL_MALFORMED_TOOL_CALL_RETRY', error, level=logging.WARNING)
+                        partial_spoken = "".join(turn_text_parts).strip()
+                        if partial_spoken:
+                            append_transient("assistant", partial_spoken)
+                        append_transient(
+                            "user",
+                            "上一轮原生工具调用的 arguments 不是完整合法的 JSON 对象（可能存在未转义引号或参数过长被截断），"
+                            "未执行任何操作。请确保 JSON 字符串严格转义并重新发起工具调用。",
+                        )
+                        continue
                     log_failure(logger, 'MODEL_FAILED', error)
                     return finish(
                         AgentStatus.FAILED,
@@ -975,23 +990,17 @@ class AgentRunner:
                         or unfinished_work_announcement(complete_text)
                     )
                     stripped_visible = str(visible_text or "").strip()
-                    stub_after_tools = (
-                        tool_calls_executed_in_run > 0
-                        and 0 < len(stripped_visible) < 90
-                        and "\n" not in stripped_visible
-                    )
                     log_agent_event(
                         'turn_no_tool_decision',
                         run_id=context.run_id,
                         turn_index=turn_index,
                         text_chars=len(stripped_visible),
                         announced=bool(announced),
-                        stub_after_tools=bool(stub_after_tools),
                         tools_so_far=tool_calls_executed_in_run,
                         cont_count=announcement_continuations,
                     )
                     if (
-                        (announced or stub_after_tools)
+                        announced
                         and announcement_continuations < _MAX_ANNOUNCEMENT_CONTINUATIONS
                         and total_announcement_continuations < 16
                     ):
@@ -999,8 +1008,7 @@ class AgentRunner:
                         total_announcement_continuations += 1
                         spoken = visible_text if stripped_visible else complete_text
                         working_messages.append({"role": "assistant", "content": spoken})
-                        prompt_text = _CONTINUE_ANNOUNCEMENT if announced else _CONTINUE_STUB_AFTER_TOOLS
-                        append_transient("user", prompt_text)
+                        append_transient("user", _CONTINUE_ANNOUNCEMENT)
                         continue
                     if (
                         not str(visible_text or "").strip()

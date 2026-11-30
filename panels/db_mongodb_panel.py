@@ -723,6 +723,10 @@ class MongoDBWorkbenchPanel(QWidget):
                         collections.append(name)
         if self._selected_coll:
             collections = [self._selected_coll] if self._selected_coll in collections else []
+        elif not collections:
+            for name in getattr(self, '_dc_tree_collections', ()) or ():
+                if isinstance(name, str) and name.strip() and name.strip() not in collections:
+                    collections.append(name.strip())
         return {'profile': profile, 'database': self._selected_db, 'schema_allowlist': tuple(collections)}
 
     def _put_data_center_agent_query(self, query: str):

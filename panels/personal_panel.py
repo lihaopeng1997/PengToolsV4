@@ -15,9 +15,10 @@ from PyQt6.QtWidgets import (
 )
 
 from tools.daily_reports import (
-    REPORT_FIELDS, days_in_month, fields_snapshot, group_dates_by_month,
-    is_reminder_due, is_report_dirty, load_drafts, load_reminder_settings, load_reports,
-    month_key, month_label, normalize_report, report_markdown, save_drafts,
+    REPORT_FIELDS, aggregate_period_report, days_in_month, fields_snapshot,
+    group_dates_by_month, is_reminder_due, is_report_dirty, load_drafts,
+    load_reminder_settings, load_reports, month_key, month_label,
+    normalize_report, period_date_range, report_markdown, save_drafts,
     save_reminder_settings, save_reports, cleanup_day_assets,
 )
 from ui.confirm_dialog import confirm_action, show_info, show_success, show_warning
@@ -1702,9 +1703,20 @@ class DailyReportTab(QWidget):
         self.reminder_status = QLabel()
         self.reminder_status.setObjectName('small-label')
         reminder_layout.addWidget(self.reminder_status, 1)
+        self.quick_jot_btn = QPushButton('随手记')
+        self.quick_jot_btn.setProperty('compactAction', True)
+        from ui.design_system import apply_button as _apply_btn
+        _apply_btn(self.quick_jot_btn, 'primary', compact=True)
+        self.quick_jot_btn.clicked.connect(self._open_quick_jot_popup)
+        reminder_layout.addWidget(self.quick_jot_btn)
+        self.period_summary_btn = QPushButton('生成周报 / 汇总')
+        self.period_summary_btn.setProperty('compactAction', True)
+        self.period_summary_btn.setToolTip('将随手记与日报按【需求名】自动归并去重，一键生成周报或月度汇总')
+        _apply_btn(self.period_summary_btn, 'secondary', compact=True)
+        self.period_summary_btn.clicked.connect(self._open_period_summary_dialog)
+        reminder_layout.addWidget(self.period_summary_btn)
         self.reminder_settings_btn = QPushButton('提醒设置')
         self.reminder_settings_btn.setProperty('compactAction', True)
-        from ui.design_system import apply_button as _apply_btn
         _apply_btn(self.reminder_settings_btn, 'ghost', compact=True)
         self.reminder_settings_btn.clicked.connect(self._open_reminder_settings)
         reminder_layout.addWidget(self.reminder_settings_btn)
@@ -2489,20 +2501,43 @@ class DailyReportTab(QWidget):
                 self.delete_btn.setEnabled(current_key in self._reports)
             self._update_unsaved_hint()
 
+    def _open_quick_jot_popup(self):
+        parent = self.window()
+        opener = getattr(parent, 'open_quick_jot', None)
+        if callable(opener):
+            opener()
+            return
+        from ui.quick_jot_popup import QuickJotPopup
+        if getattr(self, '_standalone_jot', None) is None:
+            self._standalone_jot = QuickJotPopup(language=self.language)
+            self._standalone_jot.jot.note_saved.connect(
+                lambda r: self.reload_from_store(force_reload_date=str((r or {}).get('date') or ''))
+            )
+        self._standalone_jot.open_focused()
+
     def _refresh_reminder_status(self):
         self._reminder = load_reminder_settings()
         enabled = bool(self._reminder.get('enabled'))
         time_text = self._reminder.get('time') or '17:30'
+        noon_on = bool(self._reminder.get('noon_enabled'))
+        noon_text = self._reminder.get('noon_time') or '12:00'
+        hotkey_text = str(self._reminder.get('quick_jot_hotkey') or '').strip()
+        hk_part = f' · 随手记热键 {hotkey_text}' if hotkey_text else ''
         zh = self.language == 'zh'
+        if hasattr(self, 'quick_jot_btn'):
+            self.quick_jot_btn.setText('随手记' if zh else 'Quick Jot')
+        if hasattr(self, 'period_summary_btn'):
+            self.period_summary_btn.setText('生成周报 / 汇总' if zh else 'Weekly / Monthly Summary')
         if enabled:
+            slots = f'{noon_text} / {time_text}' if noon_on else f'{time_text}'
             self.reminder_status.setText(
-                f'提醒已开启 · 每天 {time_text}（与设置页同步）' if zh else
-                f'Reminder on · daily {time_text} (synced with Settings)'
+                f'到点提醒已开启 · 每天 {slots}{hk_part}' if zh else
+                f'Reminder on · daily {slots}' + (f' · Hotkey {hotkey_text}' if hotkey_text else '')
             )
         else:
             self.reminder_status.setText(
-                '提醒未开启 · 可在设置中开启' if zh else
-                'Reminder off · enable in Settings'
+                f'到点提醒未开启（可在设置开启）{hk_part}' if zh else
+                'Reminder off (enable in Settings)' + (f' · Hotkey {hotkey_text}' if hotkey_text else '')
             )
         self.reminder_enabled.blockSignals(True)
         self.reminder_enabled.setChecked(enabled)
@@ -2555,6 +2590,10 @@ class DailyReportTab(QWidget):
     def _check_reminder(self):
         self._reminder = load_reminder_settings()
         self._refresh_reminder_status()
+        parent = self.window()
+        if hasattr(parent, '_check_daily_reminder_tick'):
+            # 主窗口常驻定时器已统一接管随手记弹窗提醒，避免双触发
+            return
         if not is_reminder_due(self._reminder):
             return
         today = datetime.date.today().isoformat()
@@ -2576,6 +2615,318 @@ class DailyReportTab(QWidget):
             if addition and addition not in current:
                 editor.append(addition)
         self._save_report()
+
+    def _open_period_summary_dialog(self):
+        self._stash_current_editors()
+        dlg = PeriodReportDialog(
+            reports=self._reports,
+            drafts=self._drafts,
+            language=self.language,
+            parent=self,
+        )
+        dlg.exec()
+
+
+class _PeriodPolishWorker(QThread):
+    completed = pyqtSignal(str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, raw_summary: str, cfg: dict, parent=None):
+        super().__init__(parent)
+        self._raw_summary = str(raw_summary or '')
+        self._cfg = dict(cfg or {})
+        self.cancelled = False
+
+    def run(self):
+        try:
+            from tools.intranet_llm import chat_completions, scrub_chat_messages
+            messages = [
+                {
+                    'role': 'system',
+                    'content': (
+                        '你是企业内网研发/运维/测试团队的周报精炼助手。'
+                        '请在不编造任何未提及事实、不改变业务单号/表名/需求名的前提下，'
+                        '将用户给出的汇总草稿润色为条理清晰、精炼专业的工作周报，保留原有分类结构。'
+                    ),
+                },
+                {'role': 'user', 'content': self._raw_summary},
+            ]
+            polished = chat_completions(scrub_chat_messages(messages), cfg=self._cfg)
+            if not self.cancelled:
+                self.completed.emit(str(polished or '').strip())
+        except Exception as exc:
+            if not self.cancelled:
+                self.failed.emit(str(exc))
+
+
+class PeriodReportDialog(QDialog):
+    """将多日随手记与日报按【需求名】自动聚类去重，生成周报/月报并支持可选内网 AI 润色。"""
+
+    def __init__(self, *, reports: dict, drafts: dict | None = None, language: str = 'zh', parent=None):
+        super().__init__(parent)
+        self.language = language
+        self._reports = dict(reports or {})
+        self._drafts = dict(drafts or {})
+        self._last_bundle: dict = {}
+        self._worker: _PeriodPolishWorker | None = None
+        zh = language == 'zh'
+        self.setWindowTitle('生成周报 / 阶段工作汇总' if zh else 'Weekly / Period Summary')
+        clamp_dialog_geometry(self, 840, 620, min_width=760, min_height=500)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(12)
+
+        # 顶部筛选与润色条件卡：两行错落排版，杜绝 6 控件挤单行导致重叠或裁切
+        filter_card = QFrame()
+        filter_card.setObjectName('ds-muted')
+        filter_layout = QVBoxLayout(filter_card)
+        filter_layout.setContentsMargins(14, 12, 14, 12)
+        filter_layout.setSpacing(10)
+
+        range_row = QHBoxLayout()
+        range_row.setContentsMargins(0, 0, 0, 0)
+        range_row.setSpacing(8)
+        preset_lbl = QLabel('统计区间' if zh else 'Range')
+        apply_caption(preset_lbl, width=64)
+        range_row.addWidget(preset_lbl)
+
+        self.preset_combo = QComboBox()
+        self.preset_combo.addItem('本周（周一至周日）' if zh else 'This Week', 'this_week')
+        self.preset_combo.addItem('上周（周一至周日）' if zh else 'Last Week', 'last_week')
+        self.preset_combo.addItem('本月（1 日至今）' if zh else 'This Month', 'this_month')
+        self.preset_combo.addItem('上月全月' if zh else 'Last Month', 'last_month')
+        self.preset_combo.addItem('自定义日期' if zh else 'Custom Range', 'custom')
+        size_combo(self.preset_combo, 'md')
+        self.preset_combo.setFixedWidth(164)
+        self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
+        range_row.addWidget(self.preset_combo)
+
+        start_d, end_d = period_date_range('this_week')
+        self.start_edit = UnifiedDateEdit(QDate(start_d.year, start_d.month, start_d.day))
+        self.start_edit.setDisplayFormat('yyyy-MM-dd')
+        size_date(self.start_edit)
+        self.start_edit.dateChanged.connect(self._on_custom_date_changed)
+        range_row.addWidget(self.start_edit)
+
+        tilde_lbl = QLabel('至' if zh else 'to')
+        tilde_lbl.setObjectName('field-hint')
+        tilde_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        range_row.addWidget(tilde_lbl)
+
+        self.end_edit = UnifiedDateEdit(QDate(end_d.year, end_d.month, end_d.day))
+        self.end_edit.setDisplayFormat('yyyy-MM-dd')
+        size_date(self.end_edit)
+        self.end_edit.dateChanged.connect(self._on_custom_date_changed)
+        range_row.addWidget(self.end_edit)
+        range_row.addStretch(1)
+        filter_layout.addLayout(range_row)
+
+        output_row = QHBoxLayout()
+        output_row.setContentsMargins(0, 0, 0, 0)
+        output_row.setSpacing(10)
+        fmt_lbl = QLabel('输出排版' if zh else 'Format')
+        apply_caption(fmt_lbl, width=64)
+        output_row.addWidget(fmt_lbl)
+
+        self.format_combo = QComboBox()
+        self.format_combo.addItem('纯文本（OA / 企微直粘）' if zh else 'Plain Text', 'plain_text')
+        self.format_combo.addItem('Markdown 格式' if zh else 'Markdown', 'markdown')
+        size_combo(self.format_combo, 'md')
+        self.format_combo.setFixedWidth(180)
+        self.format_combo.currentIndexChanged.connect(self._render_from_bundle)
+        output_row.addWidget(self.format_combo)
+
+        output_row.addStretch(1)
+
+        self.model_combo = QComboBox()
+        size_combo(self.model_combo, 'md')
+        self.model_combo.setFixedWidth(210)
+        self._load_models()
+        output_row.addWidget(self.model_combo)
+
+        self.polish_btn = QPushButton('✨ AI 提炼润色' if zh else '✨ AI Polish')
+        apply_button(self.polish_btn, 'secondary', compact=True)
+        self.polish_btn.clicked.connect(self._run_ai_polish)
+        has_model = self.model_combo.currentData() is not None
+        self.polish_btn.setEnabled(has_model)
+        if not has_model:
+            self.polish_btn.setToolTip('在「设置 → 模型服务」启用模型后可一键润色；不配模型也可直接用纯本地归并结果')
+        output_row.addWidget(self.polish_btn)
+
+        self.reset_raw_btn = QPushButton('还原本地原稿' if zh else 'Reset')
+        apply_button(self.reset_raw_btn, 'ghost', compact=True)
+        self.reset_raw_btn.clicked.connect(self._render_from_bundle)
+        self.reset_raw_btn.hide()
+        output_row.addWidget(self.reset_raw_btn)
+        filter_layout.addLayout(output_row)
+        layout.addWidget(filter_card)
+
+        stats_row = QHBoxLayout()
+        stats_row.setContentsMargins(2, 0, 2, 0)
+        self.stats_label = QLabel()
+        self.stats_label.setObjectName('field-hint')
+        stats_row.addWidget(self.stats_label, 1)
+        layout.addLayout(stats_row)
+
+        self.preview_edit = QPlainTextEdit()
+        self.preview_edit.setObjectName('private-content')
+        self.preview_edit.setPlaceholderText('暂无区间内的日报或随手记内容…')
+        layout.addWidget(self.preview_edit, 1)
+
+        bottom = QHBoxLayout()
+        hint = QLabel('提示：平时随手记带上【需求名】芯片，此处会自动按需求归类去重，可直接编辑微调后复制。' if zh else 'Items prefixed with 【Requirement】 are grouped automatically.')
+        hint.setObjectName('field-hint')
+        hint.setWordWrap(True)
+        bottom.addWidget(hint, 1)
+
+        self.export_btn = QPushButton('导出文件…' if zh else 'Export…')
+        apply_button(self.export_btn, 'secondary', compact=True)
+        self.export_btn.clicked.connect(self._export_file)
+        bottom.addWidget(self.export_btn)
+
+        self.copy_btn = QPushButton('复制全文' if zh else 'Copy Summary')
+        apply_button(self.copy_btn, 'primary', compact=True, icon='copy', icon_size=15)
+        self.copy_btn.clicked.connect(self._copy_text)
+        bottom.addWidget(self.copy_btn)
+
+        close_btn = QPushButton('关闭' if zh else 'Close')
+        apply_button(close_btn, 'ghost', compact=True)
+        close_btn.clicked.connect(self.reject)
+        bottom.addWidget(close_btn)
+        layout.addLayout(bottom)
+
+        self._rebuild_summary()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        play_dialog_enter(self)
+
+    def closeEvent(self, event):
+        if self._worker is not None:
+            self._worker.cancelled = True
+        super().closeEvent(event)
+
+    def _load_models(self):
+        try:
+            from tools.intranet_llm import list_enabled_items
+            items = list_enabled_items()
+        except Exception:
+            items = []
+        self.model_combo.clear()
+        for item in items:
+            self.model_combo.addItem(f"{item.get('name') or ''} ({item.get('model') or ''})", item)
+        if not items:
+            self.model_combo.addItem('纯本地归并（未配内网模型）', None)
+            self.model_combo.setEnabled(False)
+
+    def _on_preset_changed(self):
+        preset = str(self.preset_combo.currentData() or 'this_week')
+        if preset != 'custom':
+            s, e = period_date_range(preset)
+            self.start_edit.blockSignals(True)
+            self.end_edit.blockSignals(True)
+            self.start_edit.setDate(QDate(s.year, s.month, s.day))
+            self.end_edit.setDate(QDate(e.year, e.month, e.day))
+            self.start_edit.blockSignals(False)
+            self.end_edit.blockSignals(False)
+        self._rebuild_summary()
+
+    def _on_custom_date_changed(self):
+        idx = self.preset_combo.findData('custom')
+        if idx >= 0 and self.preset_combo.currentIndex() != idx:
+            self.preset_combo.blockSignals(True)
+            self.preset_combo.setCurrentIndex(idx)
+            self.preset_combo.blockSignals(False)
+        self._rebuild_summary()
+
+    def _rebuild_summary(self):
+        s_str = self.start_edit.date().toString('yyyy-MM-dd')
+        e_str = self.end_edit.date().toString('yyyy-MM-dd')
+        preset = str(self.preset_combo.currentData() or 'this_week')
+        title = '工作周报' if preset in ('this_week', 'last_week') else '阶段工作汇总'
+        self._last_bundle = aggregate_period_report(
+            self._reports, s_str, e_str, drafts=self._drafts, title=title,
+        )
+        self._render_from_bundle()
+
+    def _render_from_bundle(self):
+        fmt_key = str(self.format_combo.currentData() or 'plain_text')
+        text = str(self._last_bundle.get(fmt_key) or '')
+        self.preview_edit.setPlainText(text)
+        self.reset_raw_btn.hide()
+        days = int(self._last_bundle.get('days_count') or 0)
+        total = int(self._last_bundle.get('total_completed') or 0)
+        groups = len(self._last_bundle.get('requirement_groups') or [])
+        issues = len(self._last_bundle.get('issues') or [])
+        self.stats_label.setText(
+            f'已提取 {days} 天记录 · {total} 项完成产出 · {groups} 个需求专项 · {issues} 项问题风险'
+            if self.language == 'zh' else
+            f'{days} day(s) · {total} item(s) · {groups} requirement group(s)'
+        )
+
+    def _run_ai_polish(self):
+        cfg = self.model_combo.currentData()
+        if not isinstance(cfg, dict):
+            return
+        raw = self.preview_edit.toPlainText().strip()
+        if not raw:
+            return
+        if self._worker is not None and self._worker.isRunning():
+            return
+        self.polish_btn.setEnabled(False)
+        self.polish_btn.setText('正在提炼…' if self.language == 'zh' else 'Polishing…')
+        worker = _PeriodPolishWorker(raw, cfg, self)
+        self._worker = worker
+        worker.completed.connect(self._on_polish_ok)
+        worker.failed.connect(self._on_polish_fail)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _on_polish_ok(self, polished: str):
+        self._worker = None
+        self.polish_btn.setEnabled(True)
+        self.polish_btn.setText('✨ AI 提炼润色' if self.language == 'zh' else '✨ AI Polish')
+        if polished:
+            self.preview_edit.setPlainText(polished)
+            self.reset_raw_btn.show()
+
+    def _on_polish_fail(self, err: str):
+        self._worker = None
+        self.polish_btn.setEnabled(True)
+        self.polish_btn.setText('✨ AI 提炼润色' if self.language == 'zh' else '✨ AI Polish')
+        show_warning(self, 'AI 润色失败', str(err or '调用内网模型异常，已保留本地汇总原稿。'))
+
+    def _copy_text(self):
+        text = self.preview_edit.toPlainText().strip()
+        if not text:
+            return
+        QApplication.clipboard().setText(text)
+        show_success(self, '阶段汇总', '已复制汇总全文到剪贴板，可直接粘贴到周报系统或企微。')
+
+    def _export_file(self):
+        text = self.preview_edit.toPlainText()
+        if not text.strip():
+            return
+        from tools.dialog_paths import get_dialog_save_path, remember_dialog_path
+        is_md = str(self.format_combo.currentData()) == 'markdown'
+        ext = '.md' if is_md else '.txt'
+        default_name = f"summary_{self._last_bundle.get('start_date', 'report')}_{self._last_bundle.get('end_date', '')}{ext}"
+        start = get_dialog_save_path('daily_period_summary_export', default_name)
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            '导出工作汇总',
+            start,
+            'Markdown (*.md);;Text (*.txt)' if is_md else 'Text (*.txt);;Markdown (*.md)',
+        )
+        if not path:
+            return
+        remember_dialog_path('daily_period_summary_export', path)
+        try:
+            with open(path, 'w', encoding='utf-8') as stream:
+                stream.write(text)
+            show_success(self, '阶段汇总', f'已导出：{path}')
+        except OSError as exc:
+            show_warning(self, '导出失败', str(exc))
 
 
 class PersonalPanel(QWidget):

@@ -21,6 +21,7 @@ from .sql_policy import SQLDecision, SQLPolicy
 
 
 MAX_ROW_LIMIT = 100
+MAX_METADATA_ROW_LIMIT = 200
 
 
 class ReadOnlyDriverError(RuntimeError):
@@ -476,6 +477,13 @@ class DBAPIReadOnlyAdapter:
             if operation in {"search", "describe"}:
                 template = CATALOG_TEMPLATES.get(provider_key)
                 sql = getattr(template, f"{operation}_sql", "") if template is not None else ""
+            elif operation in {"search_base", "describe_base"}:
+                template = CATALOG_TEMPLATES.get(provider_key)
+                base_op = operation[: -len("_base")]
+                sql = getattr(template, f"fallback_{base_op}_sql", "") if template is not None else ""
+            elif operation == "describe_constraints":
+                template = CATALOG_TEMPLATES.get(provider_key)
+                sql = getattr(template, "constraints_sql", "") if template is not None else ""
             elif operation in {"directory_databases", "directory_schemas", "directory_objects"}:
                 template = DIRECTORY_TEMPLATES.get(provider_key)
                 directory_operation = operation[len("directory_"):]
@@ -492,7 +500,12 @@ class DBAPIReadOnlyAdapter:
             parameters = ()
         if not isinstance(parameters, Mapping) and not isinstance(parameters, Sequence):
             raise ReadOnlyQueryError(code="PARAMETERS_INVALID")
-        if isinstance(row_limit, bool) or not isinstance(row_limit, int) or not 1 <= row_limit <= self._max_row_limit:
+        metadata_row_limit = (
+            MAX_METADATA_ROW_LIMIT
+            if self._max_row_limit >= MAX_ROW_LIMIT
+            else self._max_row_limit
+        )
+        if isinstance(row_limit, bool) or not isinstance(row_limit, int) or not 1 <= row_limit <= metadata_row_limit:
             raise ReadOnlyQueryError(code="ROW_LIMIT_INVALID")
         token = cancellation if cancellation is not None else cancel_token
         if _is_cancelled(token):

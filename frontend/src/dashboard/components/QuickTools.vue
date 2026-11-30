@@ -23,12 +23,13 @@ const displayTools = computed<DashboardToolItem[]>(() => {
       <small class="card-sub">QUICK ACCESS</small>
     </div>
 
-    <!-- 2 列网格，每卡 64px 高度；保留 .tool 供测试与运行态选择器识别 -->
+    <!-- 2 列网格，每卡带交错微入场与弹性悬停反馈 -->
     <div v-if="displayTools.length > 0" class="quick-grid">
       <button
-        v-for="tool in displayTools"
+        v-for="(tool, idx) in displayTools"
         :key="tool.i"
         class="quick-btn tool"
+        :style="{ '--stagger': `${idx * 35}ms` }"
         type="button"
         @click="emit('navigate', tool.i)"
       >
@@ -89,6 +90,17 @@ const displayTools = computed<DashboardToolItem[]>(() => {
   align-content: stretch;
 }
 
+@keyframes quickCardIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 .quick-btn {
   min-width: 0;
   height: auto;
@@ -104,6 +116,7 @@ const displayTools = computed<DashboardToolItem[]>(() => {
   cursor: pointer;
   box-sizing: border-box;
   will-change: transform;
+  animation: quickCardIn 280ms cubic-bezier(0.22, 1, 0.36, 1) var(--stagger, 0ms) both;
   transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms ease, background 180ms ease;
 }
 

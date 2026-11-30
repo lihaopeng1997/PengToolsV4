@@ -25,7 +25,7 @@ from tools.sql_tool import (
 from tools.text_dev_helpers import (
     TextHelperError, decode_base64, decode_unicode_escapes, decode_url,
     encode_base64, encode_unicode_escapes, encode_url, extract_java_stack,
-    format_timestamp_bundle,
+    format_timestamp_bundle, stitch_mybatis_sql,
 )
 from ui.confirm_dialog import show_error, show_info, show_warning
 from ui.design_system import apply_button, apply_surface
@@ -57,6 +57,8 @@ def _pretty_sql(sql: str) -> str:
 class _SqlFormatTab(QWidget):
     """SQL 离线文本整理：不执行、不落盘敏感路径。"""
 
+    send_to_data_center = pyqtSignal(str)
+
     def __init__(self, language='zh'):
         super().__init__()
         self.language = language
@@ -83,6 +85,19 @@ class _SqlFormatTab(QWidget):
         apply_button(self.format_btn, 'primary', compact=True, icon='database', icon_size=16)
         self.format_btn.clicked.connect(self._format)
         tools.addWidget(self.format_btn)
+        self.mybatis_dialect_combo = QComboBox()
+        self.mybatis_dialect_combo.addItem('Oracle 方言', 'oracle')
+        self.mybatis_dialect_combo.addItem('MySQL 方言', 'mysql')
+        size_enum_combo(self.mybatis_dialect_combo)
+        tools.addWidget(self.mybatis_dialect_combo)
+        self.mybatis_btn = QPushButton()
+        apply_button(self.mybatis_btn, 'secondary', compact=True, icon='terminal', icon_size=16)
+        self.mybatis_btn.clicked.connect(self._stitch_mybatis)
+        tools.addWidget(self.mybatis_btn)
+        self.send_dc_btn = QPushButton()
+        apply_button(self.send_dc_btn, 'secondary', compact=True, icon='external-open', icon_size=16)
+        self.send_dc_btn.clicked.connect(self._send_to_dc)
+        tools.addWidget(self.send_dc_btn)
         self.compact_btn = QPushButton()
         apply_button(self.compact_btn, 'secondary', compact=True, icon='collapse', icon_size=16)
         self.compact_btn.clicked.connect(self._compact)
@@ -132,6 +147,18 @@ class _SqlFormatTab(QWidget):
         self.open_btn.setToolTip('打开文件' if zh else 'Open file')
         self.format_btn.setText('格式化缩进' if zh else 'Pretty indent')
         self.format_btn.setToolTip('格式化缩进' if zh else 'Pretty indent')
+        self.mybatis_dialect_combo.setItemText(0, 'Oracle 方言' if zh else 'Oracle')
+        self.mybatis_dialect_combo.setItemText(1, 'MySQL 方言' if zh else 'MySQL')
+        self.mybatis_btn.setText('MyBatis 拼 SQL' if zh else 'Stitch MyBatis')
+        self.mybatis_btn.setToolTip(
+            '离线解析 Preparing / Parameters 日志并替换为完整可执行 SQL（编辑框为空时自动读取剪贴板）'
+            if zh else 'Offline MyBatis Preparing/Parameters to executable SQL'
+        )
+        self.send_dc_btn.setText('送数据中心查询' if zh else 'Open in Data Center')
+        self.send_dc_btn.setToolTip(
+            '将当前 SQL 一键送到「数据中心」当前工作区页签核验'
+            if zh else 'Send SQL to Data Center query tab'
+        )
         self.compact_btn.setText('压缩单行' if zh else 'Minify')
         self.compact_btn.setToolTip('压缩单行' if zh else 'Minify')
         self.dedupe_btn.setText('去重语句' if zh else 'Dedupe')
@@ -181,6 +208,53 @@ class _SqlFormatTab(QWidget):
     def _format(self):
         self.editor.setPlainText(_pretty_sql(self._text()))
         self._refresh_status('formatted')
+
+    def _stitch_mybatis(self):
+        zh = self.language == 'zh'
+        raw = self._text().strip()
+        from_clip = False
+        if not raw:
+            raw = (QApplication.clipboard().text() or '').strip()
+            from_clip = bool(raw)
+        if not raw:
+            show_warning(
+                self,
+                'MyBatis 拼装' if zh else 'MyBatis Stitch',
+                '请先粘贴包含 Preparing: 与 Parameters: 的控制台日志。' if zh else 'Paste MyBatis Preparing/Parameters log first.',
+            )
+            return
+        dialect = str(self.mybatis_dialect_combo.currentData() or 'oracle')
+        try:
+            stmts = stitch_mybatis_sql(raw, dialect=dialect)
+        except TextHelperError as exc:
+            show_warning(self, 'MyBatis 拼装' if zh else 'MyBatis Stitch', str(exc))
+            return
+        pretty = '\n\n'.join(_pretty_sql(s) for s in stmts)
+        self.editor.setPlainText(pretty)
+        QApplication.clipboard().setText(pretty)
+        src_note = '（已自动读取剪贴板）' if from_clip else ''
+        self.status.setText(
+            f'✓ 已离线拼装 {len(stmts)} 条完整 SQL（{dialect.upper()}）并复制到剪贴板{src_note}，可直接点「送数据中心查询」执行。'
+            if zh else
+            f'Stitched {len(stmts)} SQL statement(s) ({dialect.upper()}) and copied to clipboard.'
+        )
+
+    def _send_to_dc(self):
+        zh = self.language == 'zh'
+        raw = self._text().strip()
+        if not raw:
+            show_warning(self, 'SQL', '编辑框中没有 SQL 可发送。' if zh else 'Editor is empty.')
+            return
+        # 若用户直接贴了 MyBatis 日志还未点拼装，顺手自动拼好再送过去
+        if 'Preparing:' in raw and 'Parameters:' in raw:
+            try:
+                dialect = str(self.mybatis_dialect_combo.currentData() or 'oracle')
+                stmts = stitch_mybatis_sql(raw, dialect=dialect)
+                raw = '\n\n'.join(_pretty_sql(s) for s in stmts)
+                self.editor.setPlainText(raw)
+            except TextHelperError:
+                pass
+        self.send_to_data_center.emit(raw)
 
     def _compact(self):
         self.editor.setPlainText(_compact_sql(self._text()))
@@ -265,9 +339,10 @@ class _SqlFormatTab(QWidget):
 
 
 class _TextDevHelpersTab(QWidget):
-    """Base64 / URL / Unicode / 时间戳 / Java 堆栈。"""
+    """Base64 / URL / Unicode / 时间戳 / Java 堆栈 / MyBatis SQL。"""
 
-    MODES = ('Base64', 'URL', 'Unicode', '时间戳', 'Java 堆栈')
+    send_to_data_center = pyqtSignal(str)
+    MODES = ('Base64', 'URL', 'Unicode', '时间戳', 'Java 堆栈', 'MyBatis SQL')
 
     def __init__(self, language='zh'):
         super().__init__()
@@ -289,6 +364,12 @@ class _TextDevHelpersTab(QWidget):
         self.mode_combo.currentIndexChanged.connect(self._on_mode)
         size_enum_combo(self.mode_combo)
         tools.addWidget(self.mode_combo)
+        self.mybatis_dialect_combo = QComboBox()
+        self.mybatis_dialect_combo.addItem('Oracle', 'oracle')
+        self.mybatis_dialect_combo.addItem('MySQL', 'mysql')
+        size_enum_combo(self.mybatis_dialect_combo)
+        self.mybatis_dialect_combo.hide()
+        tools.addWidget(self.mybatis_dialect_combo)
         tools.addStretch(1)
         self.encode_btn = QPushButton()
         apply_button(self.encode_btn, 'secondary', compact=True, icon='lock', icon_size=16)
@@ -299,10 +380,15 @@ class _TextDevHelpersTab(QWidget):
         self.decode_btn.clicked.connect(self._decode)
         tools.addWidget(self.decode_btn)
         self.convert_btn = QPushButton()
-        apply_button(self.convert_btn, 'secondary', compact=True, icon='refresh', icon_size=16)
+        apply_button(self.convert_btn, 'primary', compact=True, icon='refresh', icon_size=16)
         self.convert_btn.clicked.connect(self._convert)
         self.convert_btn.hide()
         tools.addWidget(self.convert_btn)
+        self.send_dc_btn = QPushButton()
+        apply_button(self.send_dc_btn, 'secondary', compact=True, icon='external-open', icon_size=16)
+        self.send_dc_btn.clicked.connect(self._send_out_to_dc)
+        self.send_dc_btn.hide()
+        tools.addWidget(self.send_dc_btn)
         self.copy_btn = QPushButton()
         apply_button(self.copy_btn, 'secondary', compact=True, icon='copy', icon_size=16)
         self.copy_btn.clicked.connect(self._copy_out)
@@ -348,19 +434,24 @@ class _TextDevHelpersTab(QWidget):
 
     def _mode_key(self) -> str:
         idx = self.mode_combo.currentIndex()
-        return ('base64', 'url', 'unicode', 'timestamp', 'java')[max(0, min(4, idx))]
+        return ('base64', 'url', 'unicode', 'timestamp', 'java', 'mybatis')[max(0, min(5, idx))]
 
     def _on_mode(self, _index=0):
         key = self._mode_key()
-        stack = key == 'java' or key == 'timestamp'
-        self.encode_btn.setVisible(not stack)
-        self.decode_btn.setVisible(not stack)
-        self.convert_btn.setVisible(stack)
+        single_action = key in ('java', 'timestamp', 'mybatis')
+        is_mybatis = key == 'mybatis'
+        self.encode_btn.setVisible(not single_action)
+        self.decode_btn.setVisible(not single_action)
+        self.convert_btn.setVisible(single_action)
+        self.mybatis_dialect_combo.setVisible(is_mybatis)
+        self.send_dc_btn.setVisible(is_mybatis)
         zh = self.language == 'zh'
         if key == 'timestamp':
             self.convert_btn.setText('转换' if zh else 'Convert')
         elif key == 'java':
             self.convert_btn.setText('提取异常链' if zh else 'Extract stack')
+        elif key == 'mybatis':
+            self.convert_btn.setText('拼装完整 SQL' if zh else 'Stitch SQL')
         self.status.setText('')
 
     def _encode(self):
@@ -404,11 +495,29 @@ class _TextDevHelpersTab(QWidget):
             elif key == 'java':
                 result = extract_java_stack(text)
                 self.output.setPlainText(result.get('compact_text') or result.get('summary') or '')
+            elif key == 'mybatis':
+                dialect = str(self.mybatis_dialect_combo.currentData() or 'oracle')
+                stmts = stitch_mybatis_sql(text, dialect=dialect)
+                pretty = '\n\n'.join(_pretty_sql(s) for s in stmts)
+                self.output.setPlainText(pretty)
+                QApplication.clipboard().setText(pretty)
+                self.status.setText(
+                    f'已拼装 {len(stmts)} 条 SQL 并自动复制到剪贴板' if self.language == 'zh' else f'Stitched {len(stmts)} SQL(s)'
+                )
+                return
             self.status.setText('完成' if self.language == 'zh' else 'Done')
         except TextHelperError as exc:
             self.output.clear()
             self.status.setText(str(exc))
             show_warning(self, '文本辅助', str(exc))
+
+    def _send_out_to_dc(self):
+        sql = self.output.toPlainText().strip()
+        if not sql and self.input.toPlainText().strip():
+            self._convert()
+            sql = self.output.toPlainText().strip()
+        if sql:
+            self.send_to_data_center.emit(sql)
 
     def _copy_out(self):
         text = self.output.toPlainText()
@@ -425,14 +534,15 @@ class _TextDevHelpersTab(QWidget):
         zh = language == 'zh'
         self.mode_label.setText('模式' if zh else 'Mode')
         labels = (
-            ['Base64', 'URL', 'Unicode', '时间戳', 'Java 堆栈'] if zh else
-            ['Base64', 'URL', 'Unicode', 'Timestamp', 'Java stack']
+            ['Base64', 'URL', 'Unicode', '时间戳', 'Java 堆栈', 'MyBatis SQL'] if zh else
+            ['Base64', 'URL', 'Unicode', 'Timestamp', 'Java stack', 'MyBatis SQL']
         )
         for i, name in enumerate(labels):
             if i < self.mode_combo.count():
                 self.mode_combo.setItemText(i, name)
         self.encode_btn.setText('编码' if zh else 'Encode')
         self.decode_btn.setText('解码' if zh else 'Decode')
+        self.send_dc_btn.setText('送数据中心' if zh else 'To Data Center')
         self.copy_btn.setText('复制结果' if zh else 'Copy result')
         self.clear_btn.setText('清空' if zh else 'Clear')
         self.input.setPlaceholderText(
@@ -1102,6 +1212,8 @@ class _MediaBase64Tab(QWidget):
 class FormatToolsPanel(QWidget):
     """JSON / XML / SQL / 文本与开发辅助 四 Tab 格式工具。"""
 
+    send_to_data_center = pyqtSignal(str)
+
     def __init__(self, language='zh'):
         super().__init__()
         self.language = language
@@ -1176,9 +1288,11 @@ class FormatToolsPanel(QWidget):
         self.tabs.addTab(xml_page, 'XML')
 
         self.sql_tab = _SqlFormatTab(self.language)
+        self.sql_tab.send_to_data_center.connect(self.send_to_data_center.emit)
         self.tabs.addTab(self.sql_tab, 'SQL')
 
         self.text_tab = _TextDevHelpersTab(self.language)
+        self.text_tab.send_to_data_center.connect(self.send_to_data_center.emit)
         self.tabs.addTab(self.text_tab, '文本与开发辅助')
 
         self.media_base64_tab = _MediaBase64Tab(self.language)
@@ -1263,7 +1377,21 @@ class FormatToolsPanel(QWidget):
             self.sql_tab.editor.setPlainText(text)
             self.sql_tab._refresh_status()
 
-    def open_text_helper(self, text: str = ''):
+    def open_text_helper(self, text: str = '', mode_key: str = ''):
         self.tabs.setCurrentIndex(3)
+        if mode_key:
+            mode_map = {'base64': 0, 'url': 1, 'unicode': 2, 'timestamp': 3, 'java_stack': 4, 'mybatis': 5}
+            if mode_key in mode_map:
+                self.text_tab.mode_combo.setCurrentIndex(mode_map[mode_key])
         if text:
             self.text_tab.input.setPlainText(text)
+            if mode_key in ('timestamp', 'java_stack', 'mybatis'):
+                self.text_tab._convert()
+            elif mode_key == 'url':
+                self.text_tab._decode()
+
+    def open_mybatis(self, text: str = ''):
+        self.tabs.setCurrentIndex(2)
+        if text:
+            self.sql_tab.editor.setPlainText(text)
+        self.sql_tab._stitch_mybatis()

@@ -26,6 +26,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'createRequirement'): void
   (e: 'writeDaily'): void
+  (e: 'openQuickJot'): void
   (e: 'focusStage', key: StageKey | null): void
   (e: 'rename', name: string): void
   (e: 'openRequirement', id: string): void
@@ -106,6 +107,7 @@ const activeHit = ref(0)
 const searchInput = ref<HTMLInputElement | null>(null)
 
 const commands = computed<Hit[]>(() => [
+  { kind: 'cmd', key: 'cmd-jot', label: '随手记（记录今日做了什么）', sub: 'Alt+Shift+D', run: () => emit('openQuickJot') },
   { kind: 'cmd', key: 'cmd-new', label: '新建需求', sub: '命令', run: () => emit('createRequirement') },
   { kind: 'cmd', key: 'cmd-daily', label: '写日报', sub: '命令', run: () => emit('writeDaily') },
 ])
@@ -271,6 +273,16 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKey))
         <button class="hero-primary" type="button" data-action="create-requirement" @click="emit('createRequirement')">
           <PrismIcon name="plus" :size="15" />
           <span>新建需求</span>
+        </button>
+        <button
+          class="hero-ghost hero-jot-btn"
+          type="button"
+          data-action="quick-jot"
+          title="唤出随手记浮窗（Alt+Shift+D）"
+          @click="emit('openQuickJot')"
+        >
+          <PrismIcon name="edit" :size="14" />
+          <span>随手记</span>
         </button>
         <button
           class="hero-ghost"

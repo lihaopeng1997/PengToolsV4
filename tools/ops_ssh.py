@@ -42,6 +42,8 @@ DEFAULT_LOG_SETTINGS = {
     'show_remote_browser': True,
     # 日志排查默认进入「多机截取」；记住上次使用的工作区
     'work_mode': 'export',
+    # 排障速查预设（仅保存名称、job_key 集合、上下文行数、附加过滤词，不含任何口令）
+    'presets': [],
 }
 
 # 服务器分类（用户自定义：集成 / 模拟 / 生产 …）
@@ -469,8 +471,40 @@ def delete_category(categories: list[dict], servers: list[dict], category_id: st
     return cats, fixed
 
 
-def load_log_settings() -> dict:
-    data = _read_json(OPS_LOG_SETTINGS_FILE, {})
+def normalize_log_presets(raw) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    presets: list[dict] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get('name') or '').strip()[:60]
+        if not name:
+            continue
+        pid = str(item.get('id') or '').strip() or uuid.uuid4().hex[:10]
+        if pid in seen:
+            continue
+        seen.add(pid)
+        raw_keys = item.get('selected_keys') if isinstance(item.get('selected_keys'), list) else []
+        keys = [str(k).strip() for k in raw_keys if str(k).strip()]
+        try:
+            ctx = max(0, min(200, int(item.get('context_lines', 20))))
+        except (TypeError, ValueError):
+            ctx = 20
+        presets.append({
+            'id': pid,
+            'name': name,
+            'selected_keys': keys,
+            'context_lines': ctx,
+            'extra_keywords': str(item.get('extra_keywords') or '').strip()[:120],
+        })
+    return presets
+
+
+def load_log_settings(path: str | None = None) -> dict:
+    target = path or OPS_LOG_SETTINGS_FILE
+    data = _read_json(target, {})
     if not isinstance(data, dict):
         data = {}
     result = dict(DEFAULT_LOG_SETTINGS)
@@ -496,11 +530,13 @@ def load_log_settings() -> dict:
     except (TypeError, ValueError):
         result['tail_lines'] = 100
     result['show_remote_browser'] = bool(result.get('show_remote_browser', True))
+    result['presets'] = normalize_log_presets(result.get('presets'))
     return result
 
 
-def save_log_settings(settings: dict) -> None:
-    current = load_log_settings()
+def save_log_settings(settings: dict, path: str | None = None) -> None:
+    target = path or OPS_LOG_SETTINGS_FILE
+    current = load_log_settings(target)
     if isinstance(settings, dict):
         current.update(settings)
     try:
@@ -522,8 +558,63 @@ def save_log_settings(settings: dict) -> None:
     except (TypeError, ValueError):
         current['tail_lines'] = 100
     current['show_remote_browser'] = bool(current.get('show_remote_browser', False))
+    current['presets'] = normalize_log_presets(current.get('presets'))
     payload = {k: current.get(k, DEFAULT_LOG_SETTINGS[k]) for k in DEFAULT_LOG_SETTINGS}
-    _write_json(OPS_LOG_SETTINGS_FILE, payload)
+    if path is not None:
+        os.makedirs(os.path.dirname(os.path.abspath(target)) or '.', exist_ok=True)
+        tmp = target + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
+        os.replace(tmp, target)
+    else:
+        _write_json(target, payload)
+
+
+def upsert_log_preset(
+    name: str,
+    selected_keys: list[str] | set[str],
+    *,
+    context_lines: int = 20,
+    extra_keywords: str = '',
+    preset_id: str = '',
+    path: str | None = None,
+) -> list[dict]:
+    clean_name = str(name or '').strip()[:60]
+    if not clean_name:
+        raise OpsSshError('请输入排障预设名称')
+    keys = sorted({str(k).strip() for k in (selected_keys or []) if str(k).strip()})
+    if not keys:
+        raise OpsSshError('请先在左侧至少勾选一个服务日志路径')
+    settings = load_log_settings(path)
+    presets = list(settings.get('presets') or [])
+    pid = str(preset_id or '').strip() or uuid.uuid4().hex[:10]
+    entry = {
+        'id': pid,
+        'name': clean_name,
+        'selected_keys': keys,
+        'context_lines': max(0, min(200, int(context_lines or 20))),
+        'extra_keywords': str(extra_keywords or '').strip()[:120],
+    }
+    replaced = False
+    for idx, existing in enumerate(presets):
+        if existing.get('id') == pid or existing.get('name') == clean_name:
+            entry['id'] = str(existing.get('id') or pid)
+            presets[idx] = entry
+            replaced = True
+            break
+    if not replaced:
+        presets.insert(0, entry)
+    settings['presets'] = presets
+    save_log_settings(settings, path=path)
+    return normalize_log_presets(presets)
+
+
+def delete_log_preset(preset_id: str, *, path: str | None = None) -> list[dict]:
+    settings = load_log_settings(path)
+    presets = [p for p in (settings.get('presets') or []) if p.get('id') != preset_id]
+    settings['presets'] = presets
+    save_log_settings(settings, path=path)
+    return normalize_log_presets(presets)
 
 
 def split_extra_keywords(text: str) -> list[str]:

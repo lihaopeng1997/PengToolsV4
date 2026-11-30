@@ -135,7 +135,8 @@ class _SqlCompletionDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = QRectF(option.rect).adjusted(4, 1, -4, -1)
         view = option.widget
-        is_current = bool(view is not None and hasattr(view, 'currentIndex') and view.currentIndex() == index)
+        active_row = getattr(view, '_active_row', -1) if view is not None else -1
+        is_current = (index.row() == active_row) or bool(view is not None and hasattr(view, 'currentIndex') and view.currentIndex().row() == index.row())
         selected = bool(option.state & QStyle.StateFlag.State_Selected) or is_current
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
         if selected:
@@ -313,34 +314,36 @@ class SqlEditor(QPlainTextEdit):
         self.selectionChanged.connect(self._highlight_current)
         self._highlighter = _SqlHighlighter(self.document(), {})
 
-        self._completer = QCompleter(self)
-        self._completer.setWidget(self)
-        self._completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
-        self._completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
-        self._completer.setFilterMode(Qt.MatchFlag.MatchStartsWith)
-        self._completer.setMaxVisibleItems(10)
-        self._completer.activated.connect(self._insert_completion)
         self._model = QStandardItemModel(self)
-        self._completer.setModel(self._model)
-        popup = QListView()
+        # 自研独立补全弹窗（不再使用 QCompleter，彻底避免 Qt 内部事件过滤器吞掉上下键和忽略选中态）
+        popup = QListView(self)
         popup.setObjectName('sql-completion-popup')
+        popup.setWindowFlags(Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint)
+        popup.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         popup.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         popup.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        popup.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         popup.setUniformItemSizes(True)
         popup.setMouseTracking(True)
         popup.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        popup.setModel(self._model)
         popup.setItemDelegate(_SqlCompletionDelegate(popup))
         popup.setStyleSheet(
             'QListView#sql-completion-popup {'
             '  background: #FFFFFF;'
-            '  border: 1px solid #CFC6EC;'
+            '  border: 1px solid #C6BCE8;'
             '  border-radius: 10px;'
             '  padding: 4px;'
             '  outline: 0;'
             '}'
             'QListView#sql-completion-popup::item { border: none; min-height: 30px; }'
         )
-        self._completer.setPopup(popup)
+        popup._active_row = 0
+        popup.clicked.connect(self._on_popup_clicked)
+        popup.doubleClicked.connect(self._on_popup_clicked)
+        popup.hide()
+        self._popup = popup
+        self._completer = None
 
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._show_menu)
@@ -352,8 +355,40 @@ class SqlEditor(QPlainTextEdit):
     def bind_schema(self, snapshot: dict | None):
         self._snapshot = snapshot if isinstance(snapshot, dict) else {}
         self._model.clear()
-        self._completer.popup().hide()
+        self._hide_completion_popup()
         self._refresh_statement_blocks()
+
+    def _hide_completion_popup(self):
+        popup = getattr(self, '_popup', None)
+        if popup is not None and popup.isVisible():
+            popup.hide()
+
+    def _set_popup_row(self, row: int):
+        popup = getattr(self, '_popup', None)
+        count = self._model.rowCount()
+        if popup is None or count <= 0:
+            return
+        target = max(0, min(count - 1, int(row)))
+        popup._active_row = target
+        idx = self._model.index(target, 0)
+        popup.setCurrentIndex(idx)
+        sel = popup.selectionModel()
+        if sel is not None:
+            sel.setCurrentIndex(idx, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        popup.scrollTo(idx)
+        popup.viewport().update()
+
+    def _on_popup_clicked(self, index):
+        if index is not None and index.isValid():
+            chosen = str(index.data(Qt.ItemDataRole.DisplayRole) or '')
+            if chosen:
+                self._insert_completion(chosen)
+        self._hide_completion_popup()
+        self.setFocus()
+
+    def focusOutEvent(self, event):  # noqa: N802
+        self._hide_completion_popup()
+        super().focusOutEvent(event)
 
     def focusInEvent(self, event):  # noqa: N802
         super().focusInEvent(event)
@@ -639,15 +674,12 @@ class SqlEditor(QPlainTextEdit):
         self.setTextCursor(cursor)
 
     def keyPressEvent(self, event: QKeyEvent):
-        popup = self._completer.popup()
+        popup = getattr(self, '_popup', None)
         if popup is not None and popup.isVisible():
             key = event.key()
-            pmodel = popup.model()
-            row_total = pmodel.rowCount() if pmodel is not None else 0
+            row_total = self._model.rowCount()
             if key in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown) and row_total > 0:
-                cur_row = popup.currentIndex().row()
-                if cur_row < 0:
-                    cur_row = 0
+                cur_row = getattr(popup, '_active_row', 0)
                 if key == Qt.Key.Key_Up:
                     next_row = (cur_row - 1) % row_total
                 elif key == Qt.Key.Key_Down:
@@ -656,28 +688,20 @@ class SqlEditor(QPlainTextEdit):
                     next_row = max(0, cur_row - 6)
                 else:
                     next_row = min(row_total - 1, cur_row + 6)
-                next_idx = pmodel.index(next_row, 0)
-                popup.setCurrentIndex(next_idx)
-                sel_model = popup.selectionModel()
-                if sel_model is not None:
-                    sel_model.setCurrentIndex(next_idx, QItemSelectionModel.SelectionFlag.ClearAndSelect)
-                popup.scrollTo(next_idx)
-                popup.viewport().update()
+                self._set_popup_row(next_row)
                 event.accept()
                 return
             if key in (Qt.Key.Key_Enter, Qt.Key.Key_Return, Qt.Key.Key_Tab):
-                cur_idx = popup.currentIndex()
-                if not cur_idx.isValid() and row_total > 0:
-                    cur_idx = pmodel.index(0, 0)
-                if cur_idx.isValid():
-                    chosen = str(cur_idx.data(Qt.ItemDataRole.DisplayRole) or '')
+                cur_row = max(0, min(row_total - 1, getattr(popup, '_active_row', 0)))
+                if row_total > 0:
+                    chosen = str(self._model.index(cur_row, 0).data(Qt.ItemDataRole.DisplayRole) or '')
                     if chosen:
                         self._insert_completion(chosen)
-                popup.hide()
+                self._hide_completion_popup()
                 event.accept()
                 return
             if key in (Qt.Key.Key_Escape, Qt.Key.Key_Backtab):
-                popup.hide()
+                self._hide_completion_popup()
                 event.accept()
                 return
         if event.key() == Qt.Key.Key_Slash and (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
@@ -687,7 +711,7 @@ class SqlEditor(QPlainTextEdit):
         if not explicit:
             super().keyPressEvent(event)
         token, _start, _pos = self._current_token()
-        if explicit or event.text() and (event.text().isalnum() or event.text() in '._$#"`'):
+        if explicit or (event.text() and (event.text().isalnum() or event.text() in '._$#"`')):
             if explicit or token:
                 items = self._completion_items(token)
                 self._model.clear()
@@ -696,34 +720,19 @@ class SqlEditor(QPlainTextEdit):
                     row.setData(kind, _KIND_ROLE)
                     row.setData(detail, _DETAIL_ROLE)
                     self._model.appendRow(row)
-                if items:
-                    self._completer.setCompletionPrefix('')
+                if items and popup is not None:
                     cr = self.cursorRect()
-                    cr.translate(self.viewport().pos())
-                    cr.moveTop(cr.bottom() + 4)
-                    popup = self._completer.popup()
+                    pos = self.viewport().mapToGlobal(cr.bottomLeft())
                     popup_w = min(560, max(340, int(self.width() * 0.55)))
                     row_count = min(10, self._model.rowCount())
                     popup_h = max(112, row_count * 30 + 12)
-                    popup.setMinimumHeight(popup_h)
-                    popup.setMaximumHeight(320)
-                    cr.setWidth(popup_w)
-                    self._completer.complete(cr)
-                    popup.resize(popup_w, popup_h)
-                    pmodel = popup.model()
-                    if pmodel is not None and pmodel.rowCount() > 0:
-                        first_idx = pmodel.index(0, 0)
-                        popup.setCurrentIndex(first_idx)
-                        sel_model = popup.selectionModel()
-                        if sel_model is not None:
-                            sel_model.setCurrentIndex(
-                                first_idx,
-                                QItemSelectionModel.SelectionFlag.ClearAndSelect,
-                            )
-                        popup.viewport().update()
+                    popup.setFixedSize(popup_w, popup_h)
+                    popup.move(pos.x(), pos.y() + 4)
+                    self._set_popup_row(0)
+                    popup.show()
+                    popup.raise_()
                     return
-        if popup is not None:
-            popup.hide()
+        self._hide_completion_popup()
 
     def _toggle_line_comment(self):
         cursor = self.textCursor()
@@ -762,29 +771,67 @@ class SqlEditor(QPlainTextEdit):
         text = cursor.selectedText().replace('\u2029', '\n')
         cursor.insertText(fn(text))
 
+    @staticmethod
+    def _fallback_format_sql(sql: str) -> str:
+        """纯 Python 兜底 SQL 美化：sqlglot 遇到方言特性或半成品语句时仍能可靠排版。"""
+        text = re.sub(r'[ \t]+', ' ', str(sql or '').strip())
+        if not text:
+            return ''
+        clause_re = re.compile(
+            r'\s+\b(FROM|WHERE|LEFT\s+JOIN|RIGHT\s+JOIN|INNER\s+JOIN|FULL\s+JOIN|JOIN|'
+            r'GROUP\s+BY|ORDER\s+BY|HAVING|UNION\s+ALL|UNION|SET|VALUES|USING|'
+            r'WHEN\s+MATCHED|WHEN\s+NOT\s+MATCHED|LIMIT|FETCH\s+FIRST)\b',
+            re.IGNORECASE,
+        )
+        text = clause_re.sub(lambda m: '\n' + m.group(1).upper(), text)
+        text = re.sub(r'\s+\b(AND|OR)\b', lambda m: '\n  ' + m.group(1).upper(), text, flags=re.IGNORECASE)
+        text = re.sub(r'^\s*select\b', 'SELECT', text, flags=re.IGNORECASE)
+        return text.strip()
+
+    def _format_single_sql(self, sql: str, read_dialect: str) -> str:
+        snippet = str(sql or '').strip()
+        if not snippet:
+            return ''
+        trailing_semi = snippet.endswith(';')
+        body = snippet[:-1].rstrip() if trailing_semi else snippet
+        try:
+            import sqlglot
+            parsed = [
+                stmt.sql(dialect=read_dialect, pretty=True)
+                for stmt in sqlglot.parse(body, read=read_dialect)
+                if stmt is not None
+            ]
+            if parsed:
+                out = ';\n\n'.join(parsed)
+                return out + (';' if trailing_semi else '')
+        except Exception:
+            pass
+        out = self._fallback_format_sql(body)
+        return out + (';' if trailing_semi else '')
+
     def _format_sql_text(self):
         cursor = self.textCursor()
         has_sel = cursor.hasSelection()
-        raw = cursor.selectedText().replace('\u2029', '\n') if has_sel else self.toPlainText()
-        if not raw.strip():
-            return
-        try:
-            import sqlglot
-            dialect = str(self._snapshot.get('dialect') or 'oracle')
-            read_dialect = 'mysql' if dialect.endswith('mysql') else 'oracle'
-            parts = [
-                stmt.sql(dialect=read_dialect, pretty=True)
-                for stmt in sqlglot.parse(raw, read=read_dialect)
-                if stmt is not None
-            ]
-            if not parts:
-                return
-            formatted = ';\n\n'.join(parts) + (';' if raw.rstrip().endswith(';') else '')
-        except Exception:
-            return
+        dialect = str(self._snapshot.get('dialect') or 'oracle')
+        read_dialect = 'mysql' if dialect.endswith('mysql') else 'oracle'
         if has_sel:
-            cursor.insertText(formatted)
+            raw = cursor.selectedText().replace('\u2029', '\n')
+            formatted = self._format_single_sql(raw, read_dialect)
+            if formatted:
+                cursor.insertText(formatted)
+            return
+        full_text = self.toPlainText()
+        if not full_text.strip():
+            return
+        if self._statement_blocks:
+            parts = [
+                self._format_single_sql(full_text[s:e], read_dialect)
+                for _sl, _el, s, e in self._statement_blocks
+            ]
+            formatted = '\n\n'.join(p for p in parts if p)
         else:
+            formatted = self._format_single_sql(full_text, read_dialect)
+        if formatted and formatted != full_text:
             cursor.select(QTextCursor.SelectionType.Document)
             cursor.insertText(formatted)
 

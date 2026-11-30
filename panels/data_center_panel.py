@@ -1158,6 +1158,18 @@ class DataCenterPanel(QWidget):
         catalog = self._completion_catalogs.get(connection_id)
         if owner is None or owner.is_closing or catalog is None:
             return
+        if getattr(page.target, "provider", "") == "mongodb":
+            workspace = self._workspaces.get(connection_id)
+            host = getattr(workspace, "host", None)
+            if host is not None:
+                existing = list(getattr(host, "_dc_tree_collections", ()) or ())
+                for node in page.nodes:
+                    if node.kind in {"collection", "mongo_collection"} and node.name and node.name not in existing:
+                        existing.append(node.name)
+                setattr(host, "_dc_tree_collections", tuple(existing))
+                agent_widget = getattr(workspace, "agent_widget", None)
+                if agent_widget is not None and callable(getattr(agent_widget, "target_changed", None)):
+                    agent_widget.target_changed()
         refs = []
         for node in page.nodes:
             if node.kind not in {"table", "view"}:
@@ -1187,6 +1199,9 @@ class DataCenterPanel(QWidget):
         binder = getattr(manual, "set_tree_binding", None)
         if callable(binder):
             binder(self._tree_binding_for(connection_id))
+        agent_widget = getattr(workspace, "agent_widget", None)
+        if agent_widget is not None and callable(getattr(agent_widget, "target_changed", None)):
+            agent_widget.target_changed()
 
     def _tree_binding_for(self, connection_id: str):
         owner = self._tree_owners.get(connection_id)

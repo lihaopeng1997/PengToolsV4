@@ -25,6 +25,7 @@ from tools.agent_core.text_protocol import (
     EVIDENCE_CONTINUATION_INSTRUCTION,
     TEXT_PROTOCOL_INSTRUCTION,
     TOOL_NAME_ALIASES,
+    UnifiedTextProtocolAdapter,
     parse_qwen_tool_calls,
     strip_tool_markup,
 )
@@ -2030,53 +2031,14 @@ def _redact_tool_value(value):
     return value
 
 
-class _TextToolCallRecovery:
-    """原生工具模式下，模型偶尔把工具调用写成纯 JSON 文本；整段是已知工具调用时按调用执行。
-
-    只认整段回复（可带 ``` 代码块）都是工具调用 JSON、且工具名在本工作台白名单内的情况；
-    夹杂自然语言或未知工具一律按普通回答处理。
-    """
+class _TextToolCallRecovery(UnifiedTextProtocolAdapter):
+    """编程工作台共享 agent_core 统一文本工具协议层，并兼容只读裸 JSON 工具回退。"""
 
     def __init__(self, inner):
-        self._inner = inner
-
-    def __getattr__(self, name):
-        return getattr(self._inner, name)
-
-    def complete_turn(self, request, *, cancellation, on_delta):
-        from tools.agent_core import AgentTurn, ToolCall
-
-        from tools.agent_diag import log_agent_event
-        import time as _time
-        started = _time.perf_counter()
-        log_agent_event('wb_model_turn_start')
-        turn = self._inner.complete_turn(request, cancellation=cancellation, on_delta=on_delta)
-        elapsed_ms = int((_time.perf_counter() - started) * 1000)
-        if getattr(turn, 'tool_calls', None) or not str(getattr(turn, 'text', '') or '').strip():
-            log_agent_event(
-                'wb_model_turn_end',
-                elapsed_ms=elapsed_ms,
-                native_calls=len(getattr(turn, 'tool_calls', ()) or ()),
-                text_chars=len(str(getattr(turn, 'text', '') or '')),
-            )
-            return turn
-        calls = recover_text_tool_calls(turn.text)
-        log_agent_event(
-            'wb_model_turn_end',
-            elapsed_ms=elapsed_ms,
-            recovered=len(calls),
-            text_chars=len(turn.text or ''),
-        )
-        if not calls:
-            return turn
-        return AgentTurn(
-            text=strip_tool_markup(turn.text),
-            tool_calls=tuple(
-                ToolCall(f'text-call-{uuid.uuid4().hex[:12]}', item['tool'], item['args']) for item in calls
-            ),
-            finish_reason='tool_calls',
-            usage=getattr(turn, 'usage', None) or {},
-            model_id=str(getattr(turn, 'model_id', '') or ''),
+        super().__init__(
+            inner,
+            KNOWN_TOOL_NAMES,
+            fallback_recovery=recover_text_tool_calls,
         )
 
 

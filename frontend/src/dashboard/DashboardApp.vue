@@ -276,8 +276,16 @@ async function onCalendarSetDate(id?: string | null, date?: string | null): Prom
   }
 }
 
-async function onAddDayNote(date: string, text: string): Promise<void> {
-  const result = await act({ action: 'add_day_note', date, text })
+function onOpenQuickJot(): void {
+  if (canAct.value) {
+    void act({ action: 'open_quick_jot' })
+    return
+  }
+  onWriteDaily()
+}
+
+async function onAddDayNote(date: string, text: string, field = 'completed'): Promise<void> {
+  const result = await act({ action: 'add_day_note', date, text, field })
   if (!result.ok) {
     showToast(result.error || '记录失败')
   } else {
@@ -332,6 +340,7 @@ function onRetry(): void {
         :home-mode="pendingHomeMode || homeMode"
         :mode-switching="modeSwitching"
         @write-daily="onWriteDaily"
+        @open-quick-jot="onOpenQuickJot"
         @create-requirement="onCreateRequirement"
         @focus-stage="onFocusStage"
         @rename="onRename"
@@ -354,6 +363,7 @@ function onRetry(): void {
         @add-day-note="onAddDayNote"
         @delete-day-note="onDeleteDayNote"
         @open-daily="onWriteDaily"
+        @open-quick-jot="onOpenQuickJot"
         @create-requirement="onCreateRequirement"
         @open-manager="() => onNavClick(10)"
       />

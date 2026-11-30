@@ -159,7 +159,8 @@ export type StageKey = typeof STAGE_DEFS[number]['key']
 
 export interface MonthlyWorkLogItem {
   text: string
-  field: 'completed' | 'notes' | 'issues' | string
+  field: 'completed' | 'notes' | 'issues' | 'tomorrow' | string
+  tag?: string | null
   index: number
 }
 

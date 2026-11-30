@@ -226,23 +226,38 @@ def _create(action: Mapping[str, Any], path=None) -> dict:
     return created
 
 
-def _add_day_note(date_value: Any, text_value: Any, *, reports_path=None, drafts_path=None) -> dict[str, Any]:
+def _add_day_note(
+    date_value: Any,
+    text_value: Any,
+    field_value: Any = 'completed',
+    *,
+    with_timestamp: bool = False,
+    reports_path=None,
+    drafts_path=None,
+) -> dict[str, Any]:
     """Append one quick work note to the given day's daily report record (plain + HTML + draft)."""
-    text = str(text_value or '').strip()
+    text = ' '.join(str(text_value or '').splitlines()).strip()
     if not text:
         raise HomeActionError('记录内容不能为空')
+    if with_timestamp and not text.startswith('['):
+        stamp = datetime.datetime.now().strftime('%H:%M')
+        text = f'[{stamp}] {text}'
     if len(text) > 500:
         text = text[:500]
     day = valid_iso_date(str(date_value or '').strip()) or datetime.date.today().isoformat()
     from tools.daily_reports import (
+        REPORT_FIELDS,
         append_report_line,
         load_drafts,
         load_reports,
         save_drafts,
         save_reports,
     )
+    target_field = str(field_value or 'completed').strip()
+    if target_field not in REPORT_FIELDS:
+        target_field = 'completed'
     reports = load_reports(reports_path)
-    entry = append_report_line(reports.get(day), 'completed', text)
+    entry = append_report_line(reports.get(day), target_field, text)
     entry['updated_at'] = datetime.datetime.now().isoformat(timespec='seconds')
     reports[day] = entry
     save_reports(reports, reports_path)
@@ -250,10 +265,17 @@ def _add_day_note(date_value: Any, text_value: Any, *, reports_path=None, drafts
     # 若当天已有未保存草稿，同步追加到草稿，防止切到日报页时旧草稿遮住刚记的内容
     drafts = load_drafts(drafts_path)
     if day in drafts:
-        drafts[day] = append_report_line(drafts.get(day), 'completed', text)
+        drafts[day] = append_report_line(drafts.get(day), target_field, text)
         save_drafts(drafts, drafts_path)
 
-    return {'ok': True, 'changed': True, 'daily_changed': True, 'date': day, 'text': text}
+    return {
+        'ok': True,
+        'changed': True,
+        'daily_changed': True,
+        'date': day,
+        'field': target_field,
+        'text': text,
+    }
 
 
 def _delete_day_note(
@@ -334,7 +356,12 @@ def handle(action: Any, path=None) -> dict[str, Any]:
             raise HomeActionError('指令格式不正确')
         kind = str(action.get('action') or '')
         if kind == 'add_day_note':
-            return _add_day_note(action.get('date'), action.get('text'))
+            return _add_day_note(
+                action.get('date'),
+                action.get('text'),
+                action.get('field') or 'completed',
+                with_timestamp=bool(action.get('with_timestamp', False)),
+            )
         if kind == 'delete_day_note':
             return _delete_day_note(
                 action.get('date'),

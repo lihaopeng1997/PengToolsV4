@@ -544,3 +544,118 @@ def _balanced_json_object(text: str, start: int) -> str:
             if depth == 0:
                 return text[start:index + 1]
     return ""
+
+
+class UnifiedTextProtocolAdapter:
+    """Shared adapter wrapping a streaming model adapter with text tool-call recovery.
+
+    Handles:
+    1. Streaming suppression of ``<tool_call>`` / ``<function=...>`` / JSON tool
+       envelopes so markup never flashes in visible UI text deltas.
+    2. Post-turn recovery of explicit ``<tool_call>`` / ``<function=...>`` tags
+       and strict ``{"tool_calls": [...], "final_answer": "..."}`` JSON envelopes,
+       strictly gated against ``allowed_names`` (plus safe ``TOOL_NAME_ALIASES``).
+    3. Leaving broken markup untouched on ``turn.text`` when ``tool_calls`` is
+       empty so ``AgentRunner`` can run its bounded format-repair retry loop.
+    """
+
+    def __init__(
+        self,
+        inner: Any,
+        allowed_names: Collection[str],
+        *,
+        fallback_recovery: Any = None,
+    ) -> None:
+        self._inner = inner
+        self._allowed = frozenset(str(item) for item in allowed_names if str(item))
+        self._fallback_recovery = fallback_recovery
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def complete_turn(self, request: Any, *, cancellation: Any, on_delta: Any) -> Any:
+        from .contracts import AgentTurn, ModelDelta, ToolCall
+        import uuid
+
+        raw_text = ""
+        visible_text = ""
+
+        def display_delta(delta: Any) -> None:
+            nonlocal raw_text, visible_text
+            kind = str(getattr(delta, "kind", "") or "")
+            if kind not in {"text", "text_delta", "model_text_delta"}:
+                if on_delta is not None:
+                    on_delta(delta)
+                return
+            raw_text += str(getattr(delta, "text", "") or "")
+            shown = visible_model_text(raw_text, streaming=True)
+            if shown.startswith(visible_text) and len(shown) > len(visible_text):
+                if on_delta is not None:
+                    on_delta(ModelDelta(kind="text_delta", text=shown[len(visible_text):]))
+                visible_text = shown
+
+        turn = self._inner.complete_turn(
+            request,
+            cancellation=cancellation,
+            on_delta=display_delta if on_delta is not None else None,
+        )
+        if getattr(turn, "tool_calls", None) or not str(getattr(turn, "text", "") or "").strip():
+            return turn
+
+        text = str(turn.text or "")
+        prepared, failure = prepare_text_tool_calls(text, self._allowed)
+        if prepared is None and not failure:
+            stripped = _strip_embedded_fence(text.strip())
+            if stripped.startswith("{") and stripped.endswith("}"):
+                try:
+                    envelope = json.loads(stripped)
+                except (ValueError, TypeError):
+                    envelope = None
+                if isinstance(envelope, dict) and not (set(envelope) - {"tool_calls", "final_answer"}):
+                    calls = envelope.get("tool_calls")
+                    if calls == [] and isinstance(envelope.get("final_answer"), str):
+                        return AgentTurn(
+                            text=envelope["final_answer"],
+                            finish_reason=getattr(turn, "finish_reason", "stop") or "stop",
+                            usage=getattr(turn, "usage", None) or {},
+                            model_id=str(getattr(turn, "model_id", "") or ""),
+                        )
+                    if isinstance(calls, list) and calls and all(
+                        isinstance(c, dict)
+                        and isinstance(c.get("name"), str)
+                        and isinstance(c.get("arguments"), dict)
+                        for c in calls
+                    ):
+                        resolved = []
+                        for item in calls:
+                            name = resolve_tool_alias(str(item.get("name") or ""), self._allowed)
+                            if not name:
+                                failure = "tool_rejected"
+                                resolved = []
+                                break
+                            resolved.append({"name": name, "arguments": dict(item.get("arguments") or {})})
+                        if not failure:
+                            prepared = resolved
+
+        if prepared is None and not failure and callable(self._fallback_recovery):
+            extra = self._fallback_recovery(text)
+            if extra:
+                prepared = [
+                    {"name": str(item.get("tool") or item.get("name") or ""), "arguments": dict(item.get("args") or item.get("arguments") or {})}
+                    for item in extra
+                ]
+
+        if failure or (prepared is not None and len(prepared) > 8):
+            return turn
+        if not prepared:
+            return turn
+        return AgentTurn(
+            text=visible_model_text(text),
+            tool_calls=tuple(
+                ToolCall(f"text-call-{uuid.uuid4().hex[:12]}", item["name"], dict(item.get("arguments") or {}))
+                for item in prepared
+            ),
+            finish_reason="tool_calls",
+            usage=getattr(turn, "usage", None) or {},
+            model_id=str(getattr(turn, "model_id", "") or ""),
+        )
