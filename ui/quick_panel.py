@@ -7,8 +7,8 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, QThread, pyqtSignal
-from PyQt6.QtGui import QAction, QIcon
+from PyQt6.QtCore import QAbstractAnimation, QEvent, QPoint, QRect, QSize, Qt, QTimer, QThread, pyqtSignal
+from PyQt6.QtGui import QAction, QCursor, QIcon
 from PyQt6.QtWidgets import (
     QApplication, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMenu, QPlainTextEdit,
@@ -496,12 +496,18 @@ class QuickPanel(QWidget):
         from tools import home_actions
         return home_actions.handle(payload)
 
+    def _activate_main_window(self) -> None:
+        restore = getattr(self._main_window, 'restore_and_activate', None)
+        if callable(restore):
+            restore()
+            return
+        from ui.prism_window_frame import restore_window_preserving_state
+        restore_window_preserving_state(self._main_window)
+
     def _open_daily_from_jot(self, date_str: str = '') -> None:
         opener = getattr(self._main_window, '_open_daily_report', None)
         if callable(opener):
-            self._main_window.showNormal()
-            self._main_window.raise_()
-            self._main_window.activateWindow()
+            self._activate_main_window()
             opener(date_str)
             self.hide_panel()
             return
@@ -767,6 +773,10 @@ class QuickPanel(QWidget):
         return QPoint(x, y)
 
     def _place_initially(self):
+        self._tuck_timer.stop()
+        if self._slide is not None:
+            self._slide.stop()
+        self._tucked = False
         primary = QApplication.primaryScreen()
         screen = primary.availableGeometry() if primary else QRect(0, 0, 1920, 1080)
         width, height = self.COMPACT_SIZE
@@ -816,6 +826,8 @@ class QuickPanel(QWidget):
 
     def leaveEvent(self, event):  # noqa: N802
         super().leaveEvent(event)
+        if self._slide is not None and self._slide.state() == QAbstractAnimation.State.Running:
+            return
         self.setWindowOpacity(self._effective_opacity())
         self._schedule_tuck()
 
@@ -900,7 +912,7 @@ class QuickPanel(QWidget):
 
     # ── 贴边收起 ────────────────────────────────────────────────
 
-    EDGE_SNAP = 28
+    EDGE_SNAP = 8
     PEEK = 14
 
     def _screen_area(self) -> QRect:
@@ -909,7 +921,7 @@ class QuickPanel(QWidget):
         return screen.availableGeometry() if screen is not None else QRect(0, 0, 1920, 1080)
 
     def _dock_side(self) -> str:
-        """收起态的停靠边：'right' / 'left' / ''。"""
+        """收起态的停靠边：仅当用户拖到紧贴屏幕左右边缘（<= EDGE_SNAP）时才启用贴边收起。"""
         if self.expanded:
             return ''
         area = self._screen_area()
@@ -919,6 +931,25 @@ class QuickPanel(QWidget):
         if self._compact_position.x() <= area.left() + self.EDGE_SNAP:
             return 'left'
         return ''
+
+    def _tucked_x(self, side: str, area: QRect) -> int:
+        width = self.COMPACT_SIZE[0]
+        return area.right() - self.PEEK + 1 if side == 'right' else area.left() - width + self.PEEK
+
+    def _cursor_in_dock_zone(self) -> bool:
+        """判断鼠标是否仍处于展开球与贴边球的联合热区内，防止滑入鼠标下方引发反复横跳。"""
+        side = self._dock_side()
+        if not side:
+            return False
+        area = self._screen_area()
+        w, h = self.COMPACT_SIZE
+        untucked_rect = QRect(self._compact_position, QSize(w, h))
+        tucked_rect = QRect(QPoint(self._tucked_x(side, area), self._compact_position.y()), QSize(w, h))
+        zone = untucked_rect.united(tucked_rect).adjusted(-8, -8, 8, 8)
+        try:
+            return zone.contains(QCursor.pos())
+        except Exception:
+            return False
 
     def _snap_to_edge(self) -> None:
         """拖到边缘附近时贴齐边缘。"""
@@ -937,20 +968,32 @@ class QuickPanel(QWidget):
         if not self.isVisible() or not getattr(self, '_motion_ok', lambda: True)():
             self.move(target)
             return
+        if self.pos() == target:
+            return
         self._slide = QPropertyAnimation(self, b'pos', self)
         self._slide.setDuration(160)
         self._slide.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._slide.setStartValue(self.pos())
         self._slide.setEndValue(target)
+        self._slide.finished.connect(self._on_slide_finished)
         self._slide.start()
+
+    def _on_slide_finished(self) -> None:
+        self.setWindowOpacity(self._effective_opacity())
+        if not self._tucked and not self.expanded and not self._dragging:
+            if not self.underMouse() and not self._cursor_in_dock_zone():
+                self._schedule_tuck()
 
     def _tuck(self) -> None:
         side = self._dock_side()
-        if not side or self.expanded or self._dragging or self.underMouse():
+        if not side or self.expanded or self._dragging:
+            return
+        if self.underMouse() or self._cursor_in_dock_zone():
+            # 鼠标仍在边缘停靠热区：延后再检，绝不主动滑到光标底下造成移入/移出死循环
+            self._tuck_timer.start()
             return
         area = self._screen_area()
-        width = self.COMPACT_SIZE[0]
-        x = area.right() - self.PEEK + 1 if side == 'right' else area.left() - width + self.PEEK
+        x = self._tucked_x(side, area)
         self._tucked = True
         self._slide_to(QPoint(x, self._compact_position.y()))
 
@@ -1138,9 +1181,7 @@ class QuickPanel(QWidget):
         )
 
     def _open_main_page(self, index: int):
-        self._main_window.showNormal()
-        self._main_window.raise_()
-        self._main_window.activateWindow()
+        self._activate_main_window()
         self._main_window.navigate_to(int(index))
         self.hide_panel()
 
@@ -1485,9 +1526,7 @@ class QuickPanel(QWidget):
         payload = item.data(Qt.ItemDataRole.UserRole) or {}
         navigate = payload.get('navigate')
         if navigate is not None:
-            self._main_window.showNormal()
-            self._main_window.raise_()
-            self._main_window.activateWindow()
+            self._activate_main_window()
             self._main_window.navigate_to(int(navigate))
             return
         explicit_val = str(payload.get('copy_value') or '').strip()

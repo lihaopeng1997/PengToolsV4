@@ -1084,6 +1084,12 @@ QListWidget#settings-model-list:disabled {
     background: __SURFACE_SOFT__;
     color: __TEXT_MUTED__;
 }
+QTimeEdit#settings-reminder-time,
+QTimeEdit#briefing-cfg-time {
+    min-width: 68px;
+    max-width: 112px;
+    padding: 3px 30px 3px 10px;
+}
 QTimeEdit QLineEdit,
 QTimeEdit#settings-reminder-time QLineEdit {
     border: none;
@@ -1267,6 +1273,7 @@ QFrame#req-tree-card {
 }
 QFrame#req-file-card,
 QFrame#req-sql-card,
+QFrame#req-desc-card,
 QFrame#req-test-points-card,
 QFrame#req-history-card {
     background: __SURFACE__;
@@ -4363,10 +4370,44 @@ QFrame#detail-summary-card QLabel#section-title {
 /* 页签内的区域不再套卡片边框，避免卡片套卡片 */
 QTabWidget#module-tabs QFrame#req-file-card,
 QTabWidget#module-tabs QFrame#req-sql-card,
+QTabWidget#module-tabs QFrame#req-desc-card,
 QTabWidget#module-tabs QFrame#req-test-points-card {
     background: transparent;
     border: none;
     border-radius: 0;
+}
+
+QFrame#req-desc-summary-bar {
+    background: __SURFACE_SOFT__;
+    border: 1px solid __BORDER__;
+    border-left: 3px solid __PRIMARY__;
+    border-radius: 8px;
+}
+
+QLabel#req-desc-summary-text {
+    color: __TEXT__;
+    font-size: 12.5px;
+    background: transparent;
+}
+
+QPlainTextEdit#req-desc-editor {
+    background: __SURFACE__;
+    color: __TEXT_STRONG__;
+    border: 1px solid __BORDER__;
+    border-radius: 10px;
+    padding: 10px 12px;
+    font-size: 13.5px;
+}
+
+QPlainTextEdit#req-desc-editor[readOnlyField="false"] {
+    background: __INPUT_BG__;
+    border: 1px solid __PRIMARY__;
+}
+
+QWidget#req-desc-empty-box {
+    background: __SURFACE_SOFT__;
+    border: 1px dashed __BORDER_STRONG__;
+    border-radius: 10px;
 }
 QTreeWidget#requirement-tree::item {
     min-height: 30px;

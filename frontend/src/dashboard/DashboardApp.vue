@@ -284,6 +284,14 @@ function onOpenQuickJot(): void {
   onWriteDaily()
 }
 
+function onOpenMorningBriefing(): void {
+  if (canAct.value) {
+    void act({ action: 'open_morning_briefing' })
+    return
+  }
+  onNavClick(10)
+}
+
 async function onAddDayNote(date: string, text: string, field = 'completed'): Promise<void> {
   const result = await act({ action: 'add_day_note', date, text, field })
   if (!result.ok) {
@@ -334,6 +342,7 @@ function onRetry(): void {
         :stats="summary.stats"
         :release="summary.release"
         :progress="summary.progress"
+        :briefing="summary.briefing"
         :tools="summary.tools"
         :focus="focus"
         :is-demo="isDemoMode"
@@ -341,6 +350,7 @@ function onRetry(): void {
         :mode-switching="modeSwitching"
         @write-daily="onWriteDaily"
         @open-quick-jot="onOpenQuickJot"
+        @open-morning-briefing="onOpenMorningBriefing"
         @create-requirement="onCreateRequirement"
         @focus-stage="onFocusStage"
         @rename="onRename"
@@ -394,7 +404,12 @@ function onRetry(): void {
       />
 
       <div class="b-side">
-        <DailyTile v-if="homeMode === 'full'" :stats="summary.stats" @write-daily="onWriteDaily" />
+        <DailyTile
+          v-if="homeMode === 'full'"
+          :stats="summary.stats"
+          @write-daily="onWriteDaily"
+          @open-quick-jot="onOpenQuickJot"
+        />
         <QuickTools
           :tools="summary.tools"
           @navigate="onNavClick"
@@ -620,7 +635,11 @@ button, input, select, textarea { font: inherit; }
   min-width: 0;
 }
 
-.b-hero { grid-column: span 8; }
+.b-hero {
+  grid-column: span 8;
+  position: relative;
+  z-index: 15;
+}
 .b-cal { grid-column: span 4; }
 .b-stage { grid-column: span 3; }
 .b-focus { grid-column: span 6; }

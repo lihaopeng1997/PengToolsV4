@@ -2371,6 +2371,9 @@ class MainWindow(QMainWindow):
         if payload.get('action') == 'open_quick_jot':
             QTimer.singleShot(0, self.open_quick_jot)
             return {'ok': True}
+        if payload.get('action') == 'open_morning_briefing':
+            QTimer.singleShot(0, self.open_morning_briefing_dialog)
+            return {'ok': True}
         result = home_actions.handle(payload)
         if result.get('changed'):
             # 写入后异步刷新：首页 summary 与已打开的需求管理/日报页同步，不阻塞本次返回
@@ -2987,10 +2990,13 @@ class MainWindow(QMainWindow):
         self.quick_jot_popup = popup
         return popup
 
+    def restore_and_activate(self) -> None:
+        """温和唤起主窗口到前台：保持最大化/全屏/普通尺寸原样，不误触 showNormal()。"""
+        from ui.prism_window_frame import restore_window_preserving_state
+        restore_window_preserving_state(self)
+
     def _open_daily_from_popup(self, date_str: str = '') -> None:
-        self.showNormal()
-        self.raise_()
-        self.activateWindow()
+        self.restore_and_activate()
         self._open_daily_report(date_str)
 
     def open_quick_jot(self) -> None:
@@ -3027,12 +3033,101 @@ class MainWindow(QMainWindow):
         popup = getattr(self, 'quick_jot_popup', None)
         if popup is not None and popup.isVisible():
             return
+        mb_popup = getattr(self, 'morning_briefing_popup', None)
+        if mb_popup is not None and mb_popup.isVisible():
+            return
         from tools.daily_reports import check_due_reminder_slot, load_reminder_settings
         settings = load_reminder_settings()
         slot = check_due_reminder_slot(settings)
-        if not slot:
+        if slot:
+            self.open_quick_jot_reminder(slot)
             return
-        self.open_quick_jot_reminder(slot)
+        try:
+            from tools.morning_briefing import (
+                build_morning_project_briefing,
+                check_due_morning_briefing,
+                load_briefing_settings,
+                mark_morning_briefing_handled,
+                save_briefing_settings,
+            )
+            b_settings = load_briefing_settings()
+            if check_due_morning_briefing(b_settings):
+                briefing = build_morning_project_briefing()
+                if briefing.get('active_total', 0) > 0 or briefing.get('month_total', 0) > 0:
+                    self.open_morning_briefing_popup()
+                else:
+                    save_briefing_settings(mark_morning_briefing_handled(b_settings, action='done'))
+        except Exception:
+            pass
+
+    def _jump_to_requirement_from_briefing(self, req_id: str) -> None:
+        if not req_id or getattr(self, '_shutting_down', False):
+            return
+        self.restore_and_activate()
+        self._on_web_open_requirement(str(req_id))
+
+    def _handle_morning_briefing_action(self, action: str) -> None:
+        from tools.morning_briefing import (
+            load_briefing_settings,
+            mark_morning_briefing_handled,
+            save_briefing_settings,
+        )
+        current = load_briefing_settings()
+        updated = mark_morning_briefing_handled(current, action=action)
+        save_briefing_settings(updated)
+        self._sync_briefing_settings_ui()
+
+    def _sync_briefing_settings_ui(self, _saved: dict | None = None) -> None:
+        sp = getattr(self, 'settings_panel', None)
+        if sp is not None and hasattr(sp, 'reload_reminder_from_store'):
+            try:
+                sp.reload_reminder_from_store()
+            except Exception:
+                pass
+        self._push_dashboard_summary()
+
+    def open_morning_briefing_popup(self) -> None:
+        if getattr(self, '_shutting_down', False):
+            return
+        try:
+            from tools.morning_briefing import (
+                load_briefing_settings,
+                mark_morning_briefing_handled,
+                save_briefing_settings,
+            )
+            save_briefing_settings(mark_morning_briefing_handled(load_briefing_settings(), action='done'))
+        except Exception:
+            pass
+        if getattr(self, 'morning_briefing_popup', None) is None:
+            from ui.morning_briefing_popup import MorningBriefingPopup
+            self.morning_briefing_popup = MorningBriefingPopup(
+                self,
+                on_action=self._handle_morning_briefing_action,
+                on_open_full=self.open_morning_briefing_dialog,
+                on_open_requirement=self._jump_to_requirement_from_briefing,
+                on_ai_updated=self._push_dashboard_summary,
+            )
+        anchor = None
+        qp = getattr(self, 'quick_panel', None)
+        if qp is not None and qp.isVisible():
+            anchor = qp.pos()
+        self.morning_briefing_popup.open_gentle(anchor_pos=anchor)
+
+    def open_morning_briefing_dialog(self) -> None:
+        if getattr(self, '_shutting_down', False):
+            return
+        mb_popup = getattr(self, 'morning_briefing_popup', None)
+        if mb_popup is not None and mb_popup.isVisible():
+            mb_popup.hide()
+        self.restore_and_activate()
+        from ui.morning_briefing_popup import MorningBriefingDialog
+        dlg = MorningBriefingDialog(
+            self,
+            on_open_requirement=self._jump_to_requirement_from_briefing,
+            on_settings_saved=self._sync_briefing_settings_ui,
+            on_ai_updated=self._push_dashboard_summary,
+        )
+        dlg.exec()
 
     def open_quick_jot_reminder(self, slot: str = 'evening') -> None:
         if getattr(self, '_shutting_down', False):
@@ -3309,6 +3404,13 @@ class MainWindow(QMainWindow):
             try:
                 jot_popup.close()
                 jot_popup.deleteLater()
+            except Exception:
+                pass
+        mb_popup = getattr(self, 'morning_briefing_popup', None)
+        if mb_popup is not None:
+            try:
+                mb_popup.close()
+                mb_popup.deleteLater()
             except Exception:
                 pass
         keep_awake_service = getattr(self, 'keep_awake_service', None)

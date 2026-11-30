@@ -1,9 +1,28 @@
+export interface DailyWeekItem {
+  date: string
+  md?: string | null
+  label: string
+  short: string
+  done: boolean
+  is_today?: boolean | null
+  state: 'done' | 'today' | 'missed' | 'upcoming' | string
+  count?: number | null
+  summary?: string | null
+}
+
 export interface DashboardStats {
   req_open?: number | null
   req_trend?: string | null
   daily_done?: number | null
   daily_total?: number | null
   daily_note?: string | null
+  daily_missed?: number | null
+  daily_today_done?: boolean | null
+  daily_today_count?: number | null
+  daily_today_summary?: string | null
+  daily_today_date?: string | null
+  daily_pending?: boolean | null
+  daily_week?: DailyWeekItem[] | null
   monthly_release_total?: number | null
   monthly_release_done?: number | null
   completed_total?: number | null
@@ -102,6 +121,8 @@ export interface DashboardBoardItem {
   tp_done?: number | null
   tp_total?: number | null
   actual_release_date?: string | null
+  online_month?: string | null
+  is_current_month?: boolean | null
   next_action?: string | null
   updated_at?: string | null
   is_demo?: boolean | null
@@ -114,6 +135,37 @@ export interface DashboardProgress {
   active?: DashboardProgressItem[] | null
   board?: DashboardBoardItem[] | null
   online_month?: number | null
+  current_month?: string | null
+}
+
+export interface DashboardBriefingFocusItem {
+  id: string
+  title: string
+  reason_tag: string
+  reason_tone?: 'danger' | 'warn' | 'info' | 'primary' | string
+}
+
+export interface DashboardBriefingSnapshot {
+  enabled?: boolean
+  time?: string
+  weekdays_only?: boolean
+  ai_enabled?: boolean
+  headline?: string
+  local_summary?: string
+  local_bullets?: string[]
+  month_total?: number
+  month_done?: number
+  month_open?: number
+  month_percent?: number
+  active_total?: number
+  overdue_count?: number
+  imminent_count?: number
+  tp_incomplete_count?: number
+  risk_count?: number
+  ai_text?: string
+  ai_model?: string
+  ai_time?: string
+  top_focus?: DashboardBriefingFocusItem[]
 }
 
 export interface TestPoint {
@@ -187,4 +239,5 @@ export interface DashboardSummary {
   monthly_release_tasks?: MonthlyReleaseTask[] | null
   monthly_logs?: MonthlyWorkLog[] | null
   progress?: DashboardProgress | null
+  briefing?: DashboardBriefingSnapshot | null
 }

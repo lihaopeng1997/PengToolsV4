@@ -467,7 +467,6 @@ class ModelChatPanel(QWidget):
         paths, _ = QFileDialog.getOpenFileNames(
             self, '选择文本文件' if zh else 'Pick text files',
             start, 'Text Files (*.txt *.sql *.py *.json *.md *.csv *.log *.yaml *.yml *.xml *.sh *.conf *.env);;All Files (*)',
-            options=QFileDialog.Option.DontUseNativeDialog,
         )
         if not paths:
             return
@@ -514,7 +513,6 @@ class ModelChatPanel(QWidget):
         paths, _ = QFileDialog.getOpenFileNames(
             self, '选择图片' if zh else 'Pick images',
             start, 'Image Files (*.png *.jpg *.jpeg *.webp *.gif)',
-            options=QFileDialog.Option.DontUseNativeDialog,
         )
         if not paths:
             return
@@ -1165,7 +1163,6 @@ class _SkillManagerDialog(QDialog):
         path, _filter = QFileDialog.getOpenFileName(
             self, '选择 .md skill 文件' if zh else 'Pick .md skill file',
             start, 'Markdown (*.md)',
-            options=QFileDialog.Option.DontUseNativeDialog,
         )
         if not path:
             return

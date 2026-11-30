@@ -38,8 +38,24 @@ const COLUMN_LIMIT = 4
 const AUTO_COMPACT_ABOVE = 12
 const PRIORITY_RANK: Record<string, number> = { 紧急: 0, 重要: 1 }
 
+const currentMonth = computed(() => {
+  if (props.progress?.current_month) return props.progress.current_month
+  const d = new Date()
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+})
+
+function isCurrentMonth(item: DashboardBoardItem): boolean {
+  if (typeof item.is_current_month === 'boolean') return item.is_current_month
+  const m = currentMonth.value
+  if (!m) return false
+  return item.online_month === m || String(item.actual_release_date || '').startsWith(m)
+}
+
 function sortItems(items: DashboardBoardItem[]): DashboardBoardItem[] {
   return [...items].sort((a, b) => {
+    const ma = isCurrentMonth(a) ? 0 : 1
+    const mb = isCurrentMonth(b) ? 0 : 1
+    if (ma !== mb) return ma - mb
     const pa = PRIORITY_RANK[String(a.priority || '')] ?? 2
     const pb = PRIORITY_RANK[String(b.priority || '')] ?? 2
     if (pa !== pb) return pa - pb
@@ -114,21 +130,87 @@ function setView(next: 'list' | 'board'): void {
 }
 
 const LIST_LIMIT = 6
-const STAGE_URGENCY: Record<string, number> = { release: 0, testing: 1, develop: 2, analysis: 3, online: 4 }
+const STAGE_SMART_CUR: Record<string, number> = { release: 0, testing: 1, develop: 2, analysis: 3, online: 4 }
+const STAGE_SMART_OTHER: Record<string, number> = { testing: 0, develop: 1, release: 2, analysis: 3, online: 4 }
+const STAGE_TEST_FIRST: Record<string, number> = { testing: 0, develop: 1, release: 2, analysis: 3, online: 4 }
 const listExpanded = ref(false)
+
+type SortMode = 'smart' | 'stage' | 'priority' | 'recent'
+const SORT_KEY = 'pengtools.home.board.sort'
+function readSortMode(): SortMode {
+  try {
+    const v = window.localStorage.getItem(SORT_KEY)
+    if (v === 'stage' || v === 'priority' || v === 'recent' || v === 'smart') return v
+  } catch {
+    /* ignore */
+  }
+  return 'smart'
+}
+const sortMode = ref<SortMode>(readSortMode())
+function setSortMode(next: SortMode): void {
+  sortMode.value = next
+  try {
+    window.localStorage.setItem(SORT_KEY, next)
+  } catch {
+    /* ignore */
+  }
+}
+
+const sortSubtitle = computed(() => {
+  if (sortMode.value === 'stage') return '测试中 → 开发中优先，已上线沉底'
+  if (sortMode.value === 'priority') return '按紧急度排序，未完成优先'
+  if (sortMode.value === 'recent') return '按最近更新排序，未完成优先'
+  return '本月未完成优先（待上线 → 测试 → 开发），已上线沉底'
+})
 
 const listItems = computed(() => {
   const items = (props.progress?.board ?? []).filter((item) => !props.focus || item.group === props.focus)
+  const mode = sortMode.value
   return [...items].sort((a, b) => {
+    // 任何排序模式下，已完成的「本月上线」统一排在未完成之后
+    const oa = a.group === 'online' ? 1 : 0
+    const ob = b.group === 'online' ? 1 : 0
+    if (oa !== ob) return oa - ob
+    if (oa === 1) {
+      return String(b.actual_release_date || b.updated_at || '').localeCompare(
+        String(a.actual_release_date || a.updated_at || ''),
+      )
+    }
+
+    const ma = isCurrentMonth(a) ? 0 : 1
+    const mb = isCurrentMonth(b) ? 0 : 1
     const pa = PRIORITY_RANK[String(a.priority || '')] ?? 2
     const pb = PRIORITY_RANK[String(b.priority || '')] ?? 2
-    if (pa !== pb) return pa - pb
-    const sa = STAGE_URGENCY[a.group] ?? 5
-    const sb = STAGE_URGENCY[b.group] ?? 5
-    if (sa !== sb) return sa - sb
-    return String(a.actual_release_date || a.updated_at || '9999').localeCompare(
-      String(b.actual_release_date || b.updated_at || '9999'),
-    )
+
+    if (mode === 'recent') {
+      return String(b.updated_at || '').localeCompare(String(a.updated_at || ''))
+    }
+    if (mode === 'priority') {
+      if (pa !== pb) return pa - pb
+      if (ma !== mb) return ma - mb
+      const sa = STAGE_SMART_CUR[a.group] ?? 5
+      const sb = STAGE_SMART_CUR[b.group] ?? 5
+      if (sa !== sb) return sa - sb
+    } else if (mode === 'stage') {
+      const sa = STAGE_TEST_FIRST[a.group] ?? 5
+      const sb = STAGE_TEST_FIRST[b.group] ?? 5
+      if (sa !== sb) return sa - sb
+      if (ma !== mb) return ma - mb
+      if (pa !== pb) return pa - pb
+    } else {
+      // smart（默认）：先排本月未完成（待上线→测试→开发→分析），再排非本月推进中（测试→开发→待上线→分析）
+      if (ma !== mb) return ma - mb
+      const rankMap = ma === 0 ? STAGE_SMART_CUR : STAGE_SMART_OTHER
+      const sa = rankMap[a.group] ?? 5
+      const sb = rankMap[b.group] ?? 5
+      if (sa !== sb) return sa - sb
+      if (pa !== pb) return pa - pb
+    }
+
+    const da = String(a.actual_release_date || '9999-12-31')
+    const db = String(b.actual_release_date || '9999-12-31')
+    if (da !== db) return da.localeCompare(db)
+    return String(b.updated_at || '').localeCompare(String(a.updated_at || ''))
   })
 })
 
@@ -223,11 +305,24 @@ function onOpen(item: DashboardBoardItem): void {
         <span v-if="totalCards" class="head-count">{{ totalCards }}</span>
         <span class="head-sub">{{
           !totalCards ? '还没有在推进的需求'
-            : view === 'list' ? '按紧急度与上线日排序'
+            : view === 'list' ? sortSubtitle
               : '拖动卡片即可切换阶段'
         }}</span>
       </div>
       <div class="head-actions">
+        <select
+          v-if="totalCards && view === 'list'"
+          class="sort-select"
+          :value="sortMode"
+          aria-label="项目列表排序方式"
+          title="切换项目列表排序优先级"
+          @change="setSortMode(($event.target as HTMLSelectElement).value as SortMode)"
+        >
+          <option value="smart">本月推进优先</option>
+          <option value="stage">测试/开发优先</option>
+          <option value="priority">紧急度优先</option>
+          <option value="recent">最近更新</option>
+        </select>
         <button v-if="props.focus && view === 'board'" class="chip focus-chip" type="button" @click="emit('focusStage', null)">
           只看 {{ focusLabel }}
           <PrismIcon name="x" :size="12" />
@@ -288,7 +383,10 @@ function onOpen(item: DashboardBoardItem): void {
           <span class="row-stage">{{ stageMeta(item.group).label }}</span>
           <span class="row-main">
             <span class="row-title">{{ item.title }}</span>
-            <span class="row-sub">{{ [item.code, item.system].filter(Boolean).join(' · ') }}</span>
+            <span class="row-sub">
+              <em v-if="isCurrentMonth(item) && item.group !== 'online'" class="month-pill">本月</em>
+              {{ [item.code, item.system].filter(Boolean).join(' · ') }}
+            </span>
           </span>
           <span v-if="item.priority && item.priority !== '普通'" class="prio">{{ item.priority }}</span>
           <span v-if="(item.tp_total ?? 0) > 0" class="row-tp" :title="`测试点 ${item.tp_done}/${item.tp_total}`">
@@ -488,6 +586,41 @@ h2 {
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
+}
+
+.sort-select {
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  outline: none;
+  transition: border-color 150ms ease, background 150ms ease;
+}
+
+.sort-select:hover,
+.sort-select:focus-visible {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.month-pill {
+  font-style: normal;
+  display: inline-block;
+  padding: 0 5px;
+  margin-right: 4px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--primary);
+  background: var(--primary-soft);
+  border: 1px solid rgba(108, 88, 217, 0.22);
+  vertical-align: 1px;
 }
 
 .chip {

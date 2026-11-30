@@ -63,9 +63,12 @@ class TrayService:
             self.show_window()
 
     def show_window(self):
-        self._main_window.showNormal()
-        self._main_window.raise_()
-        self._main_window.activateWindow()
+        restore = getattr(self._main_window, 'restore_and_activate', None)
+        if callable(restore):
+            restore()
+            return
+        from ui.prism_window_frame import restore_window_preserving_state
+        restore_window_preserving_state(self._main_window)
 
     def quit_app(self):
         self._main_window.exit_application()

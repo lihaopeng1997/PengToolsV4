@@ -1829,9 +1829,8 @@ class DataCenterPanel(QWidget):
         if existing is not None:
             detached = self._detached_windows.get(wanted)
             if detached is not None:
-                detached.showNormal()
-                detached.raise_()
-                detached.activateWindow()
+                from ui.prism_window_frame import restore_window_preserving_state
+                restore_window_preserving_state(detached)
                 return existing
             self.workspace_tabs.setCurrentWidget(existing)
             return existing
@@ -1888,9 +1887,8 @@ class DataCenterPanel(QWidget):
             return None
         existing_win = self._detached_windows.get(wanted)
         if existing_win is not None:
-            existing_win.showNormal()
-            existing_win.raise_()
-            existing_win.activateWindow()
+            from ui.prism_window_frame import restore_window_preserving_state
+            restore_window_preserving_state(existing_win)
             return existing_win
         summary = self.catalog.get_summary(wanted)
         title = f"{summary.name} · {summary.engine_label}" if summary is not None else wanted

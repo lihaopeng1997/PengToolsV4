@@ -2629,7 +2629,6 @@ class AiWorkbenchPanel(QWidget):
         start = get_dialog_start_dir('sql_draft', SQL_DRAFTS_DIR)
         path, _filter = QFileDialog.getSaveFileName(
             self, '保存 SQL 草稿' if zh else 'Save SQL draft', start, 'SQL (*.sql)',
-            options=QFileDialog.Option.DontUseNativeDialog,
         )
         if not path:
             return

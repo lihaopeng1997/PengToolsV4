@@ -74,7 +74,7 @@ def requirement_detail(item: Mapping[str, Any]) -> dict[str, Any]:
         'has_local_dir': bool(local_path and os.path.isdir(local_path)),
         'svn_url': str(data.get('svn_url') or ''),
         'updated_at': str(data.get('updated_at') or data.get('source_modified_at') or ''),
-        'description': str(data.get('description') or '')[:2000],
+        'description': str(data.get('description') or '')[:20000],
     }
 
 

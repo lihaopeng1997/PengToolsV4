@@ -479,6 +479,48 @@ class SettingsPanel(QWidget):
         self.quick_jot_timestamp_label = QLabel()
         reminder_form.addRow(self.quick_jot_timestamp_label, self.quick_jot_timestamp)
 
+        # 早晨项目进度 AI 提醒配置
+        briefing_row1 = QWidget()
+        br1_l = QHBoxLayout(briefing_row1)
+        br1_l.setContentsMargins(0, 0, 0, 0)
+        br1_l.setSpacing(10)
+        self.briefing_enabled = QCheckBox()
+        br1_l.addWidget(self.briefing_enabled)
+        if getattr(self, '_reminder_uses_timeedit', False):
+            from PyQt6.QtWidgets import QTimeEdit
+            self.briefing_time = QTimeEdit()
+            self.briefing_time.setObjectName('settings-reminder-time')
+            self.briefing_time.setDisplayFormat('HH:mm')
+            size_field_height(self.briefing_time)
+            self.briefing_time.setFixedWidth(124)
+            self.briefing_time.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        else:
+            self.briefing_time = CompactStepper(0, 23, 9)
+        br1_l.addWidget(self.briefing_time)
+        self.briefing_weekdays = QCheckBox()
+        br1_l.addWidget(self.briefing_weekdays)
+        br1_l.addStretch(1)
+        self.briefing_label = QLabel()
+        reminder_form.addRow(self.briefing_label, briefing_row1)
+
+        briefing_row2 = QWidget()
+        br2_l = QHBoxLayout(briefing_row2)
+        br2_l.setContentsMargins(0, 0, 0, 0)
+        br2_l.setSpacing(10)
+        self.briefing_ai_enabled = QCheckBox()
+        br2_l.addWidget(self.briefing_ai_enabled)
+        self.briefing_model = QComboBox()
+        size_enum_combo(self.briefing_model, min_w=190, max_w=280)
+        br2_l.addWidget(self.briefing_model)
+        self.briefing_preview_btn = QPushButton()
+        size_compact_button(self.briefing_preview_btn)
+        self.briefing_preview_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.briefing_preview_btn.clicked.connect(self._preview_morning_briefing)
+        br2_l.addWidget(self.briefing_preview_btn)
+        br2_l.addStretch(1)
+        self.briefing_ai_label = QLabel()
+        reminder_form.addRow(self.briefing_ai_label, briefing_row2)
+
         self.reminder_save_btn = QPushButton()
         size_compact_button(self.reminder_save_btn)
         self.reminder_save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1536,6 +1578,7 @@ class SettingsPanel(QWidget):
             self.quick_jot_timestamp.blockSignals(True)
             self.quick_jot_timestamp.setChecked(bool(reminder.get('quick_jot_timestamp', False)))
             self.quick_jot_timestamp.blockSignals(False)
+            self._load_briefing_controls()
         except Exception:
             pass
 
@@ -1579,6 +1622,7 @@ class SettingsPanel(QWidget):
             self._fill_ai_form(row.data(Qt.ItemDataRole.UserRole) or {})
         else:
             self._fill_ai_form(get_active_item(data))
+        self._refresh_briefing_model_combo()
 
     def _fill_ai_form(self, cfg):
         from tools.intranet_llm import (
@@ -2227,6 +2271,77 @@ class SettingsPanel(QWidget):
             hour = 12
         return f'{max(0, min(23, hour)):02d}:00'
 
+    def _current_briefing_time_text(self) -> str:
+        if getattr(self, '_reminder_uses_timeedit', False):
+            return self.briefing_time.time().toString('HH:mm')
+        try:
+            hour = int(self.briefing_time.value())
+        except Exception:
+            hour = 9
+        return f'{max(0, min(23, hour)):02d}:00'
+
+    def _load_briefing_controls(self) -> None:
+        from PyQt6.QtCore import QTime
+        from tools.morning_briefing import list_intranet_briefing_models, load_briefing_settings
+        b_cfg = load_briefing_settings()
+        self.briefing_enabled.blockSignals(True)
+        self.briefing_enabled.setChecked(bool(b_cfg.get('enabled', True)))
+        self.briefing_enabled.blockSignals(False)
+        b_time = str(b_cfg.get('time') or '09:00')
+        if getattr(self, '_reminder_uses_timeedit', False):
+            parsed_b = QTime.fromString(b_time, 'HH:mm')
+            if not parsed_b.isValid():
+                parsed_b = QTime(9, 0)
+            self.briefing_time.blockSignals(True)
+            self.briefing_time.setTime(parsed_b)
+            self.briefing_time.blockSignals(False)
+        else:
+            try:
+                b_hour = int(b_time.split(':', 1)[0])
+            except (TypeError, ValueError, IndexError):
+                b_hour = 9
+            self.briefing_time.blockSignals(True)
+            self.briefing_time.setValue(max(0, min(23, b_hour)))
+            self.briefing_time.blockSignals(False)
+        self.briefing_weekdays.blockSignals(True)
+        self.briefing_weekdays.setChecked(bool(b_cfg.get('weekdays_only', True)))
+        self.briefing_weekdays.blockSignals(False)
+        self.briefing_ai_enabled.blockSignals(True)
+        self.briefing_ai_enabled.setChecked(bool(b_cfg.get('ai_enabled', True)))
+        self.briefing_ai_enabled.blockSignals(False)
+
+        wanted_mid = str(b_cfg.get('model_id') or '')
+        self._refresh_briefing_model_combo(wanted_mid=wanted_mid)
+
+    def _refresh_briefing_model_combo(self, *, wanted_mid: str | None = None) -> None:
+        if not hasattr(self, 'briefing_model') or self.briefing_model is None:
+            return
+        from tools.morning_briefing import format_model_label, list_intranet_briefing_models, load_briefing_settings
+        if wanted_mid is None:
+            cur_data = self.briefing_model.currentData()
+            wanted_mid = str(cur_data) if cur_data is not None else str(load_briefing_settings().get('model_id') or '')
+        self.briefing_model.blockSignals(True)
+        self.briefing_model.clear()
+        zh = self.language == 'zh'
+        self.briefing_model.addItem('自动（当前启用内网模型）' if zh else 'Auto (active intranet model)', '')
+        for m in list_intranet_briefing_models():
+            mid = str(m.get('id') or '')
+            label = format_model_label(m.get('name'), m.get('model'))
+            self.briefing_model.addItem(label, mid)
+        idx = self.briefing_model.findData(wanted_mid)
+        self.briefing_model.setCurrentIndex(idx if idx >= 0 else 0)
+        self.briefing_model.blockSignals(False)
+
+    def _preview_morning_briefing(self) -> None:
+        win = self.window()
+        opener = getattr(win, 'open_morning_briefing_dialog', None)
+        if callable(opener):
+            opener()
+            return
+        from ui.morning_briefing_popup import MorningBriefingDialog
+        dlg = MorningBriefingDialog(self, on_settings_saved=lambda _s: self._load_briefing_controls())
+        dlg.exec()
+
     def _current_quick_jot_hotkey_value(self) -> str:
         from tools.daily_reports import normalize_hotkey_spec
         idx = self.quick_jot_hotkey.currentIndex()
@@ -2282,6 +2397,43 @@ class SettingsPanel(QWidget):
             current['last_noon_reminder_date'] = ''
             current['snooze_until'] = ''
         normalized = save_reminder_settings(current)
+
+        # 同步保存早晨项目进度 AI 提醒配置
+        try:
+            from tools.morning_briefing import load_briefing_settings, save_briefing_settings
+            b_cur = load_briefing_settings()
+            prev_b_time = b_cur.get('time')
+            prev_b_on = bool(b_cur.get('enabled', True))
+            b_cur['enabled'] = (
+                bool(draft['briefing_enabled']) if 'briefing_enabled' in draft
+                else self.briefing_enabled.isChecked()
+            )
+            b_cur['time'] = str(draft.get('briefing_time') or self._current_briefing_time_text())
+            b_cur['weekdays_only'] = (
+                bool(draft['briefing_weekdays']) if 'briefing_weekdays' in draft
+                else self.briefing_weekdays.isChecked()
+            )
+            b_cur['ai_enabled'] = (
+                bool(draft['briefing_ai_enabled']) if 'briefing_ai_enabled' in draft
+                else self.briefing_ai_enabled.isChecked()
+            )
+            b_cur['model_id'] = (
+                str(draft['briefing_model_id']) if 'briefing_model_id' in draft
+                else str(self.briefing_model.currentData() or '')
+            )
+            if prev_b_time != b_cur['time'] or (not prev_b_on and b_cur['enabled']):
+                b_cur['last_shown_date'] = ''
+                b_cur['muted_date'] = ''
+                b_cur['snooze_until'] = ''
+            save_briefing_settings(b_cur)
+            win = self.window()
+            if win is not None and hasattr(win, '_push_dashboard_summary'):
+                win._push_dashboard_summary()
+            if win is not None and hasattr(win, '_check_daily_reminder_tick'):
+                win._check_daily_reminder_tick()
+        except Exception:
+            pass
+
         if notify_ui:
             self.reminder_settings_changed.emit(normalized)
         if show_toast:
@@ -2446,6 +2598,11 @@ class SettingsPanel(QWidget):
             'noon_time': self._current_noon_time_text(),
             'quick_jot_hotkey': self._current_quick_jot_hotkey_value(),
             'quick_jot_timestamp': self.quick_jot_timestamp.isChecked(),
+            'briefing_enabled': self.briefing_enabled.isChecked(),
+            'briefing_time': self._current_briefing_time_text(),
+            'briefing_weekdays': self.briefing_weekdays.isChecked(),
+            'briefing_ai_enabled': self.briefing_ai_enabled.isChecked(),
+            'briefing_model_id': str(self.briefing_model.currentData() or ''),
         }
         self._disable_save_actions()
         self.save_btn.setText('保存中…' if zh else 'Saving…')
@@ -2622,7 +2779,7 @@ class SettingsPanel(QWidget):
         self._refresh_shortcuts_summary()
         self.reset_position_label.setText('位置异常时' if zh else 'If position is lost')
         self.reset_position_btn.setText('重置到屏幕右侧' if zh else 'Reset to screen right')
-        self.reminder_group.setTitle('日报提醒与随手记' if zh else 'Daily Reminder & Quick Jot')
+        self.reminder_group.setTitle('日报、随手记与早晨项目提醒' if zh else 'Daily & Morning Project Reminders')
         self.reminder_enabled_label.setText('每日到点提醒' if zh else 'Daily reminder')
         self.reminder_enabled.setText('启用（到点轻弹随手记卡片）' if zh else 'Enabled (gentle Quick Jot prompt)')
         self.reminder_time_label.setText('下班提醒时间' if zh else 'Evening time')
@@ -2631,6 +2788,14 @@ class SettingsPanel(QWidget):
         self.quick_jot_hotkey_label.setText('随手记全局热键' if zh else 'Quick Jot hotkey')
         self.quick_jot_timestamp_label.setText('随手记时间前缀' if zh else 'Timestamp prefix')
         self.quick_jot_timestamp.setText('默认附带 [HH:mm]' if zh else 'Prepend [HH:mm] by default')
+        self.briefing_label.setText('早晨项目进度提醒' if zh else 'Morning project briefing')
+        self.briefing_enabled.setText('启用' if zh else 'Enable')
+        self.briefing_weekdays.setText('仅工作日' if zh else 'Weekdays only')
+        self.briefing_ai_label.setText('晨报内网 AI 分析' if zh else 'Morning AI analysis')
+        self.briefing_ai_enabled.setText('启用 AI 点评' if zh else 'Enable AI insights')
+        self.briefing_preview_btn.setText('立即查看晨报' if zh else 'Open briefing now')
+        if self.briefing_model.count() > 0:
+            self.briefing_model.setItemText(0, '自动（当前启用内网模型）' if zh else 'Auto (active intranet model)')
         self.reminder_save_btn.setText('保存提醒与热键' if zh else 'Save reminder & hotkey')
         if hasattr(self, 'reminder_save_hint'):
             self.reminder_save_hint.setText(

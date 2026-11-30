@@ -746,7 +746,6 @@ class RequirementAttachmentDialog(QDialog):
         self._sync_excel()
         path, _ = QFileDialog.getSaveFileName(
             self, '导出 Excel', start, 'Excel 工作簿 (*.xlsx)',
-            options=QFileDialog.Option.DontUseNativeDialog,
         )
         if not path: return
         remember_dialog_path('requirement_export', path)
@@ -761,7 +760,6 @@ class RequirementAttachmentDialog(QDialog):
         start = get_dialog_save_path('requirement_export', 'requirement.docx')
         path, _ = QFileDialog.getSaveFileName(
             self, '导出 Word', start, 'Word 文档 (*.docx)',
-            options=QFileDialog.Option.DontUseNativeDialog,
         )
         if path:
             remember_dialog_path('requirement_export', path)
@@ -847,7 +845,6 @@ class SvnCheckoutDialog(_GlassPrismDialog):
         start = get_dialog_start_dir('requirement_local_root', self.root_edit.text())
         folder = QFileDialog.getExistingDirectory(
             self, '选择本机存放目录', start,
-            options=QFileDialog.Option.DontUseNativeDialog,
         )
         if folder:
             remember_dialog_path('requirement_local_root', folder, is_directory=True)
@@ -906,6 +903,64 @@ class _SystemPickWidget(QWidget):
             box.setChecked(box.text() in wanted)
             box.blockSignals(False)
         self.changed.emit()
+
+
+class _DescriptionZoomDialog(_GlassPrismDialog):
+    """独立大窗查看/编辑长篇需求说明，避免挤压在主编辑表单的小框内。"""
+
+    def __init__(self, text: str = '', title: str = '', parent=None):
+        super().__init__(parent)
+        clamp_dialog_geometry(self, 820, 600, min_width=560, min_height=420)
+        head_title = f'需求说明全文 · {title}' if title else '需求说明全文编辑'
+        root = self._init_glass_shell(head_title[:48], margins=(20, 16, 20, 16), spacing=10)
+
+        bar = QHBoxLayout()
+        bar.setContentsMargins(0, 0, 0, 0)
+        bar.setSpacing(8)
+        self.meta_label = QLabel('')
+        self.meta_label.setObjectName('field-hint')
+        bar.addWidget(self.meta_label)
+        bar.addStretch(1)
+        copy_btn = QPushButton('复制全文')
+        size_compact_button(copy_btn)
+        copy_btn.clicked.connect(self._copy_all)
+        bar.addWidget(copy_btn)
+        root.addLayout(bar)
+
+        self.editor = QPlainTextEdit(str(text or ''))
+        self.editor.setObjectName('req-desc-editor')
+        self.editor.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.editor.setPlaceholderText('粘贴或输入完整需求背景、业务规则、接口字段调整与验收标准…')
+        self.editor.textChanged.connect(self._update_meta)
+        root.addWidget(self.editor, 1)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        from ui.dialog_buttons import localize_button_box
+        localize_button_box(buttons, 'zh', Save='确定写入')
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+        self._update_meta()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        play_dialog_enter(self)
+
+    def _update_meta(self):
+        raw = self.editor.toPlainText()
+        stripped = raw.strip()
+        if not stripped:
+            self.meta_label.setText('当前为空 · 支持直接粘贴长篇文档内容')
+            return
+        lines = sum(1 for ln in stripped.splitlines() if ln.strip())
+        self.meta_label.setText(f'共 {lines} 行 · {len(stripped)} 字')
+
+    def _copy_all(self):
+        QApplication.clipboard().setText(self.editor.toPlainText())
+        show_success(self, '需求说明', '已复制全文到剪贴板。')
+
+    def description_text(self) -> str:
+        return self.editor.toPlainText()
 
 
 class RequirementDialog(QDialog):
@@ -1097,13 +1152,26 @@ class RequirementDialog(QDialog):
 
         description_top = QHBoxLayout()
         description_top.addWidget(QLabel('需求说明 / 可直接粘贴全文'))
+        self.desc_count_hint = QLabel('')
+        self.desc_count_hint.setObjectName('field-hint')
+        description_top.addWidget(self.desc_count_hint)
         description_top.addStretch()
+        expand_desc_btn = QPushButton('大窗查看/编辑')
+        size_compact_button(expand_desc_btn)
+        expand_desc_btn.setToolTip('弹出可缩放的大窗口，舒适阅读或编辑长篇需求说明')
+        expand_desc_btn.clicked.connect(self._open_description_zoom)
+        description_top.addWidget(expand_desc_btn)
         classify_btn = QPushButton('按内容重新分类')
+        size_compact_button(classify_btn)
         classify_btn.clicked.connect(self._classify)
         description_top.addWidget(classify_btn)
         layout.addLayout(description_top)
         self.description_edit = QPlainTextEdit(base.get('description', ''))
-        self.description_edit.setMinimumHeight(150)
+        self.description_edit.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.description_edit.setPlaceholderText(
+            '可直接粘贴完整需求背景、业务规则、接口改动与验收要求；保存后可在右侧「需求说明」页签完整查看并随时就地编辑。'
+        )
+        self.description_edit.setMinimumHeight(176)
         layout.addWidget(self.description_edit)
         self.test_points_editor = TestPointsEditor(
             base.get('test_points'),
@@ -1115,6 +1183,7 @@ class RequirementDialog(QDialog):
         )
         layout.addWidget(self.test_points_editor)
         self.description_edit.textChanged.connect(self._sync_test_points_description)
+        self._update_desc_count_hint()
 
         source_top = QHBoxLayout()
         source_top.addWidget(QLabel('需求相关文档'))
@@ -1309,7 +1378,6 @@ class RequirementDialog(QDialog):
         start = get_dialog_start_dir('requirement_project_dir', editor.text().strip() or self.local_path_edit.text().strip())
         path = QFileDialog.getExistingDirectory(
             self, '选择本地开发项目目录', start,
-            options=QFileDialog.Option.DontUseNativeDialog,
         )
         if path:
             remember_dialog_path('requirement_project_dir', path, is_directory=True)
@@ -1526,7 +1594,27 @@ class RequirementDialog(QDialog):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self._source_files[row] = dialog.entry(); self._refresh_lists('source')
 
+    def _update_desc_count_hint(self):
+        if not hasattr(self, 'desc_count_hint'):
+            return
+        raw = self.description_edit.toPlainText().strip()
+        if not raw:
+            self.desc_count_hint.setText('未填写')
+            return
+        lines = sum(1 for ln in raw.splitlines() if ln.strip())
+        self.desc_count_hint.setText(f'已填 {lines} 行 · {len(raw)} 字')
+
+    def _open_description_zoom(self):
+        dlg = _DescriptionZoomDialog(
+            text=self.description_edit.toPlainText(),
+            title=self.title_edit.text().strip() or self.code_edit.text().strip(),
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.description_edit.setPlainText(dlg.description_text())
+
     def _sync_test_points_description(self):
+        self._update_desc_count_hint()
         if hasattr(self, 'test_points_editor'):
             self.test_points_editor.set_description(self.description_edit.toPlainText())
 
@@ -2082,6 +2170,31 @@ class RequirementPanel(QWidget):
         flag_section_layout.addWidget(self.flag_chips, 1)
         self.flag_section.hide()
         card.addWidget(self.flag_section, 0)
+
+        # 需求说明速览条：有说明时在顶部摘要卡片显示 1~2 行预览 + 一键查看全文，无说明时自动隐藏不占高
+        self.desc_summary_bar = QFrame()
+        self.desc_summary_bar.setObjectName('req-desc-summary-bar')
+        self.desc_summary_bar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        desc_bar_layout = QHBoxLayout(self.desc_summary_bar)
+        desc_bar_layout.setContentsMargins(10, 6, 8, 6)
+        desc_bar_layout.setSpacing(8)
+        self.desc_summary_label = QLabel('')
+        self.desc_summary_label.setObjectName('req-desc-summary-text')
+        self.desc_summary_label.setWordWrap(True)
+        self.desc_summary_label.setMaximumHeight(42)
+        self.desc_summary_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        desc_bar_layout.addWidget(self.desc_summary_label, 1)
+        self.desc_jump_btn = QPushButton('查看全文 →')
+        self.desc_jump_btn.setProperty('compactAction', True)
+        self.desc_jump_btn.setProperty('actionRole', 'ghost')
+        self.desc_jump_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.desc_jump_btn.setToolTip('切换到下方「需求说明」页签查看完整正文或就地修改')
+        self.desc_jump_btn.clicked.connect(lambda: self._select_detail_tab('description'))
+        size_compact_button(self.desc_jump_btn)
+        desc_bar_layout.addWidget(self.desc_jump_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.desc_summary_bar.hide()
+        card.addWidget(self.desc_summary_bar, 0)
+
         self.detail_card.installEventFilter(self)
 
         self.detail_tabs = QTabWidget()
@@ -2089,6 +2202,90 @@ class RequirementPanel(QWidget):
         self.detail_tabs.setDocumentMode(True)
         self.detail_tabs.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.detail_tabs.setMinimumHeight(240)
+
+        # —— 需求说明（完整阅读 + 就地编辑 + 复制 + 提取测试点） ——
+        self._desc_editing = False
+        self._editing_desc_req_id = ''
+        self._editing_desc_orig = ''
+        desc_section = QFrame()
+        desc_section.setObjectName('req-desc-card')
+        desc_layout = QVBoxLayout(desc_section)
+        desc_layout.setContentsMargins(12, 10, 12, 10)
+        desc_layout.setSpacing(8)
+        desc_head = QHBoxLayout()
+        desc_head.setSpacing(6)
+        self.desc_edit_btn = QPushButton('编辑说明')
+        self.desc_edit_btn.setToolTip('无需打开大弹窗，直接在此修改需求说明（Ctrl+S 保存）')
+        self.desc_edit_btn.clicked.connect(self._begin_inline_desc_edit)
+        self.desc_save_btn = QPushButton('保存说明')
+        self.desc_save_btn.setObjectName('primary-btn')
+        self.desc_save_btn.setToolTip('保存对需求说明的修改（快捷键 Ctrl+S）')
+        self.desc_save_btn.clicked.connect(self._save_inline_description)
+        self.desc_save_btn.hide()
+        self.desc_cancel_btn = QPushButton('取消')
+        self.desc_cancel_btn.clicked.connect(self._cancel_inline_desc_edit)
+        self.desc_cancel_btn.hide()
+        self.desc_copy_btn = QPushButton('复制全文')
+        self.desc_copy_btn.clicked.connect(self._copy_current_description)
+        self.desc_extract_btn = QPushButton('提取测试点')
+        self.desc_extract_btn.setToolTip('从需求说明识别列表行追加到测试点，并切到「测试点」页签')
+        self.desc_extract_btn.clicked.connect(self._extract_desc_to_test_points)
+        try:
+            from ui.icons import apply_icon
+            apply_icon(self.desc_edit_btn, 'edit', 15)
+        except Exception:
+            pass
+        for button in (
+            self.desc_edit_btn, self.desc_save_btn, self.desc_cancel_btn,
+            self.desc_copy_btn, self.desc_extract_btn,
+        ):
+            size_compact_button(button)
+            desc_head.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
+        desc_head.addStretch(1)
+        self.desc_meta_label = QLabel('')
+        self.desc_meta_label.setObjectName('small-label')
+        desc_head.addWidget(self.desc_meta_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        desc_layout.addLayout(desc_head)
+
+        self.desc_view = QPlainTextEdit()
+        self.desc_view.setObjectName('req-desc-editor')
+        self.desc_view.setProperty('readOnlyField', True)
+        self.desc_view.setReadOnly(True)
+        self.desc_view.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.desc_view.setMaximumBlockCount(0)
+        self.desc_view.setMinimumHeight(180)
+        self.desc_view.setPlaceholderText('输入或粘贴完整需求说明（背景、业务规则、接口改动、验收标准）…\n按 Ctrl+S 或点上方「保存说明」立即保存。')
+        self.desc_view.textChanged.connect(self._on_inline_desc_text_changed)
+        self.desc_view.installEventFilter(self)
+        desc_layout.addWidget(self.desc_view, 1)
+
+        self.desc_empty_box = QWidget()
+        self.desc_empty_box.setObjectName('req-desc-empty-box')
+        empty_v = QVBoxLayout(self.desc_empty_box)
+        empty_v.setContentsMargins(16, 28, 16, 28)
+        empty_v.setSpacing(8)
+        empty_v.addStretch(1)
+        self.desc_empty_title = QLabel('暂无需求说明')
+        self.desc_empty_title.setObjectName('section-title')
+        self.desc_empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_v.addWidget(self.desc_empty_title)
+        self.desc_empty_hint = QLabel('可将需求背景、业务规则、接口字段变更与验收标准粘贴到这里，支持完整阅读与自动提取测试点。')
+        self.desc_empty_hint.setObjectName('field-hint')
+        self.desc_empty_hint.setWordWrap(True)
+        self.desc_empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_v.addWidget(self.desc_empty_hint)
+        empty_btn_row = QHBoxLayout()
+        empty_btn_row.addStretch(1)
+        self.desc_empty_add_btn = QPushButton('+ 立即填写需求说明')
+        size_compact_button(self.desc_empty_add_btn)
+        self.desc_empty_add_btn.clicked.connect(self._begin_inline_desc_edit)
+        empty_btn_row.addWidget(self.desc_empty_add_btn)
+        empty_btn_row.addStretch(1)
+        empty_v.addLayout(empty_btn_row)
+        empty_v.addStretch(1)
+        self.desc_empty_box.hide()
+        desc_layout.addWidget(self.desc_empty_box, 1)
+        self._desc_tab = desc_section
 
         # —— 测试点 ——
         test_section = QFrame()
@@ -2328,16 +2525,28 @@ class RequirementPanel(QWidget):
         tabs = self.detail_tabs
         while tabs.count():
             tabs.removeTab(0)
-        for widget, label in ((self._file_tab, '文件库'), (self._test_tab, '测试点'), (self._sql_tab, 'SQL / 联动')):
+        for widget, label in (
+            (self._file_tab, '文件库'),
+            (self._desc_tab, '需求说明'),
+            (self._test_tab, '测试点'),
+            (self._sql_tab, 'SQL / 联动'),
+        ):
             tabs.addTab(widget, label)
         tabs.setCurrentIndex(0)
 
     def _select_detail_tab(self, section, *, focus_input=False):
-        widget = {'test_points': self._test_tab, 'files': self._file_tab, 'sql': self._sql_tab}.get(section)
+        widget = {
+            'description': self._desc_tab,
+            'test_points': self._test_tab,
+            'files': self._file_tab,
+            'sql': self._sql_tab,
+        }.get(section)
         index = self.detail_tabs.indexOf(widget) if widget is not None else -1
         if index >= 0:
             self.detail_tabs.setCurrentIndex(index)
-        if focus_input and section == 'test_points' and _is_alive(self.test_points_editor):
+        if focus_input and section == 'description':
+            self._begin_inline_desc_edit()
+        elif focus_input and section == 'test_points' and _is_alive(self.test_points_editor):
             add_edit = getattr(self.test_points_editor, 'add_edit', None)
             if add_edit is not None and _is_alive(add_edit):
                 add_edit.setFocus()
@@ -2648,20 +2857,61 @@ class RequirementPanel(QWidget):
         """重建需求树中按主题写入的月份、状态与搜索刷色，保留筛选和当前选择。"""
         self._refresh()
 
+    def _clear_tree_filters_quiet(self) -> None:
+        if hasattr(self, 'search_edit') and self.search_edit is not None:
+            was = self.search_edit.signalsBlocked() if hasattr(self.search_edit, 'signalsBlocked') else False
+            self.search_edit.blockSignals(True)
+            try:
+                self.search_edit.clear()
+            finally:
+                self.search_edit.blockSignals(was)
+        if hasattr(self, '_req_search_timer') and self._req_search_timer.isActive():
+            self._req_search_timer.stop()
+
+        for attr in ('system_filter', 'kind_filter', 'status_filter', 'month_filter'):
+            combo = getattr(self, attr, None)
+            if combo is not None:
+                was = combo.signalsBlocked() if hasattr(combo, 'signalsBlocked') else False
+                combo.blockSignals(True)
+                try:
+                    if combo.count() > 0:
+                        combo.setCurrentIndex(0)
+                finally:
+                    combo.blockSignals(was)
+        self._status_group_filter = ''
+
     def focus_requirement(self, requirement_or_id):
-        """首页等入口：定位并选中指定需求。"""
+        """首页/早安简报等入口：定位并选中指定需求（被过滤隐藏时自动放开筛选并滚动可见）。"""
         target_id = requirement_or_id
         if isinstance(requirement_or_id, dict):
             target_id = requirement_or_id.get('id')
-        if not target_id:
+        target_id = str(target_id or '').strip()
+        if not target_id or target_id.lower().startswith('demo-'):
             return False
-        self._current = next((item for item in self._requirements if item.get('id') == target_id), None)
-        if self._current is None:
-            # 可能缓存未刷新
-            self._requirements = load_requirements()
-            self._current = next((item for item in self._requirements if item.get('id') == target_id), None)
+        self._flush_dirty_inline_description(next_req_id=target_id)
+        target = next((item for item in self._requirements if item.get('id') == target_id), None)
+        if target is None:
+            reloaded = load_requirements()
+            found = next((item for item in reloaded if item.get('id') == target_id), None)
+            if found is not None:
+                self._requirements = reloaded
+                target = found
+        if target is None:
+            return False
+        self._current = target
         self._refresh()
-        return self._current is not None
+        cur_item = self.requirement_list.currentItem() if hasattr(self, 'requirement_list') else None
+        cur_data = cur_item.data(0, Qt.ItemDataRole.UserRole) if (cur_item and self._tree_item_alive(cur_item)) else None
+        if not isinstance(cur_data, dict) or cur_data.get('id') != target_id:
+            self._clear_tree_filters_quiet()
+            self._current = target
+            self._refresh()
+            cur_item = self.requirement_list.currentItem() if hasattr(self, 'requirement_list') else None
+            cur_data = cur_item.data(0, Qt.ItemDataRole.UserRole) if (cur_item and self._tree_item_alive(cur_item)) else None
+        if cur_item and self._tree_item_alive(cur_item) and isinstance(cur_data, dict) and cur_data.get('id') == target_id:
+            self.requirement_list.scrollToItem(cur_item)
+            return True
+        return False
 
     def focus_requirement_section(self, req_id: str, section: str) -> bool:
         """定位指定需求并聚焦到指定模块（仅 completion / test_points）。"""
@@ -2672,6 +2922,8 @@ class RequirementPanel(QWidget):
             return False
         if section not in ('completion', 'test_points'):
             return False
+
+        self._flush_dirty_inline_description(next_req_id=target_id)
 
         # 精确ID先在内存查，找不到可load_requirements一次但只有找到才替换
         target = next((item for item in self._requirements if isinstance(item, dict) and item.get('id') == target_id), None)
@@ -2685,43 +2937,8 @@ class RequirementPanel(QWidget):
         if target is None:
             return False
 
-        # 有效ID导航时阻断信号清空search和system/kind/status过滤
-        if hasattr(self, 'search_edit') and self.search_edit is not None:
-            was = self.search_edit.signalsBlocked() if hasattr(self.search_edit, 'signalsBlocked') else False
-            self.search_edit.blockSignals(True)
-            try:
-                self.search_edit.clear()
-            finally:
-                self.search_edit.blockSignals(was)
-        if hasattr(self, '_req_search_timer') and self._req_search_timer.isActive():
-            self._req_search_timer.stop()
-
-        if hasattr(self, 'system_filter') and self.system_filter is not None:
-            was = self.system_filter.signalsBlocked() if hasattr(self.system_filter, 'signalsBlocked') else False
-            self.system_filter.blockSignals(True)
-            try:
-                if self.system_filter.count() > 0:
-                    self.system_filter.setCurrentIndex(0)
-            finally:
-                self.system_filter.blockSignals(was)
-
-        if hasattr(self, 'kind_filter') and self.kind_filter is not None:
-            was = self.kind_filter.signalsBlocked() if hasattr(self.kind_filter, 'signalsBlocked') else False
-            self.kind_filter.blockSignals(True)
-            try:
-                if self.kind_filter.count() > 0:
-                    self.kind_filter.setCurrentIndex(0)
-            finally:
-                self.kind_filter.blockSignals(was)
-
-        if hasattr(self, 'status_filter') and self.status_filter is not None:
-            was = self.status_filter.signalsBlocked() if hasattr(self.status_filter, 'signalsBlocked') else False
-            self.status_filter.blockSignals(True)
-            try:
-                if self.status_filter.count() > 0:
-                    self.status_filter.setCurrentIndex(0)
-            finally:
-                self.status_filter.blockSignals(was)
+        # 有效ID导航时阻断信号清空search和system/kind/status/month过滤
+        self._clear_tree_filters_quiet()
 
         # 设置_current→_refresh并校验树 currentItem 实际ID，不能被旧search/filters覆盖
         self._current = target
@@ -3046,10 +3263,14 @@ class RequirementPanel(QWidget):
         flag_lines = [f"{full} · {'已完成' if done_flags.get(key) else '待完成'}" for key, _short, full in active_flags(requirement)]
         modified = requirement.get('source_modified_at') or requirement.get('updated_at', '')
         modified_text = modified[:16].replace('T', ' ') if modified else '未知'
+        raw_desc = str(requirement.get('description') or '').strip()
+        desc_first = next((ln.strip() for ln in raw_desc.splitlines() if ln.strip()), '') if raw_desc else ''
+        desc_line = f"说明：{desc_first[:72]}{'…' if len(desc_first) > 72 or raw_desc.count(chr(10)) > 0 else ''}\n" if desc_first else ''
         full_tip = (
             f"{requirement.get('record_kind', '需求')}：{code}\n"
             f"{title}\n"
             f"{'置顶：是' + chr(10) if is_pinned(requirement) else ''}"
+            f"{desc_line}"
             f"进度：{status_text} · 测试点：{done}/{total} · SQL：{count} 个 · 文件：{file_count} 个\n"
             f"{chr(10).join(flag_lines) if flag_lines else '无上线事项'}\n"
             f"系统：{systems_display_text(requirement, empty='—')}\n"
@@ -3535,11 +3756,14 @@ class RequirementPanel(QWidget):
     def _show_requirement_impl(self, current, refresh_files=True):
         from panels.requirement_views import STAGES, stage_index
         try:
-            self._current = current.data(0, Qt.ItemDataRole.UserRole) if current else None
+            incoming = current.data(0, Qt.ItemDataRole.UserRole) if current else None
         except RuntimeError:
-            self._current = None
-        if self._current is not None and not isinstance(self._current, dict):
-            self._current = None
+            incoming = None
+        if incoming is not None and not isinstance(incoming, dict):
+            incoming = None
+        next_req_id = str(incoming.get('id') or '') if isinstance(incoming, dict) else ''
+        self._flush_dirty_inline_description(next_req_id=next_req_id)
+        self._current = incoming
         has_current = bool(self._current)
         for widget in (self.edit_btn, self.daily_btn, self.status_combo, self.detail_more_btn):
             widget.setEnabled(has_current)
@@ -3568,6 +3792,19 @@ class RequirementPanel(QWidget):
             for btn in self._flag_buttons.values():
                 btn.hide()
             self.flag_section.hide()
+            self.desc_summary_bar.hide()
+            self._set_desc_edit_mode(False)
+            self._refresh_desc_tab_badge('')
+            self.desc_view.blockSignals(True)
+            try:
+                self.desc_view.clear()
+            finally:
+                self.desc_view.blockSignals(False)
+            self.desc_view.hide()
+            self.desc_empty_box.show()
+            self.desc_meta_label.setText('')
+            for btn in (self.desc_edit_btn, self.desc_copy_btn, self.desc_extract_btn, self.desc_empty_add_btn):
+                btn.setEnabled(False)
             self.sql_preview.clear()
             self.sql_empty.show()
             for button in (self.sql_btn, self.docx_btn, self.release_link_btn):
@@ -3621,6 +3858,7 @@ class RequirementPanel(QWidget):
         self._action_open_dev.setEnabled(bool(dev_path))
 
         self._apply_flag_ui(requirement)
+        self._apply_description_ui(requirement)
 
         local_path = requirement.get('local_path') or ''
         if requirement.get('workspace_kind') == 'folder':
@@ -3660,6 +3898,212 @@ class RequirementPanel(QWidget):
             description=requirement.get('description') or '',
         )
 
+    def _refresh_desc_tab_badge(self, desc_text: str):
+        if not hasattr(self, 'detail_tabs') or not hasattr(self, '_desc_tab'):
+            return
+        idx = self.detail_tabs.indexOf(self._desc_tab)
+        if idx >= 0:
+            self.detail_tabs.setTabText(idx, '需求说明 · 已填' if str(desc_text or '').strip() else '需求说明')
+
+    def _apply_description_ui(self, requirement: dict):
+        desc_text = str(requirement.get('description') or '').strip()
+        self._refresh_desc_tab_badge(desc_text)
+        if desc_text:
+            lines = [ln.strip() for ln in desc_text.splitlines() if ln.strip()]
+            preview = '  '.join(lines[:2])
+            if len(preview) > 110:
+                preview = preview[:110] + '…'
+            elif len(lines) > 2:
+                preview = preview + ' …'
+            self.desc_summary_label.setText(f'说明：{preview}')
+            tip = desc_text[:1000] + ('\n…（点击右侧「查看全文」阅读完整需求说明）' if len(desc_text) > 1000 else '')
+            self.desc_summary_label.setToolTip(tip)
+            self.desc_summary_bar.show()
+        else:
+            self.desc_summary_label.clear()
+            self.desc_summary_label.setToolTip('')
+            self.desc_summary_bar.hide()
+
+        req_id = str(requirement.get('id') or '')
+        if self._desc_editing and self._editing_desc_req_id == req_id:
+            self._on_inline_desc_text_changed()
+            return
+
+        self._set_desc_edit_mode(False)
+        self.desc_view.blockSignals(True)
+        try:
+            self.desc_view.setPlainText(desc_text)
+        finally:
+            self.desc_view.blockSignals(False)
+
+        has_desc = bool(desc_text)
+        self.desc_view.setVisible(has_desc)
+        self.desc_empty_box.setVisible(not has_desc)
+        self.desc_edit_btn.setText('编辑说明' if has_desc else '填写说明')
+        self.desc_edit_btn.setEnabled(True)
+        self.desc_empty_add_btn.setEnabled(True)
+        self.desc_copy_btn.setEnabled(has_desc)
+
+        from tools.requirements import extract_test_points_from_text
+        can_extract = bool(extract_test_points_from_text(desc_text))
+        self.desc_extract_btn.setEnabled(can_extract)
+        self.desc_extract_btn.setToolTip(
+            '从需求说明识别列表行追加到测试点，并切到「测试点」页签'
+            if can_extract else '需求说明中暂无可提取的列表行（如 1. / - / • 开头）'
+        )
+        if has_desc:
+            line_cnt = sum(1 for ln in desc_text.splitlines() if ln.strip())
+            self.desc_meta_label.setText(f'共 {line_cnt} 行 · {len(desc_text)} 字')
+            try:
+                query = self.search_edit.text().strip() if hasattr(self, 'search_edit') else ''
+                if query:
+                    from ui.search_highlight import apply_text_highlights
+                    apply_text_highlights(self.desc_view, query, select_first=True, take_focus=False)
+                else:
+                    from ui.search_highlight import clear_text_highlights
+                    clear_text_highlights(self.desc_view)
+            except Exception:
+                pass
+        else:
+            self.desc_meta_label.setText('暂未填写')
+
+    def _set_desc_edit_mode(self, editing: bool):
+        self._desc_editing = bool(editing)
+        self.desc_view.setReadOnly(not editing)
+        self.desc_view.setProperty('readOnlyField', not editing)
+        style = self.desc_view.style()
+        if style is not None:
+            style.unpolish(self.desc_view)
+            style.polish(self.desc_view)
+        self.desc_edit_btn.setVisible(not editing)
+        self.desc_save_btn.setVisible(editing)
+        self.desc_cancel_btn.setVisible(editing)
+
+    def _on_inline_desc_text_changed(self):
+        if not self._desc_editing:
+            return
+        raw = self.desc_view.toPlainText().strip()
+        dirty = raw != self._editing_desc_orig.strip()
+        line_cnt = sum(1 for ln in raw.splitlines() if ln.strip()) if raw else 0
+        prefix = '● 未保存 · ' if dirty else '编辑中 · '
+        self.desc_meta_label.setText(f'{prefix}{line_cnt} 行 · {len(raw)} 字（Ctrl+S 保存）')
+        self.desc_copy_btn.setEnabled(bool(raw))
+        from tools.requirements import extract_test_points_from_text
+        self.desc_extract_btn.setEnabled(bool(extract_test_points_from_text(raw)))
+
+    def _begin_inline_desc_edit(self):
+        if not isinstance(self._current, dict):
+            return
+        req_id = str(self._current.get('id') or '')
+        if not req_id:
+            return
+        orig = str(self._current.get('description') or '').strip()
+        self._editing_desc_req_id = req_id
+        self._editing_desc_orig = orig
+        try:
+            from ui.search_highlight import clear_text_highlights
+            clear_text_highlights(self.desc_view)
+        except Exception:
+            pass
+        self.desc_empty_box.hide()
+        self.desc_view.show()
+        self.desc_view.blockSignals(True)
+        try:
+            self.desc_view.setPlainText(orig)
+        finally:
+            self.desc_view.blockSignals(False)
+        self._set_desc_edit_mode(True)
+        self._on_inline_desc_text_changed()
+        self.desc_view.setFocus()
+        cursor = self.desc_view.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        self.desc_view.setTextCursor(cursor)
+
+    def _cancel_inline_desc_edit(self):
+        self._set_desc_edit_mode(False)
+        self._editing_desc_req_id = ''
+        self._editing_desc_orig = ''
+        if isinstance(self._current, dict):
+            self._apply_description_ui(self._current)
+
+    def _persist_description_by_id(self, req_id: str, new_desc: str, *, silent: bool = False) -> bool:
+        if not req_id:
+            return False
+        candidate = copy.deepcopy(self._requirements)
+        target = next(
+            (item for item in candidate if isinstance(item, dict) and item.get('id') == req_id),
+            None,
+        )
+        if target is None:
+            return False
+        cleaned = str(new_desc or '').strip()
+        if str(target.get('description') or '').strip() != cleaned:
+            target['description'] = cleaned
+            target['updated_at'] = datetime.datetime.now().isoformat(timespec='seconds')
+            if not self._save_requirements_candidate(candidate, error_message='无法保存需求说明'):
+                return False
+            if isinstance(self._current, dict) and self._current.get('id') == req_id:
+                self._current = target
+            self._patch_requirement_tree_item(target)
+            self.requirement_saved.emit(target)
+            self.requirements_changed.emit()
+        if not silent:
+            show_success(self, '需求说明', '需求说明已保存到本机。')
+        return True
+
+    def _save_inline_description(self):
+        if not isinstance(self._current, dict):
+            return False
+        req_id = self._editing_desc_req_id or str(self._current.get('id') or '')
+        if not req_id:
+            return False
+        new_desc = self.desc_view.toPlainText().strip()
+        if not self._persist_description_by_id(req_id, new_desc, silent=False):
+            return False
+        self._set_desc_edit_mode(False)
+        self._editing_desc_req_id = ''
+        self._editing_desc_orig = ''
+        if isinstance(self._current, dict) and self._current.get('id') == req_id:
+            self._apply_description_ui(self._current)
+            self.test_points_editor.set_description(new_desc)
+        return True
+
+    def _flush_dirty_inline_description(self, *, next_req_id: str = ''):
+        if not getattr(self, '_desc_editing', False) or not self._editing_desc_req_id:
+            return
+        if next_req_id and next_req_id == self._editing_desc_req_id:
+            return
+        draft = self.desc_view.toPlainText().strip()
+        if draft != self._editing_desc_orig.strip():
+            self._persist_description_by_id(self._editing_desc_req_id, draft, silent=True)
+        self._set_desc_edit_mode(False)
+        self._editing_desc_req_id = ''
+        self._editing_desc_orig = ''
+
+    def _copy_current_description(self):
+        text = self.desc_view.toPlainText().strip()
+        if not text and isinstance(self._current, dict):
+            text = str(self._current.get('description') or '').strip()
+        if not text:
+            show_info(self, '需求说明', '当前需求暂无可复制的说明内容。')
+            return
+        QApplication.clipboard().setText(text)
+        show_success(self, '需求说明', '已复制完整需求说明到剪贴板。')
+
+    def _extract_desc_to_test_points(self):
+        if self._desc_editing:
+            if not self._save_inline_description():
+                return
+        if not isinstance(self._current, dict):
+            return
+        desc_text = str(self._current.get('description') or '').strip()
+        self.test_points_editor.set_description(desc_text)
+        if self.test_points_editor.pending_seed():
+            self.test_points_editor._commit_seed()
+        else:
+            self.test_points_editor._extract_from_description()
+        self._select_detail_tab('test_points')
+
     def _set_busy(self, message=''):
         busy = bool(message)
         if message:
@@ -3676,6 +4120,8 @@ class RequirementPanel(QWidget):
             self.update_current_btn, self.add_file_btn, self.new_text_btn, self.lock_file_btn,
             self.unlock_file_btn, self.revert_btn, self.commit_btn, self.file_more_btn,
             self.edit_btn, self.status_combo, self.detail_more_btn, self.docx_btn, self.sql_btn,
+            self.desc_edit_btn, self.desc_save_btn, self.desc_cancel_btn,
+            self.desc_copy_btn, self.desc_extract_btn, self.desc_empty_add_btn,
             *self.quick_buttons.values(),
         )
         for widget in widgets:
@@ -3698,12 +4144,21 @@ class RequirementPanel(QWidget):
             return getattr(self, '_task_token', None)
 
     def on_panel_deactivated(self):
-        """离开需求管理面板时清理 loading 浮层。"""
+        """离开需求管理面板时保存未提交的就地说明修改并清理 loading 浮层。"""
+        self._flush_dirty_inline_description()
         self._focus_request_token = getattr(self, '_focus_request_token', 0) + 1
         if hasattr(self, 'loading') and self.loading is not None:
             self.loading.hide_now()
 
     def eventFilter(self, watched, event):
+        if watched is getattr(self, 'desc_view', None) and event.type() == QEvent.Type.KeyPress:
+            if getattr(self, '_desc_editing', False):
+                if event.matches(QKeySequence.StandardKey.Save):
+                    self._save_inline_description()
+                    return True
+                if event.key() == Qt.Key.Key_Escape and self.desc_view.toPlainText().strip() == self._editing_desc_orig.strip():
+                    self._cancel_inline_desc_edit()
+                    return True
         if watched is getattr(self, 'requirement_list', None) and event.type() == QEvent.Type.KeyPress:
             if event.matches(QKeySequence.StandardKey.Delete) or event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
                 if self._selected_requirements():
@@ -5009,8 +5464,12 @@ class RequirementPanel(QWidget):
         candidate['source_files'] = entries
         self._save_dialog(candidate, is_new=True, offer_next=True)
 
-    def _add_requirement(self): self._save_dialog(is_new=True, offer_next=True)
+    def _add_requirement(self):
+        self._flush_dirty_inline_description()
+        self._save_dialog(is_new=True, offer_next=True)
+
     def _edit_requirement(self):
+        self._flush_dirty_inline_description()
         if self._current: self._save_dialog(self._current, offer_next=False)
 
     def _delete_requirement(self):
@@ -5028,6 +5487,12 @@ class RequirementPanel(QWidget):
         ):
             return
         targets = {item.get('id') for item in selected}
+        if self._editing_desc_req_id and self._editing_desc_req_id in targets:
+            self._set_desc_edit_mode(False)
+            self._editing_desc_req_id = ''
+            self._editing_desc_orig = ''
+        else:
+            self._flush_dirty_inline_description()
         count = len(selected)
         self._requirements = [item for item in self._requirements if item.get('id') not in targets]
         self._current = None

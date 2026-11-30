@@ -459,7 +459,6 @@ class LogAnalysisWorkspace(QWidget):
                 '选择历史日志文件',
                 '',
                 '日志 (*.log *.txt *.gz);;所有文件 (*)',
-                options=QFileDialog.Option.DontUseNativeDialog,
             )
         else:
             if not self.servers.currentData():
@@ -989,7 +988,6 @@ class LogAnalysisWorkspace(QWidget):
             '保存排查报告',
             '日志排查报告.md',
             'Markdown (*.md)',
-            options=QFileDialog.Option.DontUseNativeDialog,
         )
         if not path:
             return

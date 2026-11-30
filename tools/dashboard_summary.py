@@ -131,7 +131,9 @@ def requirement_progress(requirements, *, limit: int = 8, month: str = '') -> di
         counts[group] += 1
         done_n, total_n = test_points_progress(item.get('test_points'))
         actual = valid_iso_date(item.get('actual_release_date')) or valid_iso_date(item.get('actual_online_date'))
-        if group in ACTIVE_GROUPS or (group == 'online' and month and actual[:7] == month):
+        eff_month = effective_release_month(item)
+        is_cur_month = bool(month and (eff_month == month or actual[:7] == month))
+        if group in ACTIVE_GROUPS or (group == 'online' and is_cur_month):
             board.append({
                 'id': str(item.get('id') or ''),
                 'code': str(item.get('code') or ''),
@@ -143,6 +145,8 @@ def requirement_progress(requirements, *, limit: int = 8, month: str = '') -> di
                 'tp_done': done_n,
                 'tp_total': total_n,
                 'actual_release_date': actual,
+                'online_month': eff_month,
+                'is_current_month': is_cur_month,
                 'next_action': next_action(item),
                 'updated_at': str(item.get('updated_at') or item.get('source_modified_at') or ''),
                 'is_demo': bool(item.get('is_demo')),
@@ -170,7 +174,13 @@ def requirement_progress(requirements, *, limit: int = 8, month: str = '') -> di
         {'key': key, 'label': STATUS_GROUP_LABELS.get(key, label), 'count': counts.get(key, 0)}
         for key, label, _members in STAGES
     ]
+    prio_rank = {'紧急': 0, '重要': 1, '普通': 2}
     board.sort(key=lambda row: row['updated_at'], reverse=True)
+    board.sort(key=lambda row: (
+        0 if row.get('is_current_month') else 1,
+        prio_rank.get(str(row.get('priority') or ''), 2),
+        row.get('actual_release_date') or '9999-12-31',
+    ))
     per_group: dict[str, int] = {}
     trimmed = []
     for row in board:
@@ -185,6 +195,7 @@ def requirement_progress(requirements, *, limit: int = 8, month: str = '') -> di
         'active': active[:limit],
         'board': trimmed,
         'online_month': sum(1 for row in board if row['group'] == 'online'),
+        'current_month': month,
     }
 
 
@@ -315,8 +326,8 @@ def build_dashboard_summary(
 
     if board is None:
         board = load_release_board()
+    from tools.daily_reports import extract_day_items, is_report_empty, load_reports
     if reports is None:
-        from tools.daily_reports import load_reports
         reports = load_reports()
 
     hour = datetime.datetime.now().hour if today is None else 15
@@ -333,14 +344,68 @@ def build_dashboard_summary(
         item for item in requirements
         if str(item.get('status') or '') not in _OPEN_STATUSES
     ]
+    def _report_has_content(raw_entry) -> bool:
+        if raw_entry is None:
+            return False
+        if isinstance(raw_entry, dict):
+            return not is_report_empty(raw_entry)
+        return bool(str(raw_entry).strip())
+
     week = weekdays_mon_fri(day)
-    keys = set(reports.keys()) if isinstance(reports, dict) else set()
-    daily_done = sum(1 for d in week if d.isoformat() in keys)
+    report_map = reports if isinstance(reports, dict) else {}
+    weekday_short_zh = ('一', '二', '三', '四', '五')
+    weekday_short_en = ('Mon', 'Tue', 'Wed', 'Thu', 'Fri')
+    daily_week = []
+    for idx, d in enumerate(week):
+        iso = d.isoformat()
+        raw_entry = report_map.get(iso)
+        has_entry = _report_has_content(raw_entry)
+        day_items = extract_day_items(raw_entry) if (has_entry and isinstance(raw_entry, dict)) else []
+        if has_entry:
+            day_state = 'done'
+        elif d < day:
+            day_state = 'missed'
+        elif d == day:
+            day_state = 'today'
+        else:
+            day_state = 'upcoming'
+        short = weekday_short_zh[idx] if zh else weekday_short_en[idx]
+        daily_week.append({
+            'date': iso,
+            'md': f'{d.month:02d}/{d.day:02d}',
+            'label': f'周{short}' if zh else short,
+            'short': short,
+            'done': has_entry,
+            'is_today': d == day,
+            'state': day_state,
+            'count': len(day_items),
+            'summary': day_items[0]['text'] if day_items else '',
+        })
+
+    daily_done = sum(1 for item in daily_week if item['done'])
+    daily_missed = sum(1 for item in daily_week if item['state'] == 'missed')
     today_key = day.isoformat()
-    if day.weekday() < 5:
-        daily_note = '今日已完成' if today_key in keys else '今日未填写'
+    today_raw = report_map.get(today_key)
+    today_done = _report_has_content(today_raw)
+    today_items = extract_day_items(today_raw) if (today_done and isinstance(today_raw, dict)) else []
+    today_count = len(today_items)
+    today_summary = today_items[0]['text'] if today_items else ''
+    daily_pending = (day.weekday() < 5) and (not today_done)
+
+    if zh:
+        if today_done:
+            daily_note = f'今日已记 {today_count} 条' if today_count > 0 else '今日日报已记'
+        elif day.weekday() < 5:
+            daily_note = '今日日报待写'
+        else:
+            daily_note = '周末休息'
     else:
-        daily_note = '今日已完成' if today_key in keys else '周末'
+        if today_done:
+            daily_note = f'Logged today ({today_count})' if today_count > 0 else 'Logged today'
+        elif day.weekday() < 5:
+            daily_note = 'Due today'
+        else:
+            daily_note = 'Weekend'
 
     real_month_tasks = monthly_release_tasks(requirements, month, day)
     display_month_tasks = monthly_release_tasks(display_items, month, day)
@@ -381,6 +446,15 @@ def build_dashboard_summary(
         tools = []
     demo_month_total = len(display_month_tasks)
     demo_month_done = sum(1 for row in display_month_tasks if row.get('done'))
+    try:
+        from tools.morning_briefing import dashboard_briefing_snapshot
+        briefing_snap = dashboard_briefing_snapshot(
+            today=day,
+            requirements=display_items,
+            include_demo=is_demo,
+        )
+    except Exception:
+        briefing_snap = None
     return {
         'username': username or 'Lihp',
         'greeting': greeting,
@@ -392,6 +466,13 @@ def build_dashboard_summary(
             'daily_done': daily_done,
             'daily_total': 5,
             'daily_note': daily_note,
+            'daily_missed': daily_missed,
+            'daily_today_done': today_done,
+            'daily_today_count': today_count,
+            'daily_today_summary': today_summary,
+            'daily_today_date': today_key,
+            'daily_pending': daily_pending,
+            'daily_week': daily_week,
             'monthly_release_total': total if not is_demo else demo_month_total,
             'monthly_release_done': done if not is_demo else demo_month_done,
             'display_monthly_release_total': demo_month_total,
@@ -427,4 +508,5 @@ def build_dashboard_summary(
         'monthly_logs': monthly_work_logs(reports, month),
         'progress': requirement_progress(display_items, month=month),
         'release_months': collect_release_months(display_items),
+        'briefing': briefing_snap,
     }

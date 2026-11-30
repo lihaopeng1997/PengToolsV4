@@ -594,6 +594,36 @@ class PrismWindowFrame(QObject):
         return HTCLIENT
 
 
+def restore_window_preserving_state(window: QWidget | None) -> None:
+    """将窗口温和恢复并置前，严格保留最大化/全屏/普通尺寸状态，绝不误调 showNormal()。"""
+    if window is None:
+        return
+    state = window.windowState()
+    is_minimized = window.isMinimized() or bool(state & Qt.WindowState.WindowMinimized)
+    is_maximized = window.isMaximized() or bool(state & Qt.WindowState.WindowMaximized)
+    is_fullscreen = window.isFullScreen() or bool(state & Qt.WindowState.WindowFullScreen)
+    if is_minimized:
+        window.setWindowState(
+            (state & ~Qt.WindowState.WindowMinimized) | Qt.WindowState.WindowActive
+        )
+        if not window.isVisible():
+            if is_fullscreen:
+                window.showFullScreen()
+            elif is_maximized:
+                window.showMaximized()
+            else:
+                window.show()
+    elif not window.isVisible():
+        if is_fullscreen:
+            window.showFullScreen()
+        elif is_maximized:
+            window.showMaximized()
+        else:
+            window.show()
+    window.raise_()
+    window.activateWindow()
+
+
 __all__ = [
     "HTCAPTION",
     "HTCLIENT",
@@ -619,6 +649,7 @@ __all__ = [
     "edge_for_position",
     "hit_code_for_edges",
     "native_window_rect",
+    "restore_window_preserving_state",
     "screen_point_from_lparam",
     "work_area_at",
 ]
