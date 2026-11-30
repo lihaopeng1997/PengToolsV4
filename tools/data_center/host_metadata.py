@@ -31,8 +31,8 @@ from .contracts import RunContext, ToolCall, ToolResult
 from .readonly_driver_adapters import canonical_provider
 
 
-MAX_METADATA_PAGE = 20
-MAX_METADATA_ROWS = 100
+MAX_METADATA_PAGE = 120
+MAX_METADATA_ROWS = 200
 MAX_DIRECTORY_PAGE = 50
 MAX_CURSOR_ENTRIES = 128
 MAX_OBJECT_ENTRIES = 512
@@ -165,16 +165,12 @@ class CatalogTemplate:
     describe_sql: str
     parameter_style: str
     comments_available: bool = False
+    fallback_search_sql: str = ""
+    fallback_describe_sql: str = ""
+    constraints_sql: str = ""
 
 
-# Numeric binds are intentional for Oracle-compatible modes.  The existing
-# OceanBase ODBC wrapper translates only :1/:2/... positional binds; named
-# Oracle binds would fail at the driver boundary even though they look valid.
-CATALOG_TEMPLATES: Mapping[str, CatalogTemplate] = MappingProxyType({
-    "oracle": CatalogTemplate(
-        "oracle",
-        "oracle",
-        """SELECT owner, object_name, object_type, subobject_name
+_ORACLE_BASE_SEARCH_SQL = """SELECT owner, object_name, object_type, subobject_name
 FROM (
   SELECT q.*, ROWNUM rn
   FROM (
@@ -188,51 +184,29 @@ FROM (
   ) q
   WHERE ROWNUM <= :5
 )
-WHERE rn > :6""",
-        """SELECT owner, table_name, column_name, data_type,
-       data_length, nullable, column_id, comments
+WHERE rn > :6"""
+
+_ORACLE_COMMENT_SEARCH_SQL = """SELECT owner, object_name, object_type, table_comment
 FROM (
   SELECT q.*, ROWNUM rn
   FROM (
-    SELECT c.owner, c.table_name, c.column_name, c.data_type,
-           c.data_length, c.nullable, c.column_id, cc.comments
-    FROM all_tab_columns c
-    LEFT JOIN all_col_comments cc
-      ON cc.owner = c.owner
-     AND cc.table_name = c.table_name
-     AND cc.column_name = c.column_name
-    WHERE c.owner = :1
-      AND c.table_name = :2
-    ORDER BY c.column_id
-  ) q
-  WHERE ROWNUM <= :3
-)
-WHERE rn > :4""",
-        "numeric",
-        True,
-    ),
-    "oceanbase_oracle": CatalogTemplate(
-        "oceanbase_oracle",
-        "oracle",
-        """SELECT owner, object_name, object_type, subobject_name
-FROM (
-  SELECT q.*, ROWNUM rn
-  FROM (
-    SELECT owner, object_name, object_type, subobject_name
-    FROM all_objects
-    WHERE owner = :1
-      AND object_name LIKE :2 ESCAPE '\\'
-      AND object_type IN (:3, :4)
-      AND subobject_name IS NULL
-    ORDER BY object_name, object_type
+    SELECT o.owner, o.object_name, o.object_type,
+           SUBSTR(tc.comments, 1, 512) AS table_comment
+    FROM all_objects o
+    LEFT JOIN all_tab_comments tc
+      ON tc.owner = o.owner
+     AND tc.table_name = o.object_name
+    WHERE o.owner = :1
+      AND o.object_name LIKE :2 ESCAPE '\\'
+      AND o.object_type IN (:3, :4)
+      AND o.subobject_name IS NULL
+    ORDER BY o.object_name, o.object_type
   ) q
   WHERE ROWNUM <= :5
 )
-WHERE rn > :6""",
-        # OceanBase Oracle-mode comment catalog column names differ between
-        # documented releases.  Do not claim comment compatibility until a
-        # live target version is selected; fields are returned without joins.
-        """SELECT owner, table_name, column_name, data_type,
+WHERE rn > :6"""
+
+_ORACLE_BASE_DESCRIBE_SQL = """SELECT owner, table_name, column_name, data_type,
        data_length, nullable, column_id
 FROM (
   SELECT q.*, ROWNUM rn
@@ -246,9 +220,62 @@ FROM (
   ) q
   WHERE ROWNUM <= :3
 )
-WHERE rn > :4""",
+WHERE rn > :4"""
+
+_ORACLE_COMMENT_DESCRIBE_SQL = """SELECT owner, table_name, column_name, data_type,
+       data_length, nullable, column_id, comments
+FROM (
+  SELECT q.*, ROWNUM rn
+  FROM (
+    SELECT c.owner, c.table_name, c.column_name, c.data_type,
+           c.data_length, c.nullable, c.column_id,
+           SUBSTR(cc.comments, 1, 512) AS comments
+    FROM all_tab_columns c
+    LEFT JOIN all_col_comments cc
+      ON cc.owner = c.owner
+     AND cc.table_name = c.table_name
+     AND cc.column_name = c.column_name
+    WHERE c.owner = :1
+      AND c.table_name = :2
+    ORDER BY c.column_id
+  ) q
+  WHERE ROWNUM <= :3
+)
+WHERE rn > :4"""
+
+_ORACLE_CONSTRAINTS_SQL = """SELECT c.constraint_name, c.constraint_type, cc.column_name, cc.position
+FROM all_constraints c
+JOIN all_cons_columns cc
+  ON cc.owner = c.owner AND cc.constraint_name = c.constraint_name
+WHERE c.owner = :1 AND c.table_name = :2 AND c.constraint_type IN ('P', 'U')
+ORDER BY c.constraint_name, cc.position"""
+
+
+# Numeric binds are intentional for Oracle-compatible modes.  The existing
+# OceanBase ODBC wrapper translates only :1/:2/... positional binds; named
+# Oracle binds would fail at the driver boundary even though they look valid.
+CATALOG_TEMPLATES: Mapping[str, CatalogTemplate] = MappingProxyType({
+    "oracle": CatalogTemplate(
+        "oracle",
+        "oracle",
+        _ORACLE_COMMENT_SEARCH_SQL,
+        _ORACLE_COMMENT_DESCRIBE_SQL,
         "numeric",
-        False,
+        True,
+        fallback_search_sql=_ORACLE_BASE_SEARCH_SQL,
+        fallback_describe_sql=_ORACLE_BASE_DESCRIBE_SQL,
+        constraints_sql=_ORACLE_CONSTRAINTS_SQL,
+    ),
+    "oceanbase_oracle": CatalogTemplate(
+        "oceanbase_oracle",
+        "oracle",
+        _ORACLE_COMMENT_SEARCH_SQL,
+        _ORACLE_COMMENT_DESCRIBE_SQL,
+        "numeric",
+        True,
+        fallback_search_sql=_ORACLE_BASE_SEARCH_SQL,
+        fallback_describe_sql=_ORACLE_BASE_DESCRIBE_SQL,
+        constraints_sql=_ORACLE_CONSTRAINTS_SQL,
     ),
     "mysql": CatalogTemplate(
         "mysql",
@@ -821,7 +848,8 @@ class MetadataHost:
         deadline: float | None = None,
         query_id: str | None = None,
     ) -> ToolResult:
-        values = dict(arguments or {}) if isinstance(arguments, Mapping) else {}
+        from .policy import _relax_model_arguments
+        values = _relax_model_arguments("search_objects", dict(arguments or {})) if isinstance(arguments, Mapping) else {}
         if keyword is None and "keyword" in values:
             keyword = values.get("keyword")
         if kinds is None and "kinds" in values:
@@ -871,14 +899,24 @@ class MetadataHost:
         deadline: float | None = None,
         query_id: str | None = None,
     ) -> ToolResult:
-        values = dict(arguments or {}) if isinstance(arguments, Mapping) else {}
+        from .policy import _relax_model_arguments
+        values = _relax_model_arguments("describe_object", dict(arguments or {})) if isinstance(arguments, Mapping) else {}
         if object_id is None:
-            object_id = values.get("object_id")
+            for alias_key in ("object_id", "table", "table_name", "name"):
+                if values.get(alias_key) is not None:
+                    object_id = values.get(alias_key)
+                    break
+        schema_arg = values.get("schema") or values.get("owner")
+        if object_id is not None and schema_arg and "." not in str(object_id):
+            object_id = f"{str(schema_arg).strip()}.{str(object_id).strip()}"
         if field_filter is None and "field_filter" in values:
             field_filter = values.get("field_filter")
         if page_token is None and "page_token" in values:
             page_token = values.get("page_token")
-        if set(values).difference({"object_id", "field_filter", "page_token"}):
+        unknown_keys = set(values).difference({"object_id", "table", "table_name", "name", "schema", "owner", "field_filter", "page_token"})
+        if unknown_keys:
+            from tools.agent_diag import log_agent_event
+            log_agent_event('metadata_describe_invalid_args', unknown=','.join(sorted(str(k) for k in unknown_keys)))
             return _failure("ARGUMENT_INVALID", "metadata description arguments are closed", scope=self.target.scope, query_id=query_id)
         try:
             token = _bounded_identifier(object_id, "object_id", required=True)
@@ -1112,6 +1150,34 @@ class MetadataHost:
     ) -> ToolResult:
         self._worker_thread_id = threading.get_ident()
         ref = self._worker_objects.get(object_token)
+        if ref is None and self.target.provider in _RELATIONAL_PROVIDERS and self.target.schema_allowlist:
+            cleaned = str(object_token or "").strip().strip('"`[]')
+            if cleaned:
+                allowed_map = {s.casefold(): s for s in self.target.schema_allowlist}
+                schema_name = ""
+                table_name = ""
+                if "." in cleaned:
+                    part_schema, part_table = cleaned.rsplit(".", 1)
+                    matched = allowed_map.get(part_schema.strip().strip('"`[]').casefold())
+                    if matched and part_table.strip():
+                        schema_name = matched
+                        table_name = part_table.strip().strip('"`[]')
+                elif len(self.target.schema_allowlist) >= 1:
+                    schema_name = self.target.schema_allowlist[0]
+                    table_name = cleaned
+                if schema_name and table_name:
+                    if self.target.provider in {"oracle", "oceanbase_oracle"}:
+                        table_name = table_name.upper()
+                    ref = _ObjectRef(
+                        self.target.provider,
+                        self.target.mode,
+                        self.target.database,
+                        schema_name,
+                        "table",
+                        table_name,
+                        self.target.scope_key,
+                    )
+                    self._worker_objects[object_token] = ref
         if ref is None or ref.target_key != self.target.scope_key:
             return _failure("SCOPE_DENIED", "object id is not bound to this target", scope=self.target.scope, query_id=query_id)
         state = self._read_cursor(page_token, "describe", (object_token, fields))
@@ -1143,7 +1209,13 @@ class MetadataHost:
                 schema_index = 0
         if schema_index < 0 or schema_index >= len(schemas):
             return _failure("STALE_CURSOR", "page cursor does not match this metadata target", scope=self.target.scope, query_id=query_id)
-        like_keyword = keyword.upper() if self.target.provider in {"oracle", "oceanbase_oracle"} else keyword
+        cleaned_kw = keyword.strip().strip('"`')
+        if "." in cleaned_kw:
+            prefix_part, table_part = cleaned_kw.rsplit(".", 1)
+            allowed_folded = {s.casefold() for s in schemas}
+            if prefix_part.strip().strip('"`').casefold() in allowed_folded and table_part.strip():
+                cleaned_kw = table_part.strip().strip('"`')
+        like_keyword = cleaned_kw.upper() if self.target.provider in {"oracle", "oceanbase_oracle"} else cleaned_kw
         kind_values = _catalog_kinds(self.target.provider, kinds)
         objects: list[dict[str, Any]] = []
         elapsed_ms = 0
@@ -1164,18 +1236,65 @@ class MetadataHost:
                 schema = schemas[schema_index]
                 remaining = self.max_page_size + 1 - len(objects)
                 params = _search_parameters(template, schema, like_keyword, kind_values, offset, remaining)
-                raw = _call_relational_lease(
-                    lease,
-                    template.search_sql,
-                    params,
-                    template_id=f"{self.target.provider}:search",
-                    row_limit=remaining,
-                    cancellation=cancellation,
-                    deadline=deadline,
-                    query_id=query_id,
-                )
+                used_fallback_search = bool(getattr(self, "_catalog_comments_disabled", False) and template.fallback_search_sql)
+                if used_fallback_search:
+                    raw = _call_relational_lease(
+                        lease,
+                        template.fallback_search_sql,
+                        params,
+                        template_id=f"{self.target.provider}:search_base",
+                        row_limit=remaining,
+                        cancellation=cancellation,
+                        deadline=deadline,
+                        query_id=query_id,
+                    )
+                    result = _result(raw, query_id=query_id, scope=self.target.scope)
+                else:
+                    try:
+                        raw = _call_relational_lease(
+                            lease,
+                            template.search_sql,
+                            params,
+                            template_id=f"{self.target.provider}:search",
+                            row_limit=remaining,
+                            cancellation=cancellation,
+                            deadline=deadline,
+                            query_id=query_id,
+                        )
+                        result = _result(raw, query_id=query_id, scope=self.target.scope)
+                    except Exception:
+                        if not template.fallback_search_sql:
+                            raise
+                        used_fallback_search = True
+                        raw = _call_relational_lease(
+                            lease,
+                            template.fallback_search_sql,
+                            params,
+                            template_id=f"{self.target.provider}:search_base",
+                            row_limit=remaining,
+                            cancellation=cancellation,
+                            deadline=deadline,
+                            query_id=query_id,
+                        )
+                        result = _result(raw, query_id=query_id, scope=self.target.scope)
+                        if result.ok:
+                            self._catalog_comments_disabled = True
+                    if not result.ok and not used_fallback_search and template.fallback_search_sql:
+                        used_fallback_search = True
+                        raw = _call_relational_lease(
+                            lease,
+                            template.fallback_search_sql,
+                            params,
+                            template_id=f"{self.target.provider}:search_base",
+                            row_limit=remaining,
+                            cancellation=cancellation,
+                            deadline=deadline,
+                            query_id=query_id,
+                        )
+                        result = _result(raw, query_id=query_id, scope=self.target.scope)
+                        if result.ok:
+                            self._catalog_comments_disabled = True
                 self._verify_profile_snapshot()
-                result = _result(raw, query_id=query_id, scope=self.target.scope)
                 elapsed_ms += int(result.elapsed_ms or 0)
                 if not result.ok:
                     log_agent_event('metadata_search_end', code=result.code, schema=schema, returned=len(objects))
@@ -1255,10 +1374,10 @@ class MetadataHost:
             from tools.agent_diag import log_agent_event
             log_agent_event('metadata_search_end', code=exc.code)
             return _failure(exc.code, exc.message, scope=self.target.scope, query_id=query_id)
-        except Exception:
+        except Exception as exc:
             from tools.agent_diag import log_agent_event
-            log_agent_event('metadata_search_end', code='QUERY_FAILED')
-            return _failure("QUERY_FAILED", "metadata search failed", scope=self.target.scope, query_id=query_id)
+            log_agent_event('metadata_search_end', code='QUERY_FAILED', error=type(exc).__name__)
+            return _failure("QUERY_FAILED", f"metadata search failed ({type(exc).__name__})", scope=self.target.scope, query_id=query_id)
         finally:
             _close_quietly(lease)
 
@@ -1279,23 +1398,71 @@ class MetadataHost:
         lease = None
         try:
             lease = self._open_lease(cancellation=cancellation, deadline=deadline)
-            raw = _call_relational_lease(
-                lease,
-                template.describe_sql,
-                params,
-                template_id=f"{self.target.provider}:describe",
-                row_limit=self.max_page_size + 1,
-                cancellation=cancellation,
-                deadline=deadline,
-                query_id=query_id,
-            )
+            used_fallback_describe = bool(getattr(self, "_catalog_comments_disabled", False) and template.fallback_describe_sql)
+            if used_fallback_describe:
+                raw = _call_relational_lease(
+                    lease,
+                    template.fallback_describe_sql,
+                    params,
+                    template_id=f"{self.target.provider}:describe_base",
+                    row_limit=self.max_page_size + 1,
+                    cancellation=cancellation,
+                    deadline=deadline,
+                    query_id=query_id,
+                )
+                result = _result(raw, query_id=query_id, scope=self.target.scope)
+            else:
+                try:
+                    raw = _call_relational_lease(
+                        lease,
+                        template.describe_sql,
+                        params,
+                        template_id=f"{self.target.provider}:describe",
+                        row_limit=self.max_page_size + 1,
+                        cancellation=cancellation,
+                        deadline=deadline,
+                        query_id=query_id,
+                    )
+                    result = _result(raw, query_id=query_id, scope=self.target.scope)
+                except Exception:
+                    if not template.fallback_describe_sql:
+                        raise
+                    used_fallback_describe = True
+                    raw = _call_relational_lease(
+                        lease,
+                        template.fallback_describe_sql,
+                        params,
+                        template_id=f"{self.target.provider}:describe_base",
+                        row_limit=self.max_page_size + 1,
+                        cancellation=cancellation,
+                        deadline=deadline,
+                        query_id=query_id,
+                    )
+                    result = _result(raw, query_id=query_id, scope=self.target.scope)
+                    if result.ok:
+                        self._catalog_comments_disabled = True
+                if not result.ok and not used_fallback_describe and template.fallback_describe_sql:
+                    used_fallback_describe = True
+                    raw = _call_relational_lease(
+                        lease,
+                        template.fallback_describe_sql,
+                        params,
+                        template_id=f"{self.target.provider}:describe_base",
+                        row_limit=self.max_page_size + 1,
+                        cancellation=cancellation,
+                        deadline=deadline,
+                        query_id=query_id,
+                    )
+                    result = _result(raw, query_id=query_id, scope=self.target.scope)
+                    if result.ok:
+                        self._catalog_comments_disabled = True
             self._verify_profile_snapshot()
-            result = _result(raw, query_id=query_id, scope=self.target.scope)
             if not result.ok:
                 return result
             rows = _rows(result)
             has_more = len(rows) > self.max_page_size or bool(result.truncated)
             visible = rows[: self.max_page_size]
+            comments_ok = bool(template.comments_available and not used_fallback_describe)
             fields_out: list[dict[str, Any]] = []
             for row in visible:
                 name = _safe_text(_row_value(row, 2, "column_name", _row_value(row, 2, "COLUMN_NAME")))
@@ -1310,7 +1477,7 @@ class MetadataHost:
                     "inferred": False,
                 }
                 comment_index = 7
-                if template.comments_available:
+                if comments_ok:
                     comment = _safe_comment(_row_value(row, comment_index, "comments", _row_value(row, 7, "COLUMN_COMMENT")))
                     if comment is not None:
                         item["comment"] = comment
@@ -1318,21 +1485,67 @@ class MetadataHost:
                 else:
                     item["comment_available"] = False
                 fields_out.append(item)
+            constraints_out: list[dict[str, Any]] = []
+            if offset == 0 and self.target.provider in {"oracle", "oceanbase_oracle"}:
+                constraint_sql = (
+                    "SELECT c.constraint_name, c.constraint_type, cc.column_name, cc.position "
+                    "FROM all_constraints c "
+                    "JOIN all_cons_columns cc "
+                    "  ON cc.owner = c.owner AND cc.constraint_name = c.constraint_name "
+                    "WHERE c.owner = :1 AND c.table_name = :2 AND c.constraint_type IN ('P', 'U') "
+                    "ORDER BY c.constraint_name, cc.position"
+                )
+                try:
+                    raw_c = _call_relational_lease(
+                        lease,
+                        constraint_sql,
+                        (ref.schema, ref.name),
+                        template_id=f"{self.target.provider}:describe_constraints",
+                        row_limit=100,
+                        cancellation=cancellation,
+                        deadline=deadline,
+                        query_id=query_id,
+                    )
+                    c_result = _result(raw_c, query_id=query_id, scope=self.target.scope)
+                    if c_result.ok:
+                        grouped: dict[str, dict[str, Any]] = {}
+                        for crow in _rows(c_result):
+                            cname = _safe_text(_row_value(crow, 0, "constraint_name", _row_value(crow, 0, "CONSTRAINT_NAME")), 128)
+                            ctype = _safe_text(_row_value(crow, 1, "constraint_type", _row_value(crow, 1, "CONSTRAINT_TYPE")), 8).upper()
+                            ccol = _safe_text(_row_value(crow, 2, "column_name", _row_value(crow, 2, "COLUMN_NAME")), 128)
+                            if not cname or not ccol:
+                                continue
+                            entry = grouped.setdefault(
+                                cname,
+                                {
+                                    "name": cname,
+                                    "type": "PRIMARY KEY" if ctype == "P" else "UNIQUE",
+                                    "columns": [],
+                                },
+                            )
+                            if ccol not in entry["columns"]:
+                                entry["columns"].append(ccol)
+                        constraints_out = list(grouped.values())
+                except Exception:
+                    constraints_out = []
             next_token = self._next_page(
                 _CursorState(self.target.scope_key, "describe", (self._find_object_token(ref), fields), offset + len(visible), created=time.monotonic())
             ) if has_more else None
+            payload_data: dict[str, Any] = {
+                "object_id": self._find_object_token(ref),
+                "name": ref.name,
+                "kind": ref.kind,
+                "schema": ref.schema,
+                "fields": fields_out,
+                "next_page_token": next_token,
+                "comments_available": comments_ok,
+            }
+            if constraints_out:
+                payload_data["constraints"] = constraints_out
             return ToolResult(
                 ok=True,
                 code="OK",
-                data={
-                    "object_id": self._find_object_token(ref),
-                    "name": ref.name,
-                    "kind": ref.kind,
-                    "schema": ref.schema,
-                    "fields": fields_out,
-                    "next_page_token": next_token,
-                    "comments_available": bool(template.comments_available),
-                },
+                data=payload_data,
                 evidence_id=_safe_identifier(f"metadata:{query_id}" if query_id else None),
                 query_id=_safe_identifier(query_id),
                 scope=self.target.scope,
@@ -1342,8 +1555,8 @@ class MetadataHost:
             )
         except MetadataHostError as exc:
             return _failure(exc.code, exc.message, scope=self.target.scope, query_id=query_id)
-        except Exception:
-            return _failure("QUERY_FAILED", "metadata description failed", scope=self.target.scope, query_id=query_id)
+        except Exception as exc:
+            return _failure("QUERY_FAILED", f"metadata description failed ({type(exc).__name__})", scope=self.target.scope, query_id=query_id)
         finally:
             _close_quietly(lease)
 

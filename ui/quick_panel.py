@@ -60,16 +60,20 @@ class QuickPanel(QWidget):
     COMPACT_SIZE = (52, 52)
     BUTTON_SIZE = 44
     BUTTON_MARGIN = 4
-    PANEL_WIDTH = 300
-    LEARN_PANEL_WIDTH = 360
-    HEADER_HEIGHT = 48
-    FOOTER_HEIGHT = 40
+    # 快捷工具 / 随手记 / AI 对话统一展开尺寸，切换标签页面不跳动、顶栏与胶囊不裁切
+    PANEL_WIDTH = 392
+    PANEL_HEIGHT = 432
+    LEARN_PANEL_WIDTH = 392
+    HEADER_HEIGHT = 40
+    FOOTER_HEIGHT = 38
     CARD_HEIGHT = 58
     GRID_GAP = 8
     PANEL_PAD = 12
     LEARN_SEARCH_HEIGHT = 520
-    CHAT_PANEL_WIDTH = 340
-    CHAT_PANEL_HEIGHT = 440
+    CHAT_PANEL_WIDTH = 392
+    CHAT_PANEL_HEIGHT = 432
+    JOT_PANEL_WIDTH = 392
+    JOT_PANEL_HEIGHT = 432
 
     @staticmethod
     def _tool_flags(*, always_on_top: bool = True) -> Qt.WindowType:
@@ -133,32 +137,33 @@ class QuickPanel(QWidget):
         tools_layout.setContentsMargins(self.PANEL_PAD, self.PANEL_PAD, self.PANEL_PAD, self.PANEL_PAD)
         tools_layout.setSpacing(8)
 
-        # 顶部：Logo + 模式切换（快捷工具 / AI 对话） + 编辑 + 收起
+        # 顶部：Logo + 模式切换（快捷工具 / 随手记 / AI 对话） + 编辑 + 收起
         self.header_bar = QWidget()
         self.header_bar.setFixedHeight(self.HEADER_HEIGHT)
         header = QHBoxLayout(self.header_bar)
         header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(6)
+        header.setSpacing(5)
         self.header_logo = QLabel()
         self.header_logo.setFixedSize(22, 22)
         self.header_logo.setObjectName('floating-header-logo')
         header.addWidget(self.header_logo)
 
-        self.mode_tools_btn = QPushButton('快捷工具')
-        self.mode_tools_btn.setObjectName('floating-mode-btn')
-        self.mode_tools_btn.setCheckable(True)
-        self.mode_tools_btn.setChecked(True)
-        self.mode_tools_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.mode_tools_btn.clicked.connect(lambda: self._set_mode('tools'))
-        header.addWidget(self.mode_tools_btn)
-
-        self.mode_chat_btn = QPushButton('AI 对话')
-        self.mode_chat_btn.setObjectName('floating-mode-btn')
-        self.mode_chat_btn.setCheckable(True)
-        self.mode_chat_btn.setChecked(False)
-        self.mode_chat_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.mode_chat_btn.clicked.connect(lambda: self._set_mode('chat'))
-        header.addWidget(self.mode_chat_btn)
+        from PyQt6.QtWidgets import QSizePolicy
+        for attr, text, mode_key, checked in (
+            ('mode_tools_btn', '快捷工具', 'tools', True),
+            ('mode_jot_btn', '随手记', 'jot', False),
+            ('mode_chat_btn', 'AI 对话', 'chat', False),
+        ):
+            btn = QPushButton(text)
+            btn.setObjectName('floating-mode-btn')
+            btn.setCheckable(True)
+            btn.setChecked(checked)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            btn.clicked.connect(lambda _c=False, m=mode_key: self._set_mode(m))
+            setattr(self, attr, btn)
+            header.addWidget(btn)
 
         self.title = self.mode_tools_btn  # 兼容引用
 
@@ -181,6 +186,36 @@ class QuickPanel(QWidget):
         header.addWidget(self.collapse_btn)
         tools_layout.addWidget(self.header_bar)
 
+        # 剪贴板闪电感知条（检测到 MyBatis 日志 / 堆栈 / 压缩 JSON / 时间戳时自动浮现）
+        self.clip_smart_bar = QFrame()
+        self.clip_smart_bar.setObjectName('floating-clip-smart-bar')
+        self.clip_smart_bar.setStyleSheet(
+            'QFrame#floating-clip-smart-bar {'
+            ' background: #F3EFFE; border: 1px solid #D8CEF6; border-radius: 8px;'
+            '}'
+            'QLabel#floating-clip-smart-lbl { color: #3D2E7C; font-size: 12px; font-weight: 600; background: transparent; }'
+        )
+        clip_row = QHBoxLayout(self.clip_smart_bar)
+        clip_row.setContentsMargins(8, 5, 8, 5)
+        clip_row.setSpacing(6)
+        self.clip_smart_label = QLabel()
+        self.clip_smart_label.setObjectName('floating-clip-smart-lbl')
+        clip_row.addWidget(self.clip_smart_label, 1)
+        self.clip_smart_action_btn = QPushButton()
+        apply_button(self.clip_smart_action_btn, 'primary', compact=True)
+        self.clip_smart_action_btn.setFixedHeight(24)
+        self.clip_smart_action_btn.clicked.connect(self._execute_clipboard_intent)
+        clip_row.addWidget(self.clip_smart_action_btn)
+        self.clip_smart_open_btn = QPushButton()
+        apply_button(self.clip_smart_open_btn, 'ghost', compact=True)
+        self.clip_smart_open_btn.setFixedHeight(24)
+        self.clip_smart_open_btn.clicked.connect(self._open_clipboard_intent_in_main)
+        clip_row.addWidget(self.clip_smart_open_btn)
+        self.clip_smart_bar.hide()
+        self._detected_clip_intent: dict | None = None
+        self._detected_clip_raw: str = ''
+        tools_layout.addWidget(self.clip_smart_bar)
+
         # 中间：两列卡片网格
         self.grid_host = QWidget()
         self.grid_host.setObjectName('floating-grid')
@@ -188,6 +223,9 @@ class QuickPanel(QWidget):
         self.grid.setContentsMargins(0, 4, 0, 4)
         self.grid.setHorizontalSpacing(self.GRID_GAP)
         self.grid.setVerticalSpacing(self.GRID_GAP)
+        self.grid.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.grid.setColumnStretch(0, 1)
+        self.grid.setColumnStretch(1, 1)
         tools_layout.addWidget(self.grid_host, 1)
 
         self.preview = QWidget()
@@ -204,19 +242,24 @@ class QuickPanel(QWidget):
         self.preview_title = QLabel()
         self.preview_title.setObjectName('floating-title')
         preview_head.addWidget(self.preview_title, 1)
+        self.preview_gen_bundle = QPushButton()
+        apply_button(self.preview_gen_bundle, 'primary', compact=True)
+        self.preview_gen_bundle.setMinimumWidth(72)
+        self.preview_gen_bundle.clicked.connect(lambda: self._generate_from_preview('bundle'))
+        preview_head.addWidget(self.preview_gen_bundle)
         self.preview_gen_personal = QPushButton()
         apply_button(self.preview_gen_personal, 'secondary', compact=True)
-        self.preview_gen_personal.setMinimumWidth(80)
+        self.preview_gen_personal.setMinimumWidth(68)
         self.preview_gen_personal.clicked.connect(lambda: self._generate_from_preview('personal'))
         preview_head.addWidget(self.preview_gen_personal)
         self.preview_gen_unit = QPushButton()
         apply_button(self.preview_gen_unit, 'secondary', compact=True)
-        self.preview_gen_unit.setMinimumWidth(80)
+        self.preview_gen_unit.setMinimumWidth(68)
         self.preview_gen_unit.clicked.connect(lambda: self._generate_from_preview('unit'))
         preview_head.addWidget(self.preview_gen_unit)
         self.preview_gen_vin = QPushButton()
         apply_button(self.preview_gen_vin, 'secondary', compact=True)
-        self.preview_gen_vin.setMinimumWidth(80)
+        self.preview_gen_vin.setMinimumWidth(68)
         self.preview_gen_vin.clicked.connect(lambda: self._generate_from_preview('vin'))
         preview_head.addWidget(self.preview_gen_vin)
         preview_l.addLayout(preview_head)
@@ -350,6 +393,19 @@ class QuickPanel(QWidget):
         self.chat_container.hide()
         tools_layout.addWidget(self.chat_container, 1)
 
+        # 随手记容器（与全局 QuickJotPopup 同源，不 import panels）
+        from ui.quick_jot_popup import QuickJotWidget
+        self.jot_container = QuickJotWidget(
+            close_on_enter=False,
+            language=self.language,
+            add_note_handler=self._forward_home_action,
+            delete_note_handler=self._forward_home_action,
+        )
+        self.jot_container.open_daily_requested.connect(self._open_daily_from_jot)
+        self.jot_container.close_requested.connect(self.hide_panel)
+        self.jot_container.hide()
+        tools_layout.addWidget(self.jot_container, 1)
+
         # 底部：打开完整工作台 + 设置快捷入口
         self.footer_bar = QWidget()
         self.footer_bar.setFixedHeight(self.FOOTER_HEIGHT)
@@ -388,7 +444,10 @@ class QuickPanel(QWidget):
         self.language = language
         zh = language == 'zh'
         self.mode_tools_btn.setText('快捷工具' if zh else 'Tools')
+        self.mode_jot_btn.setText('随手记' if zh else 'Quick Jot')
         self.mode_chat_btn.setText('AI 对话' if zh else 'AI Chat')
+        if hasattr(self, 'jot_container'):
+            self.jot_container.set_language(language)
         self.home_btn.setText('工作台' if zh else 'Home')
         self.home_btn.setToolTip('打开完整工作台' if zh else 'Open workspace')
         self.ticket_btn.setText('一键提签' if zh else 'Ticket')
@@ -403,9 +462,16 @@ class QuickPanel(QWidget):
         self.collapse_btn.setToolTip('收起' if zh else 'Collapse')
         self.toggle_btn.setToolTip('打开快捷工具' if zh else 'Open quick tools')
         self.preview_back.setText('返回' if zh else 'Back')
-        self.preview_gen_personal.setText('生成个人' if zh else 'Personal')
-        self.preview_gen_unit.setText('生成单位' if zh else 'Company')
-        self.preview_gen_vin.setText('生成' if zh else 'Generate')
+        self.preview_gen_bundle.setText('人+车套包' if zh else 'Bundle')
+        self.preview_gen_bundle.setToolTip(
+            '一键生成同省份「姓名+身份证+手机+车牌+VIN+发动机号+银行卡+信用代码」并复制'
+            if zh else 'Generate & copy coherent Person + Vehicle + Company test bundle'
+        )
+        self.preview_gen_personal.setText('个人' if zh else 'Personal')
+        self.preview_gen_unit.setText('单位' if zh else 'Company')
+        self.preview_gen_vin.setText('换一批' if zh else 'Generate')
+        if hasattr(self, 'clip_smart_open_btn'):
+            self.clip_smart_open_btn.setText('打开' if zh else 'Open')
         self.preview_open_full_btn.setText('打开完整页' if zh else 'Open Full Page')
         self.preview_table.setToolTip('双击单元格复制该字段' if zh else 'Double-click a cell to copy that field')
         self.learn_back.setText('返回' if zh else 'Back')
@@ -423,23 +489,68 @@ class QuickPanel(QWidget):
         if self.preview.isVisible() and getattr(self, '_preview_index', None) is not None:
             self._fill_result_preview(self._preview_index)
 
+    def _forward_home_action(self, payload: dict) -> dict:
+        handler = getattr(self._main_window, '_handle_home_action', None)
+        if callable(handler):
+            return handler(payload)
+        from tools import home_actions
+        return home_actions.handle(payload)
+
+    def _open_daily_from_jot(self, date_str: str = '') -> None:
+        opener = getattr(self._main_window, '_open_daily_report', None)
+        if callable(opener):
+            self._main_window.showNormal()
+            self._main_window.raise_()
+            self._main_window.activateWindow()
+            opener(date_str)
+            self.hide_panel()
+            return
+        self._open_main_page(9)
+
+    def refresh_jot(self) -> None:
+        if hasattr(self, 'jot_container') and not self.jot_container.isHidden():
+            self.jot_container.refresh_context()
+
+    def open_jot_mode(self) -> None:
+        self.show_panel()
+        self._set_mode('jot')
+
     def _set_mode(self, mode: str):
         self._mode = mode
         is_tools = (mode == 'tools')
+        is_jot = (mode == 'jot')
+        is_chat = (mode == 'chat')
         self.footer_bar.setVisible(is_tools)
         self.mode_tools_btn.setChecked(is_tools)
-        self.mode_chat_btn.setChecked(not is_tools)
+        self.mode_jot_btn.setChecked(is_jot)
+        self.mode_chat_btn.setChecked(is_chat)
         self.edit_btn.setVisible(is_tools)
         if is_tools:
             self.chat_container.hide()
+            self.jot_container.hide()
             self.grid_host.show()
             self.home_btn.show()
             self.ticket_btn.show()
             self.footer_edit_btn.show()
-        else:
+            self._refresh_clipboard_smart_bar()
+        elif is_jot:
+            self.clip_smart_bar.hide()
             self.grid_host.hide()
             self.preview.hide()
             self.learn_search.hide()
+            self.chat_container.hide()
+            self.home_btn.hide()
+            self.ticket_btn.hide()
+            self.footer_edit_btn.hide()
+            self.jot_container.refresh_context()
+            self.jot_container.show()
+            self.jot_container.focus_input()
+        else:
+            self.clip_smart_bar.hide()
+            self.grid_host.hide()
+            self.preview.hide()
+            self.learn_search.hide()
+            self.jot_container.hide()
             self.home_btn.hide()
             self.ticket_btn.hide()
             self.footer_edit_btn.hide()
@@ -590,27 +701,17 @@ class QuickPanel(QWidget):
         if hasattr(self, 'learn_search') and not self.learn_search.isHidden():
             return self.LEARN_SEARCH_HEIGHT
         if hasattr(self, 'preview') and not self.preview.isHidden():
-            return 420
+            return self.PANEL_HEIGHT
+        if self._mode == 'jot' or (hasattr(self, 'jot_container') and not self.jot_container.isHidden()):
+            return self.JOT_PANEL_HEIGHT
         if self._mode == 'chat' or (hasattr(self, 'chat_container') and not self.chat_container.isHidden()):
             return self.CHAT_PANEL_HEIGHT
-        count = max(1, len(self._shortcuts))
-        rows = (count + 1) // 2
-        body = rows * self.CARD_HEIGHT + max(0, rows - 1) * self.GRID_GAP
-        return (
-            self.HEADER_HEIGHT
-            + body
-            + self.FOOTER_HEIGHT
-            + self.PANEL_PAD * 2
-            + self.GRID_GAP * 2 + 8  # two layout gaps and grid vertical margins
-        )
+        return self.PANEL_HEIGHT
 
     def _expanded_size(self) -> tuple[int, int]:
         if hasattr(self, 'learn_search') and not self.learn_search.isHidden():
             return self.LEARN_PANEL_WIDTH + 16, self.LEARN_SEARCH_HEIGHT + 16
-        if self._mode == 'chat' or (hasattr(self, 'chat_container') and not self.chat_container.isHidden()):
-            return self.CHAT_PANEL_WIDTH + 16, self.CHAT_PANEL_HEIGHT + 16
-        height = max(200, min(380, self._content_height()))
-        return self.PANEL_WIDTH + 16, height + 16
+        return self.PANEL_WIDTH + 16, self._content_height() + 16
 
     # ── 品牌图标 ────────────────────────────────────────────────
 
@@ -629,21 +730,22 @@ class QuickPanel(QWidget):
             return '#262438'
 
     def _apply_toggle_icon(self):
-        # 收起态是紫色渐变圆按钮，Logo 用白色
+        # 收起态是棱镜紫色悬浮球，Logo 用纯白高对比棱镜折叠 P + 星标
         tint = self._surface_tint() if self.expanded else '#FFFFFF'
-        pix = brand_pixmap('floating', size=22, tint=tint)
+        icon_size = 22 if self.expanded else 26
+        pix = brand_pixmap('floating', size=icon_size, tint=tint)
         if pix.isNull():
             # 最后回退：app ico 缩放，仍不使用文字 P
-            pix = brand_pixmap('app_ico', size=22, tint=tint)
+            pix = brand_pixmap('app_ico', size=icon_size, tint=tint)
         if not pix.isNull():
             self.toggle_btn.setIcon(QIcon(pix))
-            self.toggle_btn.setIconSize(QSize(22, 22))
+            self.toggle_btn.setIconSize(QSize(icon_size, icon_size))
             self.toggle_btn.setText('')
         else:
             self.toggle_btn.setText('')
 
     def _refresh_header_logo(self):
-        pix = brand_pixmap('floating', size=20, tint=self._theme_tint())
+        pix = brand_pixmap('floating', size=22, tint=self._theme_tint())
         if not pix.isNull():
             self.header_logo.setPixmap(pix)
 
@@ -883,6 +985,8 @@ class QuickPanel(QWidget):
                 self._compact_position = QPoint(self.pos())
             self._tucked = False
             self.expanded = True
+            if self._mode == 'tools':
+                self._refresh_clipboard_smart_bar()
             self._layout_expanded()
         else:
             self._hide_result_preview()
@@ -901,9 +1005,77 @@ class QuickPanel(QWidget):
             self.setParent(None)
         if not self.expanded:
             self.toggle_expanded()
+        elif self._mode == 'tools':
+            self._refresh_clipboard_smart_bar()
+            self._layout_expanded()
         self.show()
         self.raise_()
         self.activateWindow()
+
+    def _refresh_clipboard_smart_bar(self):
+        if not hasattr(self, 'clip_smart_bar'):
+            return
+        if self._mode != 'tools' or self.preview.isVisible() or self.learn_search.isVisible():
+            self.clip_smart_bar.hide()
+            return
+        try:
+            from tools.text_dev_helpers import CLIPBOARD_SCAN_MAX_CHARS, detect_clipboard_intent
+            cb = QApplication.clipboard()
+            raw = cb.text() if cb is not None else ''
+            # 读入即限制最大扫描长度，杜绝超大剪贴板阻塞
+            sample = raw[:CLIPBOARD_SCAN_MAX_CHARS + 1] if raw else ''
+            intent = detect_clipboard_intent(sample)
+        except Exception:
+            intent = None
+            sample = ''
+        if not intent:
+            self._detected_clip_intent = None
+            self._detected_clip_raw = ''
+            self.clip_smart_bar.hide()
+            return
+        zh = self.language == 'zh'
+        self._detected_clip_intent = intent
+        self._detected_clip_raw = sample[:CLIPBOARD_SCAN_MAX_CHARS]
+        label = intent.get('label_zh') if zh else intent.get('label_en')
+        act = intent.get('action_zh') if zh else intent.get('action_en')
+        self.clip_smart_label.setText(f'⚡ {label}')
+        self.clip_smart_action_btn.setText(str(act or ('一键处理' if zh else 'Convert')))
+        self.clip_smart_open_btn.setText('打开' if zh else 'Open')
+        self.clip_smart_bar.show()
+
+    def _execute_clipboard_intent(self):
+        intent = self._detected_clip_intent
+        if not intent or not self._detected_clip_raw:
+            return
+        zh = self.language == 'zh'
+        try:
+            from tools.text_dev_helpers import apply_clipboard_intent
+            converted = apply_clipboard_intent(self._detected_clip_raw, str(intent.get('kind') or ''))
+            if converted:
+                QApplication.clipboard().setText(converted)
+                self.clip_smart_label.setText('✓ 已转换并复制到剪贴板' if zh else '✓ Converted & copied')
+        except Exception as exc:
+            self.clip_smart_label.setText(f'转换失败：{str(exc)[:24]}')
+
+    def _open_clipboard_intent_in_main(self):
+        intent = self._detected_clip_intent or {}
+        raw = self._detected_clip_raw
+        target = str(intent.get('target_tab') or '')
+        self._open_main_page(11)
+        ensure = getattr(self._main_window, '_ensure_format_panel', None)
+        panel = ensure() if callable(ensure) else getattr(self._main_window, 'format_panel', None)
+        if panel is None or not raw:
+            return
+        if target == 'mybatis' and hasattr(panel, 'open_mybatis'):
+            panel.open_mybatis(raw)
+        elif target == 'json' and hasattr(panel, 'open_json'):
+            try:
+                from tools.text_dev_helpers import apply_clipboard_intent
+                panel.open_json(apply_clipboard_intent(raw, 'json'))
+            except Exception:
+                panel.open_json(raw)
+        elif target in ('java_stack', 'timestamp', 'url') and hasattr(panel, 'open_text_helper'):
+            panel.open_text_helper(raw, mode_key=target)
 
     def _refresh_ticket_button(self):
         try:
@@ -988,6 +1160,7 @@ class QuickPanel(QWidget):
         if index == 1 and getattr(self, '_preview_credit_side', None) is None:
             self._preview_credit_side = 'personal'
         self._hide_learning_search(relayout=False)
+        self.clip_smart_bar.hide()
         self.grid_host.hide()
         self.preview.show()
         self._fill_result_preview(index)
@@ -997,6 +1170,7 @@ class QuickPanel(QWidget):
         self.preview.hide()
         if not self.learn_search.isVisible():
             self.grid_host.show()
+            self._refresh_clipboard_smart_bar()
         self._preview_index = None
         if self.expanded:
             self._layout_expanded()
@@ -1122,9 +1296,34 @@ class QuickPanel(QWidget):
     def _fill_result_preview(self, index: int):
         zh = self.language == 'zh'
         win = self._main_window
+        self.preview_gen_bundle.setVisible(index in (1, 4))
         self.preview_gen_personal.setVisible(index == 1)
         self.preview_gen_unit.setVisible(index == 1)
         self.preview_gen_vin.setVisible(index == 4)
+        side = getattr(self, '_preview_credit_side', None) or 'personal'
+        if side == 'bundle' and getattr(self, '_last_test_bundle', None):
+            from tools.test_bundle import bundle_preview_rows
+            self.preview_title.setText('人+车测试套包' if zh else 'Test Bundle')
+            headers = ('要素项', '测试值（双击单拷）') if zh else ('Field', 'Value')
+            rows = [list(pair) for pair in bundle_preview_rows(self._last_test_bundle, language=self.language)]
+            self.preview_table.clear()
+            self.preview_table.setColumnCount(2)
+            self.preview_table.setHorizontalHeaderLabels(headers)
+            self.preview_hint.setText(
+                '✓ 整套要素已复制到剪贴板；双击任意行可单独复制该字段值。'
+                if zh else '✓ Full bundle copied; double-click any row to copy single value.'
+            )
+            self.preview_table.setRowCount(len(rows))
+            for r_idx, (label_text, val_text) in enumerate(rows):
+                lbl_item = QTableWidgetItem(label_text)
+                lbl_item.setData(Qt.ItemDataRole.UserRole, {'copy_value': val_text})
+                val_item = QTableWidgetItem(val_text)
+                val_item.setData(Qt.ItemDataRole.UserRole, {'copy_value': val_text})
+                val_item.setToolTip(('双击复制：' if zh else 'Double-click to copy: ') + val_text)
+                self.preview_table.setItem(r_idx, 0, lbl_item)
+                self.preview_table.setItem(r_idx, 1, val_item)
+                self.preview_table.setRowHeight(r_idx, 28)
+            return
         if index == 1:
             self.preview_title.setText('证件类型' if zh else 'Documents')
             ensure = getattr(win, '_ensure_credit_panel', None)
@@ -1205,6 +1404,18 @@ class QuickPanel(QWidget):
         return rows
 
     def _generate_from_preview(self, kind: str):
+        if kind == 'bundle':
+            from tools.test_bundle import format_test_bundle_text, generate_test_bundle
+            bundle = generate_test_bundle(include_unit=True, include_bank_card=True)
+            self._last_test_bundle = bundle
+            self._preview_credit_side = 'bundle'
+            QApplication.clipboard().setText(
+                format_test_bundle_text(bundle, include_unit=True, include_bank_card=True, language=self.language)
+            )
+            target_idx = getattr(self, '_preview_index', None) or 1
+            self._preview_index = target_idx
+            self._fill_result_preview(target_idx)
+            return
         win = self._main_window
         count = 10
         if kind in ('personal', 'unit'):
@@ -1267,6 +1478,7 @@ class QuickPanel(QWidget):
             except Exception:
                 pass
         self._preview_index = 4
+        self._preview_credit_side = 'vin'
         self._fill_result_preview(4)
 
     def _copy_preview_item(self, item):
@@ -1278,13 +1490,35 @@ class QuickPanel(QWidget):
             self._main_window.activateWindow()
             self._main_window.navigate_to(int(navigate))
             return
-        text = (item.text() or '').strip()
+        explicit_val = str(payload.get('copy_value') or '').strip()
+        text = explicit_val or (item.text() or '').strip()
         if text:
             QApplication.clipboard().setText(text)
+            if hasattr(self, 'preview_hint') and self.preview.isVisible():
+                short = text if len(text) <= 24 else (text[:23] + '…')
+                self.preview_hint.setText(
+                    f'✓ 已复制：{short}' if self.language == 'zh' else f'✓ Copied: {short}'
+                )
+
+    def _quick_copy_test_bundle(self):
+        from tools.test_bundle import format_test_bundle_text, generate_test_bundle
+        bundle = generate_test_bundle(include_unit=True, include_bank_card=True)
+        self._last_test_bundle = bundle
+        self._preview_credit_side = 'bundle'
+        QApplication.clipboard().setText(
+            format_test_bundle_text(bundle, include_unit=True, include_bank_card=True, language=self.language)
+        )
+        self._open_result_preview(1)
 
     def _show_context_menu(self, global_position):
         menu = QMenu()
         zh = self.language == 'zh'
+        jot_action = QAction('随手记（记录今日工作）' if zh else 'Quick Jot (Log Today)', menu)
+        jot_action.triggered.connect(self.open_jot_mode)
+        menu.addAction(jot_action)
+        bundle_action = QAction('⚡ 一键复制：人+车全套测试包' if zh else '⚡ Copy Person+Vehicle Test Bundle', menu)
+        bundle_action.triggered.connect(self._quick_copy_test_bundle)
+        menu.addAction(bundle_action)
         edit_action = QAction('编辑快捷入口' if zh else 'Edit shortcuts', menu)
         edit_action.triggered.connect(self.open_editor)
         menu.addAction(edit_action)

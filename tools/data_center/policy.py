@@ -347,16 +347,21 @@ def decide_tool_call(call: ToolCall | Mapping[str, Any], context: RunContext) ->
     return DataCenterPolicy().decide(call, context)
 
 
-_SEARCH_KEYWORD_ALIASES = ("table", "table_name", "object_name", "object", "name", "query")
+_SEARCH_KEYWORD_ALIASES = ("table", "table_name", "object_name", "object", "name", "query", "pattern", "search", "filter", "q")
+_DESCRIBE_OBJECT_ALIASES = ("table", "table_name", "object_name", "object", "name", "id", "collection", "key")
+_BENIGN_EXPLANATION_KEYS = ("reason", "explanation", "comment", "note", "description", "purpose", "thought")
 
 
 def _relax_model_arguments(name: str, args: dict[str, Any]) -> dict[str, Any]:
     """Accept the parameter names intranet models actually emit.
 
     Host targets such as connection and database stay forbidden. A schema name
-    on search_objects is not a connection override: the host allow-list still
-    bounds the search, so that extra key is dropped instead of failing the call.
+    on search_objects/describe_object is bounded by the host allow-list rather
+    than replacing connection authority.
     """
+
+    for extra_key in _BENIGN_EXPLANATION_KEYS:
+        args.pop(extra_key, None)
 
     if name == "search_objects":
         if "keyword" not in args:
@@ -367,26 +372,102 @@ def _relax_model_arguments(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     break
         for alias in _SEARCH_KEYWORD_ALIASES:
             args.pop(alias, None)
-        args.pop("schema", None)
-        args.pop("schema_name", None)
+        for benign in ("schema", "schema_name", "owner", "limit", "page_size", "max_results", "offset"):
+            args.pop(benign, None)
         kind = args.pop("kind", None)
+        if kind is None:
+            kind = args.pop("object_type", None)
+        if kind is None:
+            kind = args.pop("type", None)
         kinds = args.get("kinds", kind)
         if isinstance(kinds, str):
             args["kinds"] = [part.strip() for part in kinds.replace("，", ",").split(",") if part.strip()]
         elif kind is not None and "kinds" not in args:
             args["kinds"] = kind
+    elif name == "describe_object":
+        if "object_id" not in args:
+            for alias in _DESCRIBE_OBJECT_ALIASES:
+                value = args.get(alias)
+                if isinstance(value, str) and value.strip():
+                    args["object_id"] = value.strip()
+                    break
+        for alias in _DESCRIBE_OBJECT_ALIASES:
+            args.pop(alias, None)
+        schema_hint = args.get("schema") or args.get("schema_name") or args.get("owner")
+        raw_obj = args.get("object_id")
+        if (
+            isinstance(raw_obj, str)
+            and raw_obj.strip()
+            and "." not in raw_obj
+            and not raw_obj.startswith("object_")
+            and isinstance(schema_hint, str)
+            and schema_hint.strip()
+        ):
+            args["object_id"] = f"{schema_hint.strip()}.{raw_obj.strip()}"
+        if "field_filter" not in args:
+            for col_alias in ("fields", "columns", "column_filter"):
+                if col_alias in args and args[col_alias] is not None:
+                    args["field_filter"] = args.pop(col_alias)
+                    break
+        for benign in ("limit", "page_size", "offset", "schema", "schema_name", "owner", "fields", "columns", "column_filter"):
+            args.pop(benign, None)
+        ff = args.get("field_filter")
+        if isinstance(ff, str):
+            args["field_filter"] = [part.strip() for part in ff.replace("，", ",").split(",") if part.strip()]
     elif name == "query_readonly":
         if "sql" not in args:
-            for alias in ("query", "statement"):
+            for alias in ("query", "statement", "sql_text"):
                 value = args.get(alias)
                 if isinstance(value, str) and value.strip():
                     args["sql"] = value
                     break
-        args.pop("query", None)
-        args.pop("statement", None)
+        for alias in ("query", "statement", "sql_text"):
+            args.pop(alias, None)
+        if "parameters" not in args and "params" in args:
+            args["parameters"] = args.pop("params")
+        else:
+            args.pop("params", None)
+        if "row_limit" not in args:
+            for lim_alias in ("limit", "max_rows", "page_size", "top"):
+                if lim_alias in args and args[lim_alias] is not None:
+                    args["row_limit"] = args.pop(lim_alias)
+                    break
+        for benign in ("limit", "max_rows", "page_size", "top", "offset", "schema", "schema_name", "owner"):
+            args.pop(benign, None)
         limit = args.get("row_limit")
         if isinstance(limit, str) and limit.strip().isdigit():
-            args["row_limit"] = int(limit.strip())
+            limit = int(limit.strip())
+        if isinstance(limit, int) and not isinstance(limit, bool):
+            args["row_limit"] = max(1, min(100, limit))
+    elif name == "redis_read":
+        if "operation" not in args:
+            for op_alias in ("op", "action"):
+                if isinstance(args.get(op_alias), str) and args[op_alias].strip():
+                    args["operation"] = args[op_alias].strip().upper()
+                    break
+        if "pattern" not in args and isinstance(args.get("match"), str):
+            args["pattern"] = args["match"]
+        if "limit" not in args and args.get("count") is not None:
+            args["limit"] = args["count"]
+        for benign in ("op", "action", "match", "count"):
+            args.pop(benign, None)
+        if isinstance(args.get("operation"), str):
+            args["operation"] = args["operation"].strip().upper()
+    elif name == "mongo_read":
+        if "collection_id" not in args:
+            for coll_alias in ("collection", "collection_name", "table", "name"):
+                if isinstance(args.get(coll_alias), str) and args[coll_alias].strip():
+                    args["collection_id"] = args[coll_alias].strip()
+                    break
+        if "operation" not in args:
+            for op_alias in ("op", "action"):
+                if isinstance(args.get(op_alias), str) and args[op_alias].strip():
+                    args["operation"] = args[op_alias].strip().lower()
+                    break
+        if "filter" not in args and isinstance(args.get("query"), Mapping):
+            args["filter"] = args["query"]
+        for benign in ("collection", "collection_name", "table", "name", "op", "action", "query", "offset", "skip"):
+            args.pop(benign, None)
     return args
 
 

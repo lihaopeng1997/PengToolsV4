@@ -10,18 +10,49 @@ from __future__ import annotations
 
 import atexit
 
-from PyQt6.QtCore import QEvent, QObject, Qt
-from PyQt6.QtWidgets import QApplication, QFrame, QMenu, QWidget
+from PyQt6.QtCore import QEvent, QObject, QRectF, Qt
+from PyQt6.QtGui import QColor, QPainter, QPen
+from PyQt6.QtWidgets import QAbstractItemView, QApplication, QFrame, QMenu, QWidget
 
 from ui.text_actions import localize_native_text_menu
 
 _POPUP_CLASS_NAMES = {'QComboBoxPrivateContainer'}
 
 
+def _popup_surface_colors() -> tuple[QColor, QColor]:
+    try:
+        from ui.theme_manager import ThemeManager
+        tm = ThemeManager.instance()
+        bg = tm.qcolor('ELEVATED_SURFACE')
+        border = tm.qcolor('ELEVATED_BORDER')
+        if bg.isValid() and bg.alpha() < 255:
+            bg.setAlpha(255)
+        if not bg.isValid():
+            bg = QColor('#FFFFFF')
+        if not border.isValid():
+            border = QColor('#D0CBDD')
+        return bg, border
+    except Exception:
+        return QColor('#FFFFFF'), QColor('#D0CBDD')
+
+
+def _prepare_combo_popup_children(container: QWidget) -> None:
+    """让内嵌的列表视口透明，由外层圆角容器统一绘制不透明背景，杜绝透底或直角溢出。"""
+    for view in container.findChildren(QAbstractItemView):
+        view.setFrameShape(QFrame.Shape.NoFrame)
+        view.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        vp = view.viewport()
+        if vp is not None:
+            vp.setAutoFillBackground(False)
+            vp.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+
 class RoundedPopupFilter(QObject):
     def eventFilter(self, watched, event):  # noqa: N802 — Qt API
-        if event.type() == QEvent.Type.Polish and isinstance(watched, QWidget) and watched.isWindow():
-            if isinstance(watched, QMenu) or watched.metaObject().className() in _POPUP_CLASS_NAMES:
+        etype = event.type()
+        if etype == QEvent.Type.Polish and isinstance(watched, QWidget) and watched.isWindow():
+            is_combo_popup = watched.metaObject().className() in _POPUP_CLASS_NAMES
+            if isinstance(watched, QMenu) or is_combo_popup:
                 if not watched.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground):
                     watched.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
                     watched.setWindowFlags(
@@ -30,12 +61,28 @@ class RoundedPopupFilter(QObject):
                         | Qt.WindowType.NoDropShadowWindowHint
                     )
                 if isinstance(watched, QFrame):
-                    # 下拉容器自带的方框去掉，圆角边框由列表视图的 QSS 画
+                    # 下拉容器自带的方框去掉，由 Paint 绘制真实圆角不透明表面
                     watched.setFrameShape(QFrame.Shape.NoFrame)
                     watched.setLineWidth(0)
-        if event.type() == QEvent.Type.Show and isinstance(watched, QMenu):
-            # Qt creates text menus lazily (including selectable QLabel messages).
-            localize_native_text_menu(watched)
+                if is_combo_popup:
+                    _prepare_combo_popup_children(watched)
+        elif etype == QEvent.Type.Show and isinstance(watched, QWidget) and watched.isWindow():
+            if isinstance(watched, QMenu):
+                # Qt creates text menus lazily (including selectable QLabel messages).
+                localize_native_text_menu(watched)
+            elif watched.metaObject().className() in _POPUP_CLASS_NAMES:
+                _prepare_combo_popup_children(watched)
+        elif etype == QEvent.Type.Paint and isinstance(watched, QWidget) and watched.isWindow():
+            if watched.metaObject().className() in _POPUP_CLASS_NAMES:
+                bg, border = _popup_surface_colors()
+                painter = QPainter(watched)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                rect = QRectF(watched.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+                painter.setBrush(bg)
+                painter.setPen(QPen(border, 1.0))
+                painter.drawRoundedRect(rect, 11.0, 11.0)
+                painter.end()
+                return True
         return False
 
 

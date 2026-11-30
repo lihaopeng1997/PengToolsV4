@@ -35,6 +35,7 @@ from ui.field_metrics import size_line
 from ui import layout_metrics as _lm
 from ui.layout_metrics import TREE_ITEM_H
 from ui.navigation_model import FIXED_DB_PAGES, dialect_for_nav
+from ui.guided_tour import make_guide_button, start_guided_tour
 from ui.page_chrome import make_page_header, set_header_home_language
 from ui.data_center.workspace_tree import NODE_KIND_ROLE, TREE_LOADED_ROLE, WorkspaceTree
 from ui.data_center.connection_transport import (
@@ -78,6 +79,8 @@ class _WorkspaceConnectionDialog(ConnectionDialog):
                 "tls_client_key_password_token",
             }
         }
+        from ui.aurora_progress import AuroraProgress
+        self._test_loading = AuroraProgress(self)
         self._transport_button = QPushButton("SSH / TLS 设置…" if zh else "SSH / TLS settings…")
         apply_button(self._transport_button, "secondary", compact=True)
         self._transport_button.clicked.connect(self._open_transport_settings)
@@ -218,6 +221,13 @@ class _WorkspaceConnectionDialog(ConnectionDialog):
         worker.finished.connect(self._on_transport_test_finished)
         self.test_btn.setEnabled(False)
         self.save_btn.setEnabled(False)
+        if hasattr(self, "_test_loading") and self._test_loading is not None:
+            label = (
+                ("正在校验 SSH 指纹…" if action == "inspect" else "正在测试数据库连接…")
+                if self.language == "zh"
+                else ("Inspecting SSH host key…" if action == "inspect" else "Testing database connection…")
+            )
+            self._test_loading.start_busy(label)
         worker.start()
 
     def _on_transport_test_completed(self, action: str, result: object) -> None:
@@ -238,11 +248,24 @@ class _WorkspaceConnectionDialog(ConnectionDialog):
         self.test_btn.setEnabled(True)
         self.save_btn.setEnabled(True)
         if self._transport_test_pending_close:
+            if hasattr(self, "_test_loading") and self._test_loading is not None:
+                self._test_loading.hide_now()
             self._transport_test_context = None
             QDialog.reject(self)
             return
         action, payload = result
         state = str(payload.get("state") or "failed")
+        if hasattr(self, "_test_loading") and self._test_loading is not None:
+            if action == "inspect" and state == "trusted":
+                pass
+            elif state == "connected":
+                self._test_loading.finish("连接成功" if self.language == "zh" else "Connected")
+            elif state == "cancelled":
+                self._test_loading.cancel("已取消" if self.language == "zh" else "Cancelled")
+            elif action == "inspect" and state == "unknown":
+                self._test_loading.hide_now()
+            else:
+                self._test_loading.fail("连接失败" if self.language == "zh" else "Connection failed")
         if action == "inspect":
             inspection = payload.get("inspection")
             if state == "trusted":
@@ -527,7 +550,7 @@ class _ConnectionWorkspace(QWidget):
         )
         self.setProperty("connectionId", self.connection_id)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(0, 8, 0, 0)
         layout.setSpacing(0)
         self.view_splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.view_splitter.setObjectName("data-center-connection-view")
@@ -653,6 +676,8 @@ class DataCenterPanel(QWidget):
         self._catalog_collapsed = False
         self._layout_mode = "wide"
         self._low_height = False
+        from ui.aurora_progress import AuroraProgress
+        self.loading = AuroraProgress(self)
         self._build_ui()
         self.refresh_catalog()
 
@@ -754,19 +779,20 @@ class DataCenterPanel(QWidget):
         self.catalog_pane = QFrame(self._body_splitter)
         self.catalog_pane.setObjectName("data-center-catalog-pane")
         catalog_layout = QVBoxLayout(self.catalog_pane)
-        catalog_layout.setContentsMargins(8, 6, 6, 8)
+        catalog_layout.setContentsMargins(6, 4, 6, 6)
         catalog_layout.setSpacing(6)
         catalog_head = QHBoxLayout()
         catalog_head.setContentsMargins(0, 0, 0, 0)
         catalog_head.setSpacing(4)
         self.search_edit.setParent(self.catalog_pane)
         self.search_edit.setMinimumWidth(80)
-        catalog_head.addWidget(self.search_edit, 1)
+        catalog_head.addWidget(self.search_edit, 1, Qt.AlignmentFlag.AlignVCenter)
         for button in (self.new_btn, self.connection_menu_btn):
             button.setParent(self.catalog_pane)
             apply_button(button, "ghost", compact=True)
-            button.setFixedWidth(30)
-            catalog_head.addWidget(button)
+            button.setFixedWidth(28)
+            button.setFixedHeight(28)
+            catalog_head.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
         catalog_layout.addLayout(catalog_head)
         self.tree = WorkspaceTree(language=self.language, parent=self.catalog_pane)
         self.tree.setMinimumWidth(150)
@@ -781,6 +807,7 @@ class DataCenterPanel(QWidget):
         self.tree.directory_more_requested.connect(self._on_tree_more_requested)
         self.tree.directory_node_activated.connect(self._on_tree_node_activated)
         self.tree.directory_node_structure_requested.connect(self._on_tree_node_structure)
+        self.tree.directory_node_select_sql_requested.connect(self._on_tree_node_select_sql)
         self.tree.directory_node_export_requested.connect(self._on_tree_node_export)
         catalog_layout.addWidget(self.tree, 1)
         directory_actions = QFrame(self.catalog_pane)
@@ -819,24 +846,27 @@ class DataCenterPanel(QWidget):
         )
         corner = QWidget(self.workspace_tabs)
         corner_row = QHBoxLayout(corner)
-        corner_row.setContentsMargins(0, 0, 6, 0)
-        corner_row.setSpacing(2)
-        for button in (self.new_query_btn, self.pop_out_btn, self.agent_btn, self.catalog_toggle_btn):
+        corner_row.setContentsMargins(8, 3, 6, 3)
+        corner_row.setSpacing(6)
+        self.guide_btn = make_guide_button(self._start_guided_tour, self.language, corner)
+        for button in (self.new_query_btn, self.pop_out_btn, self.agent_btn, self.guide_btn, self.catalog_toggle_btn):
             button.setParent(corner)
             apply_button(button, "ghost", compact=True)
             button.setProperty("cornerAction", True)
-            button.setFixedHeight(24)
+            button.setMinimumWidth(0)
+            button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+            button.setFixedHeight(26)
             corner_row.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
-        # 收起目录只是开关，不用实底；做成小圆按钮
+        # 收起目录只是开关，做成紧凑方形图标按钮
         self.catalog_toggle_btn.setProperty("cornerPlain", True)
-        self.catalog_toggle_btn.setFixedWidth(30)
+        self.catalog_toggle_btn.setFixedWidth(28)
         self.workspace_tabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
         self._workspace_corner = corner
         self._body_splitter.addWidget(self.catalog_pane)
         self._body_splitter.addWidget(self.workspace_tabs)
         self._body_splitter.setStretchFactor(0, 0)
         self._body_splitter.setStretchFactor(1, 1)
-        self._body_splitter.setSizes([260, 900])
+        self._body_splitter.setSizes([296, 864])
         root.addWidget(self._body_splitter, 1)
         self._apply_language()
         self._sync_actions()
@@ -872,6 +902,33 @@ class DataCenterPanel(QWidget):
         layout.addWidget(self.summary_create_btn, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addStretch(1)
         return page
+
+    def _start_guided_tour(self) -> None:
+        zh = self.language == "zh"
+        steps = [
+            (
+                self.new_btn,
+                "新建数据库连接" if zh else "Create a database connection",
+                "点击这里新增 Oracle / MySQL / OceanBase / 达梦 / Redis / MongoDB 连接配置。"
+                if zh else
+                "Add Oracle, MySQL, OceanBase, Dameng, Redis, or MongoDB connection profiles here.",
+            ),
+            (
+                self.catalog_pane,
+                "目录检索与分组管理" if zh else "Browse & search catalog",
+                "左侧可按关键词筛选或分组管理所有连接；双击任意连接即可在右侧打开专属标签页。"
+                if zh else
+                "Filter and organize connections on the left; double-click any item to open a dedicated tab.",
+            ),
+            (
+                self.workspace_tabs,
+                "多标签独立工作区" if zh else "Dedicated workspace tabs",
+                "每个标签固定绑定各自连接，切换标签不会串库、也不会中断正在运行的查询。"
+                if zh else
+                "Each tab stays bound to its connection ID without retargeting or interrupting running tasks.",
+            ),
+        ]
+        start_guided_tour(self, steps, module_title="数据中心" if zh else "Data Center", language=self.language)
 
     def _default_host_factory(self, profile: dict, language: str) -> QWidget:
         connection_id = str(profile.get("id") or profile.get("connection_id") or "")
@@ -1088,15 +1145,31 @@ class DataCenterPanel(QWidget):
         self._publish_completion_catalog(connection_id)
         refresh = self._tree_capture_refresh.pop(connection_id, False)
         self.tree.set_directory_loading(connection_id, target, root, generation, True)
+        if hasattr(self, "loading") and self.loading is not None:
+            self.loading.start_busy("正在读取数据库目录…" if self.language == "zh" else "Loading database catalog…")
         owner.load_children(target, root, refresh=refresh, generation=generation)
 
     def _on_tree_page_ready(self, connection_id: str, page, request_cursor: str | None, _generation: int) -> None:
+        if hasattr(self, "loading") and self.loading is not None:
+            self.loading.finish("目录已加载" if self.language == "zh" else "Catalog loaded")
         if not self.tree.set_directory_page(connection_id, page, request_cursor):
             return
         owner = self._tree_owners.get(connection_id)
         catalog = self._completion_catalogs.get(connection_id)
         if owner is None or owner.is_closing or catalog is None:
             return
+        if getattr(page.target, "provider", "") == "mongodb":
+            workspace = self._workspaces.get(connection_id)
+            host = getattr(workspace, "host", None)
+            if host is not None:
+                existing = list(getattr(host, "_dc_tree_collections", ()) or ())
+                for node in page.nodes:
+                    if node.kind in {"collection", "mongo_collection"} and node.name and node.name not in existing:
+                        existing.append(node.name)
+                setattr(host, "_dc_tree_collections", tuple(existing))
+                agent_widget = getattr(workspace, "agent_widget", None)
+                if agent_widget is not None and callable(getattr(agent_widget, "target_changed", None)):
+                    agent_widget.target_changed()
         refs = []
         for node in page.nodes:
             if node.kind not in {"table", "view"}:
@@ -1126,6 +1199,9 @@ class DataCenterPanel(QWidget):
         binder = getattr(manual, "set_tree_binding", None)
         if callable(binder):
             binder(self._tree_binding_for(connection_id))
+        agent_widget = getattr(workspace, "agent_widget", None)
+        if agent_widget is not None and callable(getattr(agent_widget, "target_changed", None)):
+            agent_widget.target_changed()
 
     def _tree_binding_for(self, connection_id: str):
         owner = self._tree_owners.get(connection_id)
@@ -1163,6 +1239,12 @@ class DataCenterPanel(QWidget):
         return pair[0 if self.language == "zh" else 1]
 
     def _on_tree_request_failed(self, connection_id: str, failure) -> None:
+        if hasattr(self, "loading") and self.loading is not None:
+            code = str(getattr(failure, "code", "") or "")
+            if code == "CANCELLED":
+                self.loading.cancel("已取消" if self.language == "zh" else "Cancelled")
+            else:
+                self.loading.fail("目录读取失败" if self.language == "zh" else "Catalog load failed")
         owner = self._tree_owners.get(connection_id)
         target = getattr(owner, "target", None) if owner is not None else None
         parent_ref = str(getattr(failure, "parent_ref", "") or "")
@@ -1213,6 +1295,42 @@ class DataCenterPanel(QWidget):
         else:
             self.tree.set_directory_status(connection_id, target, node.node_ref, "")
 
+    def _on_tree_node_select_sql(
+        self, connection_id: str, target, node: TreeNode, generation: int
+    ) -> None:
+        """在当前 SQL 编辑器生成对应方言的 SELECT 查询语句（不自动执行）。"""
+        _ = generation
+        owner = self._tree_owners.get(connection_id)
+        if owner is None or owner.is_closing or target != owner.target:
+            return
+        if node.kind not in {"table", "view"}:
+            return
+        workspace = self._open_connection(connection_id)
+        if workspace is None:
+            return
+        host = workspace.host
+        tbl = str(getattr(node, "name", "") or getattr(node, "label", "") or "").strip()
+        schema = str(getattr(node, "schema", "") or getattr(node, "database", "") or "").strip()
+        if not tbl:
+            return
+        provider = str(getattr(target, "provider", "") or "").lower()
+        if provider in {"mysql", "oceanbase_mysql"}:
+            full_name = f"`{schema}`.`{tbl}`" if schema else f"`{tbl}`"
+            sql = f"SELECT *\nFROM {full_name}\nLIMIT 200;"
+        else:
+            full_name = f"{schema}.{tbl}" if schema else tbl
+            sql = f"SELECT *\nFROM {full_name}\nWHERE ROWNUM <= 200;"
+        new_tab = getattr(host, "_new_sql_tab", None)
+        current_tab = getattr(host, "_current_tab", None)
+        tab = current_tab() if callable(current_tab) else None
+        editor = getattr(tab, "editor", None)
+        if editor is not None and editor.toPlainText().strip() and callable(new_tab):
+            tab = new_tab()
+            editor = getattr(tab, "editor", None)
+        if editor is not None:
+            editor.setPlainText(sql)
+            editor.setFocus()
+
     def _on_tree_node_export(
         self, connection_id: str, target, node: TreeNode, generation: int
     ) -> None:
@@ -1262,6 +1380,8 @@ class DataCenterPanel(QWidget):
         if target != owner.target:
             return
         self.tree.set_directory_loading(connection_id, target, node, generation, True)
+        if hasattr(self, "loading") and self.loading is not None:
+            self.loading.start_busy("正在展开数据库目录…" if self.language == "zh" else "Expanding catalog…")
         owner.load_children(target, node, generation=generation)
 
     def _on_tree_more_requested(
@@ -1273,6 +1393,8 @@ class DataCenterPanel(QWidget):
         if target != owner.target:
             return
         self.tree.set_directory_loading(connection_id, target, parent, generation, True)
+        if hasattr(self, "loading") and self.loading is not None:
+            self.loading.start_busy("正在加载更多数据库对象…" if self.language == "zh" else "Loading more objects…")
         owner.load_children(target, parent, cursor=cursor, generation=generation)
 
     def _on_tree_node_activated(
@@ -2600,6 +2722,11 @@ class DataCenterPanel(QWidget):
         self.agent_btn.setEnabled(self.agent_btn.isVisible() and allowed)
         if self.agent_btn.isVisible():
             self.agent_btn.setChecked(bool(workspace.agent_visible))
+        corner = getattr(self, "_workspace_corner", None)
+        if corner is not None:
+            corner.adjustSize()
+            corner.show()
+            self.workspace_tabs.updateGeometry()
         self.summary_create_btn.setVisible(not selected and not self.catalog.summaries)
         self.summary_create_btn.setEnabled(allowed)
 

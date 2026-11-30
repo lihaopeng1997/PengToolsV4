@@ -35,6 +35,7 @@ from ui.field_metrics import (
     apply_form, size_caption, size_combo, size_compact_button, size_date,
     size_enum_combo, size_line, size_pick_combo, size_status_pill, size_system_chip,
 )
+from ui.date_picker import UnifiedDateEdit
 
 
 class SqlDraftWorker(QThread):
@@ -117,11 +118,14 @@ class SqlToolPanel(QWidget):
         self._page_root_layout = root
 
         try:
+            from ui.guided_tour import make_guide_button
             from ui.page_chrome import make_page_header
+            self.guide_btn = make_guide_button(self._start_guided_tour, self.language, self)
             header, self.page_title, self.page_subtitle = make_page_header(
                 '升级准备',
                 '勾选需求，生成 SQL 与发版资料',
                 'release',
+                trailing=self.guide_btn,
             )
             root.addWidget(header)
         except Exception:
@@ -139,6 +143,34 @@ class SqlToolPanel(QWidget):
         # 浮层 Loading：不进 layout，避免导出/预览时按钮与分区跳动
         self.progress = AuroraProgress(self)
 
+    def _start_guided_tour(self):
+        from ui.guided_tour import start_guided_tour
+        zh = self.language == 'zh'
+        steps = [
+            (
+                self.release_date,
+                '第一步：选定升级日期' if zh else 'Step 1: Choose release date',
+                '先确认本次发版日期，系统会自动推荐该日期前后需要参与升级的需求与 BUG。'
+                if zh else
+                'Pick the target release date to load candidate requirements and bugs.',
+            ),
+            (
+                self.tabs.tabBar(),
+                '第二步：勾选需求并核对 SQL' if zh else 'Step 2: Select items & review SQL',
+                '在「升级准备」勾选参与需求后，切到「SQL 整理」按系统核对并清洗脚本，不熟悉路径可在「系统配置」统一维护。'
+                if zh else
+                'Select requirements, then switch to SQL Processing to organize scripts per system.',
+            ),
+            (
+                getattr(self, 'release_export_btn', None) or self.tabs,
+                '第三步：一键生成发版 Excel' if zh else 'Step 3: Export release workbook',
+                '确认清单无误后即可按 23 列标准模板导出生产发版 Excel，无需手工对齐表头。'
+                if zh else
+                'Export the standardized 23-column release Excel workbook in one click.',
+            ),
+        ]
+        start_guided_tour(self, steps, module_title='发版联动' if zh else 'Release Link', language=self.language)
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if hasattr(self, 'progress'):
@@ -149,7 +181,7 @@ class SqlToolPanel(QWidget):
         tab = QWidget()
         layout = QVBoxLayout(tab)
         layout.setSpacing(SPACING_CARD)
-        layout.setContentsMargins(2, 4, 2, 2)
+        layout.setContentsMargins(4, 6, 4, 4)
 
         # 弱步骤条：选择日期 → 勾选事项 → 生成资料
         steps = QLabel('选择日期  →  勾选事项  →  生成资料')
@@ -168,7 +200,7 @@ class SqlToolPanel(QWidget):
         date_label.setObjectName('field-caption')
         size_caption(date_label)
         summary_layout.addWidget(date_label)
-        self.release_date = QDateEdit(QDate.currentDate())
+        self.release_date = UnifiedDateEdit(QDate.currentDate())
         self.release_date.setObjectName('release-date')
         self.release_date.setDisplayFormat('yyyy-MM-dd')
         size_date(self.release_date)
@@ -579,7 +611,7 @@ class SqlToolPanel(QWidget):
         tab = QWidget()
         layout = QVBoxLayout(tab)
         layout.setSpacing(SPACING_CARD)
-        layout.setContentsMargins(2, 4, 2, 2)
+        layout.setContentsMargins(4, 6, 4, 4)
 
         # 三段：输入 / 预览 / 导出（去掉外层重复标题）
         # —— 输入 ——
@@ -660,7 +692,7 @@ class SqlToolPanel(QWidget):
         self.date_label.setObjectName('field-caption')
         size_caption(self.date_label)
         first.addWidget(self.date_label)
-        self.date_edit = QDateEdit(QDate.currentDate())
+        self.date_edit = UnifiedDateEdit(QDate.currentDate())
         self.date_edit.setObjectName('release-date')
         self.date_edit.setDisplayFormat('yyyy-MM-dd')
         size_date(self.date_edit)
@@ -732,9 +764,9 @@ class SqlToolPanel(QWidget):
         self.processing_splitter.setStretchFactor(0, 0)
         self.processing_splitter.setStretchFactor(1, 1)
         from ui.splitter_prefs import install_splitter_prefs
-        install_splitter_prefs(self.processing_splitter, defaults=[320, 824],
-            defaults_for_extent=lambda extent: [320, max(420, extent - 320)],
-            min_sizes=[240, 420], page_id='release-sql', tab_id='context-editor',
+        install_splitter_prefs(self.processing_splitter, defaults=[350, 794],
+            defaults_for_extent=lambda extent: [350, max(420, extent - 350)],
+            min_sizes=[260, 420], page_id='release-sql', tab_id='context-editor-v2',
             accessible_name='SQL交付上下文与编辑预览分隔')
         self.processing_scroll = QScrollArea()
         self.processing_scroll.setWidgetResizable(True)
@@ -826,7 +858,10 @@ class SqlToolPanel(QWidget):
     def _create_config_tab(self):
         tab = QWidget()
         outer = QVBoxLayout(tab)
+        outer.setContentsMargins(4, 6, 4, 4)
+        outer.setSpacing(10)
         selector = QHBoxLayout()
+        selector.setSpacing(8)
         self.config_system_label = QLabel()
         self.system_label = self.config_system_label
         selector.addWidget(self.config_system_label)
@@ -838,8 +873,11 @@ class SqlToolPanel(QWidget):
         outer.addLayout(selector)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
         content = QWidget()
         layout = QVBoxLayout(content)
+        layout.setContentsMargins(2, 2, 8, 6)
+        layout.setSpacing(10)
 
         self.identity_group = QGroupBox()
         identity_form = QFormLayout(self.identity_group)
@@ -942,10 +980,10 @@ class SqlToolPanel(QWidget):
                 pane.setMinimumHeight(0)
             install_splitter_prefs(
                 self.processing_splitter,
-                defaults=[280, 520] if narrow else [320, 824],
-                defaults_for_extent=None if narrow else lambda extent: [320, max(420, extent - 320)],
-                min_sizes=[200, 420] if narrow else [240, 420],
-                page_id='release-sql', tab_id='context-editor', bucket=layout_bucket(mode),
+                defaults=[280, 520] if narrow else [350, 794],
+                defaults_for_extent=None if narrow else lambda extent: [350, max(420, extent - 350)],
+                min_sizes=[200, 420] if narrow else [260, 420],
+                page_id='release-sql', tab_id='context-editor-v2', bucket=layout_bucket(mode),
                 accessible_name='SQL交付上下文与编辑预览分隔',
             )
         # The scrollable SQL workspace keeps all original actions reachable.

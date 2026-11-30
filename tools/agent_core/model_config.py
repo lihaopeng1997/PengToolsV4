@@ -64,15 +64,18 @@ def normalize_capability(value: Any) -> AgentModelCapability:
 def effective_capability(value: Any) -> AgentModelCapability:
     """Return the request mode that is safe for the current implementation.
 
-    ``strict_json`` and ``native_tools`` are explicit tool-capable modes.  A
-    strict JSON host must additionally enable the shared adapter's complete
-    envelope parser; partial or free-form model text is never executable.
+    Unconfigured (``UNKNOWN``) profiles default to ``NATIVE_TOOLS`` with
+    automatic runtime fallback to the explicit ``<tool_call>`` text protocol
+    if a gateway rejects ``tools`` or emits markup in text.  Explicit
+    ``TEXT_ONLY`` / ``draft`` profiles remain strictly tool-free.
     """
 
     capability = normalize_capability(value)
-    if capability in (AgentModelCapability.NATIVE_TOOLS, AgentModelCapability.STRICT_JSON):
-        return capability
-    return AgentModelCapability.TEXT_ONLY
+    if capability is AgentModelCapability.TEXT_ONLY:
+        return AgentModelCapability.TEXT_ONLY
+    if capability is AgentModelCapability.STRICT_JSON:
+        return AgentModelCapability.STRICT_JSON
+    return AgentModelCapability.NATIVE_TOOLS
 
 
 def _default_max_tokens() -> int:

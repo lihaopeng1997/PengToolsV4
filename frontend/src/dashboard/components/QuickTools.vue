@@ -23,12 +23,13 @@ const displayTools = computed<DashboardToolItem[]>(() => {
       <small class="card-sub">QUICK ACCESS</small>
     </div>
 
-    <!-- 2 列网格，每卡 64px 高度；保留 .tool 供测试与运行态选择器识别 -->
+    <!-- 2 列网格，每卡带交错微入场与弹性悬停反馈 -->
     <div v-if="displayTools.length > 0" class="quick-grid">
       <button
-        v-for="tool in displayTools"
+        v-for="(tool, idx) in displayTools"
         :key="tool.i"
         class="quick-btn tool"
+        :style="{ '--stagger': `${idx * 35}ms` }"
         type="button"
         @click="emit('navigate', tool.i)"
       >
@@ -49,11 +50,14 @@ const displayTools = computed<DashboardToolItem[]>(() => {
 
 <style scoped>
 .quick-tools-card {
-  background: var(--surface);
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  background: rgba(253, 253, 255, 0.92);
   border: 1px solid var(--border);
-  border-radius: 16px;
-  padding: 20px;
-  box-shadow: 0 2px 8px var(--shadow-l1);
+  border-radius: 20px;
+  padding: 16px 18px 16px;
+  box-shadow: 0 4px 16px rgba(38, 36, 56, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.92);
   box-sizing: border-box;
 }
 
@@ -62,13 +66,13 @@ const displayTools = computed<DashboardToolItem[]>(() => {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
 }
 
 .card-title {
   font-size: 15px;
-  font-weight: 600;
-  color: var(--text);
+  font-weight: 700;
+  color: var(--text-strong);
   margin: 0;
 }
 
@@ -79,26 +83,40 @@ const displayTools = computed<DashboardToolItem[]>(() => {
 }
 
 .quick-grid {
+  flex: 1;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
+  gap: 10px;
+  align-content: stretch;
+}
+
+@keyframes quickCardIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 
 .quick-btn {
   min-width: 0;
   height: auto;
-  min-height: 76px;
+  min-height: 74px;
   display: flex;
   align-items: center;
   gap: 10px;
   padding: 10px 12px;
-  background: var(--surface-soft);
-  border: 1px solid var(--border);
-  border-radius: 10px;
+  background: rgba(246, 244, 252, 0.72);
+  border: 1px solid rgba(216, 211, 234, 0.75);
+  border-radius: 12px;
   text-align: left;
   cursor: pointer;
   box-sizing: border-box;
   will-change: transform;
+  animation: quickCardIn 280ms cubic-bezier(0.22, 1, 0.36, 1) var(--stagger, 0ms) both;
   transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms ease, background 180ms ease;
 }
 

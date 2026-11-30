@@ -5,368 +5,362 @@
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
 <title>PengToolsHub 使用说明</title>
 <style>
-  :root {
-    --bg: #F4F7F5;
-    --surface: #FFFFFF;
-    --text: #272B29;
-    --muted: #5C6560;
-    --primary: #668C78;
-    --primary-soft: #E4EFE8;
-    --border: #D5DDD8;
-    --warn: #B45309;
-    --danger: #B42318;
-    --code-bg: #EEF2F0;
-  }
-  * { box-sizing: border-box; }
   body {
     margin: 0;
-    padding: 0;
+    padding: 18px 22px 36px;
     font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif;
     font-size: 14px;
-    line-height: 1.65;
-    color: var(--text);
-    background: var(--bg);
+    line-height: 1.7;
+    color: #262438;
+    background-color: #FFFFFF;
   }
-  .wrap { max-width: 920px; margin: 0 auto; padding: 20px 22px 48px; }
-  header.hero {
-    background: linear-gradient(135deg, #668C78 0%, #4F735F 100%);
-    color: #fff;
-    border-radius: 14px;
-    padding: 22px 24px;
-    margin-bottom: 18px;
-  }
-  header.hero h1 { margin: 0 0 8px; font-size: 24px; font-weight: 700; }
-  header.hero p { margin: 0; opacity: 0.95; font-size: 13px; }
-  .meta { margin-top: 10px; font-size: 12px; opacity: 0.9; }
-  nav.toc {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 14px 18px;
-    margin-bottom: 20px;
-  }
-  nav.toc h2 { margin: 0 0 8px; font-size: 15px; color: var(--primary); }
-  nav.toc a { color: var(--primary); text-decoration: none; }
-  nav.toc a:hover { text-decoration: underline; }
-  nav.toc ol { margin: 0; padding-left: 22px; }
-  nav.toc li { margin: 4px 0; }
-  section {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 16px 18px 18px;
-    margin-bottom: 14px;
+  a {
+    color: #6C58D9;
+    text-decoration: none;
+    font-weight: 600;
   }
   h2 {
-    margin: 0 0 10px;
-    font-size: 18px;
-    color: var(--primary);
-    border-left: 4px solid var(--primary);
-    padding-left: 10px;
+    margin: 22px 0 8px;
+    padding-bottom: 5px;
+    font-size: 16px;
+    font-weight: 700;
+    color: #503DBE;
+    border-bottom: 2px solid #EEE9FF;
   }
-  h3 { margin: 14px 0 6px; font-size: 15px; }
-  p { margin: 8px 0; }
-  ul, ol { margin: 6px 0 10px; padding-left: 22px; }
-  li { margin: 3px 0; }
-  table {
+  h3 {
+    margin: 12px 0 4px;
+    font-size: 14px;
+    font-weight: 700;
+    color: #262438;
+  }
+  p {
+    margin: 5px 0 8px;
+    color: #3D3952;
+  }
+  ul, ol {
+    margin: 4px 0 10px;
+    padding-left: 22px;
+    color: #3D3952;
+  }
+  li {
+    margin: 4px 0;
+  }
+  table.grid {
     width: 100%;
     border-collapse: collapse;
-    margin: 10px 0 12px;
+    margin: 8px 0 12px;
     font-size: 13px;
   }
-  th, td {
-    border: 1px solid var(--border);
-    padding: 8px 10px;
+  table.grid th {
+    background-color: #F2EEFB;
+    color: #262438;
+    font-weight: 700;
+    border: 1px solid #DFD9F0;
+    padding: 7px 10px;
     text-align: left;
+  }
+  table.grid td {
+    background-color: #FFFFFF;
+    color: #3D3952;
+    border: 1px solid #DFD9F0;
+    padding: 7px 10px;
     vertical-align: top;
   }
-  th { background: var(--primary-soft); font-weight: 700; }
-  code, .path {
-    font-family: Consolas, "Courier New", monospace;
-    background: var(--code-bg);
-    padding: 1px 6px;
-    border-radius: 4px;
-    font-size: 12px;
+  table.hero {
+    width: 100%;
+    border-collapse: collapse;
+    margin-bottom: 14px;
   }
-  .tip, .warn, .danger {
-    border-radius: 10px;
-    padding: 10px 12px;
-    margin: 10px 0;
+  table.hero td {
+    background-color: #6C58D9;
+    color: #FFFFFF;
+    padding: 18px 20px;
+  }
+  table.toc {
+    width: 100%;
+    border-collapse: collapse;
+    margin-bottom: 14px;
+  }
+  table.toc td {
+    background-color: #F7F5FD;
+    border: 1px solid #E4DFF5;
+    padding: 12px 16px;
+  }
+  table.steps {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 8px 0 12px;
     font-size: 13px;
   }
-  .tip { background: var(--primary-soft); border: 1px solid var(--primary); }
-  .warn { background: #FEF3C7; border: 1px solid #F59E0B; color: #78350F; }
-  .danger { background: #FEE4E2; border: 1px solid #F97066; color: #7A271A; }
-  .kbd {
-    display: inline-block;
-    border: 1px solid var(--border);
-    border-bottom-width: 2px;
-    border-radius: 4px;
-    padding: 0 6px;
-    font-size: 12px;
-    background: #fff;
-    font-family: Consolas, monospace;
+  table.steps td {
+    background-color: #FAF9FE;
+    border: 1px solid #E6E0F5;
+    padding: 9px 12px;
+    color: #262438;
   }
-  footer {
-    text-align: center;
-    color: var(--muted);
+  table.callout-tip {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 10px 0;
+  }
+  table.callout-tip td {
+    background-color: #F5F2FD;
+    border: 1px solid #D8D0F2;
+    color: #262438;
+    padding: 9px 12px;
+    font-size: 13px;
+  }
+  table.callout-warn {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 10px 0;
+  }
+  table.callout-warn td {
+    background-color: #FEF7E6;
+    border: 1px solid #EBC06D;
+    color: #78440A;
+    padding: 9px 12px;
+    font-size: 13px;
+  }
+  table.callout-danger {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 10px 0;
+  }
+  table.callout-danger td {
+    background-color: #FEECEE;
+    border: 1px solid #F2A5AE;
+    color: #7A1E2B;
+    padding: 9px 12px;
+    font-size: 13px;
+  }
+  code {
+    font-family: Consolas, "Courier New", monospace;
+    background-color: #F2EEFB;
+    color: #503DBE;
+    padding: 1px 4px;
     font-size: 12px;
-    margin-top: 8px;
-    padding: 12px;
+  }
+  .kbd {
+    font-family: Consolas, monospace;
+    color: #503DBE;
+    font-weight: 700;
+  }
+  .step-tag {
+    font-weight: 700;
+    color: #503DBE;
+  }
+  .muted {
+    color: #615D73;
+    font-size: 12px;
   }
 </style>
 </head>
 <body>
-<div class="wrap">
 
-<header class="hero">
-  <h1>PengToolsHub 使用说明</h1>
-  <p>Windows 离线桌面工具台 · 需求 / 发版 / 日报 / 加解密 / 接口排查 / 格式工具</p>
-  <div class="meta">版本展示：V4 Private · 作者：Lihp · 数据仅存本机 · 无账号无云同步</div>
-</header>
+<table class="hero" cellspacing="0" cellpadding="0">
+  <tr>
+    <td>
+      <div style="font-size: 20px; font-weight: 700; margin-bottom: 4px;">PengToolsHub 操作手册与使用说明</div>
+      <div style="font-size: 13px; color: #EEE9FF;">每个模块都配有手把手操作步骤 · 内网离线研发与运维一站式桌面工作台</div>
+      <div style="font-size: 12px; color: #DFD8FF; margin-top: 6px;">版本：V4 Prism Calm · 作者：Lihp · 全本地离线运行 · 数据仅存本机 data/ 目录</div>
+    </td>
+  </tr>
+</table>
 
-<nav class="toc">
-  <h2>目录</h2>
-  <ol>
-    <li><a href="#s1">产品简介与安装</a></li>
-    <li><a href="#s2">界面总览</a></li>
-    <li><a href="#s3">首页工作台</a></li>
-    <li><a href="#s4">需求管理</a></li>
-    <li><a href="#s5">发版联动（升级准备）</a></li>
-    <li><a href="#s6">日报</a></li>
-    <li><a href="#s7">网关加解密</a></li>
-    <li><a href="#s8">接口排查（抓包 / 请求测试）</a></li>
-    <li><a href="#s9">格式工具与其它模块</a></li>
-    <li><a href="#s10">设置与悬浮栏</a></li>
-    <li><a href="#s11">数据目录与升级</a></li>
-    <li><a href="#s12">常见问题 FAQ</a></li>
-  </ol>
-</nav>
+<table class="toc" cellspacing="0" cellpadding="0">
+  <tr>
+    <td>
+      <div style="font-size: 14px; font-weight: 700; color: #503DBE; margin-bottom: 6px;">快速目录（点章节直达，顶部搜索框可按关键词跳转）</div>
+      <table width="100%" cellspacing="0" cellpadding="3" style="border:none;">
+        <tr>
+          <td width="33%" style="border:none; background-color:#F7F5FD;"><a href="#s1">1. 新手 3 分钟上手 & 界面减负</a></td>
+          <td width="33%" style="border:none; background-color:#F7F5FD;"><a href="#s2">2. 模块总览与快捷键</a></td>
+          <td width="34%" style="border:none; background-color:#F7F5FD;"><a href="#s3">3. 首页工作台操作步骤</a></td>
+        </tr>
+        <tr>
+          <td style="border:none; background-color:#F7F5FD;"><a href="#s4">4. 数据中心（多库查数步骤）</a></td>
+          <td style="border:none; background-color:#F7F5FD;"><a href="#s5">5. 智能助手（模型配置与对话）</a></td>
+          <td style="border:none; background-color:#F7F5FD;"><a href="#s6">6. 需求管理与发版联动步骤</a></td>
+        </tr>
+        <tr>
+          <td style="border:none; background-color:#F7F5FD;"><a href="#s7">7. 日志排查与 AI 排查步骤</a></td>
+          <td style="border:none; background-color:#F7F5FD;"><a href="#s8">8. 命令库与终端 / AI 联动步骤</a></td>
+          <td style="border:none; background-color:#F7F5FD;"><a href="#s9">9. 接口排查抓包与重放步骤</a></td>
+        </tr>
+        <tr>
+          <td style="border:none; background-color:#F7F5FD;"><a href="#s10">10. 格式工具（含图片/PDF 转 Base64）</a></td>
+          <td style="border:none; background-color:#F7F5FD;"><a href="#s11">11. 测试数据、日报与设置</a></td>
+          <td style="border:none; background-color:#F7F5FD;"><a href="#s12">12. 数据目录、升级与 FAQ</a></td>
+        </tr>
+      </table>
+    </td>
+  </tr>
+</table>
 
-<section id="s1">
-  <h2>1. 产品简介与安装</h2>
-  <p><strong>PengToolsHub</strong> 是面向内网办公的 <strong>离线</strong> Windows 工具集合，把日常开发、运维、需求归档、SQL 发版、接口排查、加解密等流程收敛到一个本地窗口里。</p>
-  <h3>1.1 能做什么</h3>
-  <ul>
-    <li>管理需求 / BUG、SVN 工作副本与文件库</li>
-    <li>整理 SQL、生成发版 Excel</li>
-    <li>写日报、（彩蛋解锁后）管理自我学习资料</li>
-    <li>网关 SM2+SM4 加解密、JSON/XML 格式化</li>
-    <li>本机 HTTP/HTTPS 抓包、按环境做请求测试</li>
-  </ul>
-  <h3>1.2 安装与启动</h3>
-  <ol>
-    <li>解压安装包 <code>PengToolsHub_Offline_Setup.zip</code></li>
-    <li>运行目录中的 <code>PengToolsHub.exe</code>（或运行 <code>setup.cmd</code>）</li>
-    <li>首次运行会在 <strong>EXE 同级</strong> 自动创建 <code>data/</code> 目录存放配置与业务数据</li>
-  </ol>
-  <div class="tip"><strong>提示：</strong>程序支持单实例。重复启动会激活已打开的窗口，不会开第二套托盘/后台服务。</div>
-</section>
+<h2 id="s1">1. 新手 3 分钟上手与界面减负</h2>
+<p><strong>PengToolsHub</strong> 把数据库查数、需求与发版、SSH 日志排查、接口抓包、格式转换、测试数据与内网大模型整合到一个纯本地桌面窗口。第一次打开不用背功能，照着下面 4 步就能立刻顺手：</p>
+<table class="steps" cellspacing="0" cellpadding="0">
+  <tr><td>
+    <div><span class="step-tag">第 1 步 · 精简菜单：</span>左侧导航顶部默认在 <code>精简</code> 模式，低频分组自动折叠；想看全部分组点 <code>全部</code>，或直接点任意分组标题展开（<strong>不隐藏任何功能</strong>）。</div>
+    <div><span class="step-tag">第 2 步 · 置顶常用：</span>鼠标移到左侧你每天要用的模块上，点右侧出现的小星星 <code>☆</code>，它会立刻固定到最上方的「常用置顶」。</div>
+    <div><span class="step-tag">第 3 步 · 首页切简洁：</span>首页主卡右上角点 <code>简洁</code> 只留搜索、常用工具和项目进度；需要看上线日历与统计再点回 <code>完整</code>。</div>
+    <div><span class="step-tag">第 4 步 · 不会就点引导：</span>所有核心页面右上角/顶栏都有 <code>引导</code> 按钮，点一下就会亮起聚光灯，按「下一步 → 下一步」手把手带你认一遍按钮。</div>
+  </td></tr>
+</table>
 
-<section id="s2">
-  <h2>2. 界面总览</h2>
-  <h3>2.1 左侧导航</h3>
-  <table>
-    <tr><th>分组</th><th>模块</th><th>说明</th></tr>
-    <tr><td>工作台</td><td>首页</td><td>最近需求、待升级事项、快捷入口</td></tr>
-    <tr><td rowspan="4">交付管理</td><td>需求管理</td><td>需求树、文件库、SVN、联动</td></tr>
-    <tr><td>发版联动</td><td>升级准备 / SQL / 系统配置</td></tr>
-    <tr><td>接口文档更新</td><td>SQL 驱动 DOCX 更新</td></tr>
-    <tr><td>日报</td><td>按日填写完成与计划</td></tr>
-    <tr><td rowspan="6">开发工具</td><td>加解密</td><td>网关报文解密</td></tr>
-    <tr><td>接口排查</td><td>抓包、明细导出、请求测试</td></tr>
-    <tr><td>格式工具</td><td>JSON / XML / SQL / 文本辅助</td></tr>
-    <tr><td>证件类型</td><td>测试用证件号等</td></tr>
-    <tr><td>车辆 VIN</td><td>测试 VIN</td></tr>
-    <tr><td>运维助手</td><td>命令查询与复制（不自动执行破坏性操作）</td></tr>
-    <tr><td>个人</td><td>自我学习</td><td>需彩蛋解锁后显示</td></tr>
-  </table>
-  <h3>2.2 左下角</h3>
-  <ul>
-    <li><strong>设置</strong>：主题、字体、语言、悬浮栏、关闭行为等</li>
-    <li><strong>用户菜单（LH）</strong>：语言、悬浮栏、关于、使用说明、退出</li>
-  </ul>
-  <h3>2.3 悬浮栏</h3>
-  <p>快捷键 <span class="kbd">Ctrl</span> + <span class="kbd">Shift</span> + <span class="kbd">P</span> 打开/收起桌面悬浮入口，可在设置中编辑快捷模块。</p>
-</section>
+<h2 id="s2">2. 模块总览与快捷键</h2>
+<table class="grid" cellspacing="0" cellpadding="0">
+  <tr><th width="16%">分组</th><th width="20%">模块</th><th>核心用途</th></tr>
+  <tr><td>工作台</td><td>首页</td><td>全局搜索、常用工具直达、项目进度看板与上线日历</td></tr>
+  <tr><td>数据中心</td><td>数据中心</td><td>Oracle / MySQL / OceanBase / 达梦 / Redis / MongoDB 多标签独立查数工作区</td></tr>
+  <tr><td rowspan="2">智能助手</td><td>模型聊天</td><td>连接内网大模型多轮对话、贴图/文件分析与连通验证</td></tr>
+  <tr><td>Agent 工作台</td><td>绑定本地项目目录执行复杂代理任务</td></tr>
+  <tr><td rowspan="4">交付管理</td><td>需求管理</td><td>需求/BUG 台账、进度节点、SVN 文件库、测试点与 SQL 联动</td></tr>
+  <tr><td>发版联动</td><td>勾选需求、按系统整理 SQL、一键生成 23 列标准发版 Excel</td></tr>
+  <tr><td>接口文档更新</td><td>根据建表/改表 SQL 批量更新本地 Word 接口文档</td></tr>
+  <tr><td>日报</td><td>按月归档每日进展，支持带入昨日计划、贴图与需求联动</td></tr>
+  <tr><td rowspan="2">运维工作台</td><td>日志排查</td><td>单机多标签 SSH 终端、远端目录、多机并行截取与「AI 日志与系统排查」</td></tr>
+  <tr><td>命令库</td><td>119 条 Linux / Java JVM 排查模板 + AI 生成/解释 + 一键送到日志排查终端</td></tr>
+  <tr><td rowspan="3">开发工具</td><td>接口排查</td><td>本机 HTTP/HTTPS 抓包、筛选导出与 Postman 风格请求测试</td></tr>
+  <tr><td>格式工具</td><td>JSON（2 万节点快搜）/ XML / SQL / 文本辅助 / 图片与 PDF 转 Base64</td></tr>
+  <tr><td>测试数据</td><td>个人证件、单位信用代码、车辆 VIN 三合一全宽模拟生成</td></tr>
+  <tr><td>个人效率</td><td>自我学习</td><td>本地 Word / Excel / 文本知识库与后台异步导入</td></tr>
+</table>
 
-<section id="s3">
-  <h2>3. 首页工作台</h2>
-  <ul>
-    <li><strong>最近需求</strong>：按更新时间展示最近几条，点击跳转需求管理并定位。</li>
-    <li><strong>待升级事项</strong>：只列出<strong>已填写上线日期</strong>且<strong>日期 ≥ 今天</strong>、尚未实际上线、状态非「已上线/关闭/取消/暂停」的需求。</li>
-    <li><strong>今天上线</strong>的需求会高亮显示，并优先排在前面。</li>
-    <li><strong>常用工具</strong>：一键跳转加解密、证件、文档、VIN、运维等。</li>
-  </ul>
-</section>
+<table class="grid" cellspacing="0" cellpadding="0">
+  <tr><th width="28%">快捷键</th><th>作用</th></tr>
+  <tr><td><span class="kbd">Ctrl + K</span></td><td>聚焦顶部全局功能搜索，输入模块名回车秒跳</td></tr>
+  <tr><td><span class="kbd">Ctrl + Shift + P</span></td><td>呼出 / 隐藏桌面悬浮快捷栏</td></tr>
+  <tr><td><span class="kbd">/</span>（在首页）</td><td>直接聚焦首页搜索框，搜需求、工具或快捷命令</td></tr>
+  <tr><td><span class="kbd">← / → / Esc</span></td><td>在「引导」交互式高亮向导中切上一步、下一步或退出</td></tr>
+</table>
 
-<section id="s4">
-  <h2>4. 需求管理</h2>
-  <h3>4.1 左侧需求树</h3>
-  <ul>
-    <li>按月份/类型组织需求与 BUG</li>
-    <li>支持搜索（含拼音）、筛选系统/类型/状态</li>
-    <li>批量选择与删除（删除有二次确认，默认焦点在「取消」）</li>
-  </ul>
-  <h3>4.2 右侧摘要与页签</h3>
-  <ul>
-    <li>上方摘要：标题、系统、状态、计划上线日、标志芯片等</li>
-    <li><strong>文件库</strong>：名称 / 类型 / 时间 / 大小 / 路径；仅名称列带图标；可拖列宽、横向滚动、拖入本地文件到工作副本</li>
-    <li>SQL / 发版联动入口、发布与联动（写入日报、准备升级、接口文档等）</li>
-  </ul>
-  <h3>4.3 SVN 相关</h3>
-  <ul>
-    <li>检出、更新、提交、锁定/解锁等依赖本机已安装的 SVN 命令行</li>
-    <li>认证使用本机缓存，软件<strong>不保存密码</strong></li>
-    <li>内网 SVN 需在你本机环境验证</li>
-  </ul>
-  <div class="warn"><strong>注意：</strong>破坏性操作（删除、提交等）均有确认框；请确认后再执行。</div>
-</section>
+<h2 id="s3">3. 首页工作台操作步骤</h2>
+<table class="steps" cellspacing="0" cellpadding="0">
+  <tr><td>
+    <div><span class="step-tag">步骤 1：</span>按 <span class="kbd">/</span> 或点顶部搜索框，输入需求标题、工具名或「新建需求」「写日报」，回车直达。</div>
+    <div><span class="step-tag">步骤 2：</span>在「项目进度」右上角可切 <code>列表 / 看板</code>；看板模式下按住卡片拖到下一阶段列即可更新状态。</div>
+    <div><span class="step-tag">步骤 3：</span>点击「新建需求」可在当前页右侧抽屉快速录入，无需来回切页；点击问候语旁的昵称可直接改称呼。</div>
+  </td></tr>
+</table>
 
-<section id="s5">
-  <h2>5. 发版联动（升级准备）</h2>
-  <ol>
-    <li>确认/选择升级日期</li>
-    <li>推荐或勾选参与发版的需求 / BUG</li>
-    <li>按多系统分别整理 SQL</li>
-    <li>生成发版 Excel（基于内置模板，23 列表头固定）</li>
-  </ol>
-  <p>开发分支 SVN 地址可以为空，不会阻塞生成。验证用 SQL 不会进入 SVN 提交目录逻辑。</p>
-</section>
+<h2 id="s4">4. 数据中心（多库查数操作步骤）</h2>
+<table class="steps" cellspacing="0" cellpadding="0">
+  <tr><td>
+    <div><span class="step-tag">步骤 1 · 新建连接：</span>点击左侧目录的 <code>新建连接</code>，选好数据库类型（Oracle / MySQL / OceanBase / 达梦 / Redis / MongoDB），填主机、端口、账号与库名（需要跳板机时在弹窗里配 SSH 隧道 / TLS）。</div>
+    <div><span class="step-tag">步骤 2 · 双击打开工作区：</span>在左侧连接树中<strong>双击</strong>目标连接，右侧会新开一个独立标签页；每个标签固定绑定自己的连接 ID，切换标签绝不串库。</div>
+    <div><span class="step-tag">步骤 3 · 显式连接与查数：</span>工作区默认不自动连库。先点「测试/连接」，再浏览库表、执行只读 SQL 或按前缀浏览 Redis Key / Mongo 集合。</div>
+  </td></tr>
+</table>
 
-<section id="s6">
-  <h2>6. 日报</h2>
-  <ul>
-    <li>左侧历史日期列表，右侧编辑：今日完成 / 问题与风险 / 明日计划 / 备注</li>
-    <li><strong>未点保存就切换日期</strong>：内容会作为草稿保留，列表可能显示「未保存」</li>
-    <li><strong>复制为今日</strong>：把当前正在看的内容一键写成「今天」的草稿，确认后请点「保存日报」</li>
-    <li>从需求「写入日报」会追加模板段落，不覆盖你已写内容</li>
-    <li>提醒时间在「设置」中配置</li>
-  </ul>
-</section>
+<h2 id="s5">5. 智能助手（模型配置与对话操作步骤）</h2>
+<table class="steps" cellspacing="0" cellpadding="0">
+  <tr><td>
+    <div><span class="step-tag">步骤 1 · 添加内网模型：</span>进入左侧底部 <code>设置 → 模型服务</code>，填写内网大模型接口地址（支持 OpenAI 兼容与 Anthropic 兼容）、API Key 和模型名，点「测试连通」并勾选启用保存。</div>
+    <div><span class="step-tag">步骤 2 · 开始对话：</span>打开 <code>智能助手 → 模型聊天</code>，顶部选好已启用的模型，输入问题按 <code>Enter</code> 发送（<code>Shift+Enter</code> 换行），支持附带代码/文本/图片附件。</div>
+    <div><span class="step-tag">步骤 3 · 检索历史：</span>左侧会话列表支持实时防抖搜索、右键重命名或删除；模型思考过程仅内存展示，不污染历史记录。</div>
+  </td></tr>
+</table>
 
-<section id="s7">
-  <h2>7. 网关加解密</h2>
-  <ul>
-    <li>用于网关 SM2 + SM4 类报文解密与查看</li>
-    <li>从接口排查「送入加解密」时可自动带入报文与 Key（能识别时）</li>
-    <li><strong>密钥 / 明文 / 报文默认不落盘、不写日志</strong></li>
-  </ul>
-</section>
+<h2 id="s6">6. 需求管理与发版联动操作步骤</h2>
+<h3>6.1 需求管理</h3>
+<table class="steps" cellspacing="0" cellpadding="0">
+  <tr><td>
+    <div><span class="step-tag">步骤 1 · 录入或导入：</span>点顶栏紫色 <code>新建需求</code> 手工登记；若已有本地目录或 SVN 地址，点旁边 <code>更多 ▾</code> 选择「通过 SVN 路径导入」或「通过需求目录导入」。</div>
+    <div><span class="step-tag">步骤 2 · 快速查找：</span>顶部搜索框输入<strong>中文</strong>按原文精准匹配，输入<strong>字母/编号</strong>走拼音与首字母匹配，右侧可叠加月份、系统、类型筛选。</div>
+    <div><span class="step-tag">步骤 3 · 推进与文件管理：</span>选中左侧需求后，点右侧上方进度节点即可改阶段；在「文件库」直接拖入文件、更新或提交 SVN；在「测试点」「SQL / 联动」记录明细。</div>
+    <div><span class="step-tag">步骤 4 · 写日报与提签：</span>点 <code>写日报</code> 把当前需求进展自动带进今日日报；发版前点顶栏 <code>更多 ▾ → 一键提签</code> 或详情 <code>更多 ▾ → 准备本次升级</code>。</div>
+  </td></tr>
+</table>
+<h3>6.2 发版联动与接口文档更新</h3>
+<table class="steps" cellspacing="0" cellpadding="0">
+  <tr><td>
+    <div><span class="step-tag">发版联动：</span>① 选定「升级日期」→ ② 勾选参与发版的需求/BUG → ③ 切到「SQL 整理」按系统核对去重 → ④ 一键生成 23 列标准发版 Excel。</div>
+    <div><span class="step-tag">接口文档更新：</span>① 选择接口文档所在目录并在左侧点选模板 DOCX → ② 在右侧粘贴或从需求带入变更 SQL → ③ 点右上角主按钮生成新的本地 Word 稿（不覆盖原模板）。</div>
+  </td></tr>
+</table>
 
-<section id="s8">
-  <h2>8. 接口排查（Private）</h2>
-  <h3>8.1 开始抓包会做什么</h3>
-  <ol>
-    <li>在本机 <code>127.0.0.1:端口</code> 启动 MITM 代理</li>
-    <li><strong>临时修改 Windows 系统代理</strong>指向该地址（便于 Chrome/Edge 等走代理）</li>
-    <li>状态栏提示抓包中；请用浏览器访问业务页（必要时<strong>完全退出并重启浏览器</strong>）</li>
-  </ol>
-  <div class="danger">
-    <strong>重要：</strong>抓包会改系统代理。请务必用「停止抓包」或正常退出软件，代理会自动恢复。
-    若任务管理器强杀进程，可能导致代理残留，其它接口会「不好使」。
-  </div>
-  <h3>8.2 停止 / 恢复代理</h3>
-  <ul>
-    <li><strong>停止抓包</strong>：恢复系统代理，会话列表默认保留（不清空）</li>
-    <li><strong>清空</strong>：才清空内存中的抓包记录</li>
-    <li><strong>恢复系统代理</strong>按钮：异常后一键修复</li>
-    <li>软件<strong>启动时</strong>也会自动检测并清理残留的本机抓包代理</li>
-  </ul>
-  <h3>8.3 列表与详情</h3>
-  <ul>
-    <li>列表：# / 结果 / 协议 / 方法 / 主机 / URL / Body / 类型 / 耗时 等（可列设置）</li>
-    <li>详情：概览 / 请求 / 响应 / <strong>请求测试</strong></li>
-    <li>可复制、送格式工具、送入加解密（尽量带 Key）</li>
-  </ul>
-  <h3>8.4 请求测试（Postman 风格）</h3>
-  <ol>
-    <li>维护<strong>环境</strong>：Base 形如 <code>http://host:port</code>（可保存多个）</li>
-    <li>从会话填充：自动用当前环境替换抓包 URL 的 host，保留 path/query</li>
-    <li>编辑 Method / Headers / Params / Body 后点「发送」</li>
-    <li>Body 优先使用能解密的明文；解不了则用原报文</li>
-  </ol>
-  <h3>8.5 导出 / 导入明细</h3>
-  <ul>
-    <li>导出格式：<code>pengtools_iface_session_v1</code>（JSON）</li>
-    <li>内容含 URL、请求/响应（优先解密明文）等</li>
-    <li>可再「导入明细」或把 JSON 拖入请求测试页自动填充</li>
-  </ul>
-  <div class="tip"><strong>安全：</strong>抓到的请求/响应/Cookie/Token 只在内存；配置里只存端口、环境地址、证书指纹等，不写报文正文。</div>
-</section>
+<h2 id="s7">7. 日志排查与 AI 日志排查操作步骤</h2>
+<h3>7.1 人工排查（单机 SSH / 多机截取）</h3>
+<table class="steps" cellspacing="0" cellpadding="0">
+  <tr><td>
+    <div><span class="step-tag">步骤 1 · 配服务器：</span>点左侧「服务器与日志」卡片的 <code>管理</code>，添加主机 IP、端口、账号密码/密钥以及各服务的日志路径。</div>
+    <div><span class="step-tag">步骤 2 · 连终端（单机）：</span>下拉选中主机后，点顶栏紫色 <code>连接本会话</code> 打开交互终端；下方可选择服务一键看尾部、预览日志、关键字截取或浏览远端目录。</div>
+    <div><span class="step-tag">步骤 3 · 并行查多机：</span>切到左侧 <code>多机截取</code> 分段，勾选多台主机与服务，输入关键字（支持逗号多词），点击导出即并行流式拉回本地（不在服务器写临时文件）。</div>
+  </td></tr>
+</table>
+<h3>7.2 AI 日志与系统排查</h3>
+<table class="steps" cellspacing="0" cellpadding="0">
+  <tr><td>
+    <div><span class="step-tag">步骤 1 · 选排查方式：</span>切到顶部 <code>AI 日志与系统排查</code> 标签，选择「历史日志分析」「Linux 实时监控」或「仅实时日志」。</div>
+    <div><span class="step-tag">步骤 2 · 选目标并采集：</span>点左上角 <code>展开设置</code> 选择本地文件（或多机截取刚导出的日志）或远端服务器与路径，点右侧 <code>读取文件 / 开始监控</code>。</div>
+    <div><span class="step-tag">步骤 3 · 让 AI 定根因：</span>左侧「异常事件」表出现聚合异常后，在右侧选择内网模型并勾选「确认使用所选内网模型」，点 <code>分析所选</code> 或直接在下方提问，也可点 <code>报告</code> 让 AI 整理故障草稿。</div>
+  </td></tr>
+</table>
 
-<section id="s9">
-  <h2>9. 格式工具与其它模块</h2>
-  <h3>9.1 格式工具</h3>
-  <p>JSON / XML / SQL / Base64 / URL / 时间戳 / Java 堆栈等离线处理，无网络请求。</p>
-  <h3>9.2 接口文档更新</h3>
-  <p>根据 SQL 与模板更新接口 Word 文档（依赖本机模板匹配规则）。</p>
-  <h3>9.3 证件 / VIN / 运维</h3>
-  <ul>
-    <li>证件类型、车辆 VIN：生成/校验测试数据</li>
-    <li>运维助手：搜索命令与说明；<strong>不会自动执行破坏性命令</strong></li>
-  </ul>
-  <h3>9.4 自我学习（彩蛋）</h3>
-  <p>默认隐藏。通过约定入口解锁后显示；解锁状态保存在本机 <code>data/settings.json</code>，升级换 EXE 一般仍保留。</p>
-</section>
+<h2 id="s8">8. 命令库与 AI / 日志排查联动操作步骤</h2>
+<table class="steps" cellspacing="0" cellpadding="0">
+  <tr><td>
+    <div><span class="step-tag">步骤 1 · 找命令与填空：</span>在左侧搜场景（如 <code>死锁</code>、<code>幽灵文件</code>、<code>HTTP 耗时</code>、<code>报错峰值</code>）或切到 <code>Java / JVM 排查</code> 等 11 个分类，在参数栏改一下 PID、端口或日志路径，预览区自动生成带安全转义的命令。</div>
+    <div><span class="step-tag">步骤 2 · 用 AI 定制或解释：</span>找不到现成模板时，在右侧「AI 命令助手」输入白话需求点 <code>AI 生成命令</code>；看不懂某条复杂命令就点 <code>AI 解释当前命令</code>。</div>
+    <div><span class="step-tag">步骤 3 · 一键联动执行：</span>点右下角 <code>送到日志排查终端</code> 会自动跳到 SSH 终端并把命令填进输入框（<strong>绝不自动执行</strong>，核对主机无误后按回车运行）；或点 <code>AI 日志排查</code> 带入上下文继续分析。</div>
+  </td></tr>
+</table>
+<table class="callout-warn" cellspacing="0" cellpadding="0">
+  <tr><td><strong>安全红线：</strong>命令库禁止收录和生成 <code>rm</code> / <code>rmdir</code> / <code>unlink</code> / <code>shred</code> / <code>find -delete</code> 等删除指令；修改系统状态的高风险命令在复制和发送到终端前均强制二次确认。</td></tr>
+</table>
 
-<section id="s10">
-  <h2>10. 设置与关于</h2>
-  <ul>
-    <li>主题（含夜间）、字体、语言</li>
-    <li>悬浮栏透明度、置顶、快捷入口编辑</li>
-    <li>关闭行为：询问 / 托盘 / 退出</li>
-    <li>日报提醒时间</li>
-    <li>左下角菜单：关于、使用说明、退出软件</li>
-  </ul>
-</section>
+<h2 id="s9">9. 接口排查（抓包与请求测试操作步骤）</h2>
+<table class="steps" cellspacing="0" cellpadding="0">
+  <tr><td>
+    <div><span class="step-tag">步骤 1 · 开启监听：</span>点击右上角紫色 <code>开始监听</code> 启动本机 <code>127.0.0.1</code> 代理；首次抓 HTTPS 明文请先点顶栏 <code>更多 ▾ → 安装 HTTPS 抓包证书</code>（随时可一键移除）。</div>
+    <div><span class="step-tag">步骤 2 · 重开浏览器抓包：</span><strong>完全退出并重新打开</strong> Chrome / Edge 访问目标业务页面，请求会实时流进左侧列表，可用状态、慢请求、JSON/XML 标签快速过滤。</div>
+    <div><span class="step-tag">步骤 3 · 查报文与重放：</span>选中左侧任意请求，右侧查看概览/请求/响应，可一键 <code>送格式工具</code> 美化，或切到 <code>请求测试</code> 按保存的环境地址改参重发。</div>
+    <div><span class="step-tag">步骤 4 · 停止恢复代理：</span>排查完点右上角 <code>停止监听</code> 即自动恢复 Windows 系统代理（会话记录保留不清空）。</div>
+  </td></tr>
+</table>
+<table class="callout-danger" cellspacing="0" cellpadding="0">
+  <tr><td><strong>异常断网急救：</strong>若因任务管理器强杀进程导致网页打不开，点接口排查顶栏 <code>更多 ▾ → 恢复系统代理</code>，或重启一次软件即可自动清理残留代理。</td></tr>
+</table>
 
-<section id="s11">
-  <h2>11. 数据目录与升级</h2>
-  <table>
-    <tr><th>场景</th><th>数据位置</th></tr>
-    <tr><td>开发运行</td><td>源码旁 <code>PengToolsV4/data/</code></td></tr>
-    <tr><td>安装包运行</td><td><code>&lt;PengToolsHub.exe 同级&gt;/data/</code></td></tr>
-  </table>
-  <ul>
-    <li>常见文件：<code>settings.json</code>、<code>requirements.json</code>、<code>daily_reports.json</code>、<code>interface_debug.json</code> 等</li>
-    <li><strong>升级</strong> = 替换 EXE 等程序文件；<strong>不要删除</strong>安装目录下的 <code>data</code></li>
-    <li>安装包不会携带你的业务 data</li>
-  </ul>
-</section>
+<h2 id="s10">10. 格式工具（含图片 / PDF 转 Base64 操作步骤）</h2>
+<h3>10.1 图片 / PDF ↔ Base64（双向互转）</h3>
+<table class="steps" cellspacing="0" cellpadding="0">
+  <tr><td>
+    <div><span class="step-tag">转成 Base64：</span>打开 <code>格式工具 → 图片 / PDF 转 Base64</code>，支持 ① 点 <code>选择图片 / PDF</code>、② 把文件直接<strong>拖进左侧虚线框</strong>、或 ③ 截图/复制文件后点 <code>粘贴剪贴板图片</code>；顶部可切换纯 Base64 / Data URI / HTML / CSS 与 76 列换行，右侧点 <code>复制 Base64</code> 或 <code>导出 .txt</code>（大 PDF 自动截断界面预览防卡顿，复制和导出始终为完整内容）。</div>
+    <div><span class="step-tag">Base64 还原文件：</span>把已有 Base64（支持纯串、Data URI、带引号或 <code>src="..."</code>）粘贴到右侧编辑框，点顶部 <code>Base64 还原预览</code>，左侧立即展示图片缩略图或 PDF 信息，再点左侧顶栏 <code>保存还原文件…</code> 另存回本机。</div>
+  </td></tr>
+</table>
+<h3>10.2 JSON / XML / SQL / 文本辅助</h3>
+<p>顶部直接切换对应页签：JSON 支持 2 万节点快速搜索与树/文联动定位，XML/SQL 离线美化压缩，文本辅助涵盖 URL、Unicode、时间戳与 Java 堆栈提取，全程不落盘。</p>
 
-<section id="s12">
-  <h2>12. 常见问题 FAQ</h2>
-  <h3>Q1：抓包后列表是空的？</h3>
-  <ul>
-    <li>确认已点「开始抓包」且状态为抓包中</li>
-    <li>完全退出浏览器再打开，再访问业务页</li>
-    <li>HTTPS 需信任本机抓包证书（软件会尽量静默准备）</li>
-    <li>检查筛选条件是否过滤掉了静态资源/全部请求</li>
-  </ul>
-  <h3>Q2：抓包后网页/其它接口都不好使？</h3>
-  <ul>
-    <li>点「停止抓包」或「恢复系统代理」</li>
-    <li>或重启一次 PengToolsHub（启动会自动清理残留代理）</li>
-    <li>仍不行：Windows 设置 → 网络和 Internet → 代理 → 关闭「使用代理服务器」</li>
-  </ul>
-  <h3>Q3：请求测试发不出去？</h3>
-  <ul>
-    <li>检查环境 Base 是否为 <code>http(s)://host:port</code> 且不带业务 path</li>
-    <li>目标服务是否可达（本机/内网）</li>
-    <li>HTTPS 内网自签证书：工具侧已尽量放宽校验，仍失败请看响应区错误信息</li>
-  </ul>
-  <h3>Q4：日报写了但刷新没了？</h3>
-  <p>请点「保存日报」。未保存内容在切换日期时会暂存草稿，但退出进程后只有已保存的 JSON 会保留。</p>
-  <h3>Q5：发版 Excel 列不对？</h3>
-  <p>请使用软件内置模板生成，勿手工改 23 列表头顺序。</p>
-</section>
+<h2 id="s11">11. 测试数据、日报与设置操作步骤</h2>
+<ul>
+  <li><strong>测试数据（证件 + 车辆三合一）</strong>：① 打开 <code>开发工具 → 测试数据</code> → ② 顶部选「个人证件」「单位证件」或「车辆 VIN」→ ③ 选全随机或指定条件后点 <code>生成</code> → ④ 双击单格复制，或底部一键复制全部 / 导出 CSV。</li>
+  <li><strong>日报</strong>：① 左侧选今天或历史日期 → ② 点 <code>带入昨日计划</code> 或直接填写 4 个分区（支持粘贴/拖入图片）→ ③ 点 <code>保存日报</code> 落盘。</li>
+  <li><strong>设置</strong>：① 左侧按 6 大分类切换（外观 / 悬浮工具栏 / 提醒与关闭 / 安全与安测 / 数据库客户端 / 模型服务）→ ② 修改后点右下角 <code>应用并保存偏好</code> 生效。</li>
+</ul>
 
-<footer>
-  PengToolsHub · 作者 Lihp · 离线也能起飞<br/>
-  本说明随软件内置，无需联网。
-</footer>
+<h2 id="s12">12. 数据目录、升级与常见问题 FAQ</h2>
+<table class="grid" cellspacing="0" cellpadding="0">
+  <tr><th width="28%">运行方式</th><th>本机数据目录</th></tr>
+  <tr><td>源码开发运行</td><td>项目目录下 <code>data/</code></td></tr>
+  <tr><td>打包版运行</td><td><code>&lt;PengToolsHub.exe 同级&gt;/data/</code></td></tr>
+</table>
+<p><strong>无损升级：</strong>替换程序文件即可，<strong>切勿删除同级 <code>data/</code> 目录</strong>，所有连接、需求台账、服务器与日报都会完整保留。</p>
 
-</div>
+<h3>Q1：之前单独的「车辆 VIN」和「加解密」去哪了？</h3>
+<p>「车辆 VIN」已合并到 <code>开发工具 → 测试数据</code> 第 3 个页签；「加解密」因业务逻辑变更已下线隐藏，同时提升了启动速度、降低了内存占用。</p>
+<h3>Q2：抓包后列表是空的或网页连不上网？</h3>
+<p>列表为空请确认已点「开始监听」并<strong>完全退出重开浏览器</strong>（HTTPS 需在「更多 ▾」装证书）；网页连不上网点「更多 ▾ → 恢复系统代理」或重启一次软件即可恢复。</p>
+<h3>Q3：需求搜索中文和拼音怎么用？</h3>
+<p>输入中文按中文原文精准匹配（不再误匹配无关拼音首字母）；输入英文字母或首字母（如 <code>cxcb</code>、<code>zizhu</code>）自动走拼音检索。</p>
+<h3>Q4：图片 / PDF 转 Base64 有大小限制吗？</h3>
+<p>单文件上限 25 MB；超过 1 MB 自动后台线程编码，超过 12 万字符自动截断编辑框显示防止界面卡顿，点「复制 Base64」和「导出 .txt」都会完整输出。</p>
+
+<hr style="border:none; border-top:1px solid #DFD9F0; margin: 22px 0 10px;"/>
+<p class="muted" align="center">PengToolsHub V4 · 作者 Lihp · Prism Calm 离线工作台 · 本说明随软件内置无需联网</p>
+
 </body>
 </html>

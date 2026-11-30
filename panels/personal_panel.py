@@ -3,27 +3,30 @@ import datetime
 import copy
 import os
 
-from PyQt6.QtCore import QDate, QModelIndex, QStringListModel, QTime, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QBrush, QColor
+from PyQt6.QtCore import QDate, QModelIndex, QStringListModel, QThread, QTime, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QBrush, QColor, QCursor
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QCompleter, QDateEdit, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMenu, QPlainTextEdit, QPushButton,
-    QInputDialog, QLineEdit, QHeaderView,
+    QInputDialog, QHeaderView, QToolTip,
     QScrollArea, QSizePolicy, QSplitter, QStackedWidget, QTabBar, QTableView, QTableWidget, QTableWidgetItem, QTextEdit,
     QTimeEdit, QVBoxLayout, QWidget,
 )
 
 from tools.daily_reports import (
-    REPORT_FIELDS, days_in_month, fields_snapshot, group_dates_by_month,
-    is_reminder_due, is_report_dirty, load_drafts, load_reminder_settings, load_reports,
-    month_key, month_label, normalize_report, report_markdown, save_drafts,
+    REPORT_FIELDS, aggregate_period_report, days_in_month, fields_snapshot,
+    group_dates_by_month, is_reminder_due, is_report_dirty, load_drafts,
+    load_reminder_settings, load_reports, month_key, month_label,
+    normalize_report, period_date_range, report_markdown, save_drafts,
     save_reminder_settings, save_reports, cleanup_day_assets,
 )
 from ui.confirm_dialog import confirm_action, show_info, show_success, show_warning
 from ui.daily_rich_edit import DailyRichEdit
+from ui.design_system import apply_button
 from ui.dialog_buttons import clamp_dialog_geometry, localize_button_box
 from ui.field_metrics import apply_caption, apply_form, size_combo, size_compact_button, size_date, size_line
+from ui.date_picker import UnifiedDateEdit
 from ui.motion import play_dialog_enter
 from ui.splitter_prefs import install_splitter_prefs
 from ui.table_utils import autofit_columns
@@ -311,6 +314,7 @@ class KnowledgeTab(QWidget):
         self.entry_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.entry_list.customContextMenuRequested.connect(self._show_entry_menu)
         self.entry_list.currentItemChanged.connect(self._show_entry)
+        self.entry_list.itemDoubleClicked.connect(self._on_entry_double_clicked)
         left_layout.addWidget(self.entry_list)
         splitter.addWidget(left)
 
@@ -348,15 +352,40 @@ class KnowledgeTab(QWidget):
         self.sheet_tabs.currentChanged.connect(self._choose_sheet)
         table_layout.addWidget(self.sheet_tabs)
         filter_row = QHBoxLayout()
+        filter_row.setSpacing(6)
         self.filter_column = QComboBox()
+        self.filter_column.setMinimumWidth(120)
         self.filter_column.currentIndexChanged.connect(self._apply_sheet_filter)
         self.sheet_filter = QLineEdit()
-        self.sheet_filter.setPlaceholderText('筛选当前工作表')
+        self.sheet_filter.setPlaceholderText('筛选关键字（支持「列名:值」空格多列筛选，或点右侧「+ 加条件」组合）')
         self.sheet_filter.setClearButtonEnabled(True)
-        self.sheet_filter.textChanged.connect(self._apply_sheet_filter)
-        filter_row.addWidget(self.filter_column)
-        filter_row.addWidget(self.sheet_filter, 1)
+        self._sheet_filter_timer = QTimer(self)
+        self._sheet_filter_timer.setSingleShot(True)
+        self._sheet_filter_timer.setInterval(160)
+        self._sheet_filter_timer.timeout.connect(self._apply_sheet_filter)
+        self.sheet_filter.textChanged.connect(lambda *_: self._sheet_filter_timer.start())
+        self.sheet_filter.returnPressed.connect(self._add_column_filter_rule)
+        self._column_filter_rules: list[tuple[int, str, str]] = []  # (col_idx, col_label, keyword)
+        self.add_filter_rule_btn = QPushButton('+ 加条件')
+        self.add_filter_rule_btn.setToolTip('将当前列和关键字固定为一个筛选条件，继续添加更多列实现多列 AND 筛选')
+        apply_button(self.add_filter_rule_btn, 'secondary', compact=True)
+        self.add_filter_rule_btn.clicked.connect(self._add_column_filter_rule)
+        self.clear_filters_btn = QPushButton('清空筛选')
+        apply_button(self.clear_filters_btn, 'ghost', compact=True)
+        self.clear_filters_btn.clicked.connect(self._clear_all_sheet_filters)
+        self.clear_filters_btn.hide()
+        filter_row.addWidget(self.filter_column, 0, Qt.AlignmentFlag.AlignVCenter)
+        filter_row.addWidget(self.sheet_filter, 1, Qt.AlignmentFlag.AlignVCenter)
+        filter_row.addWidget(self.add_filter_rule_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        filter_row.addWidget(self.clear_filters_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         table_layout.addLayout(filter_row)
+        self._filter_chips_host = QWidget()
+        self._filter_chips_layout = QHBoxLayout(self._filter_chips_host)
+        self._filter_chips_layout.setContentsMargins(0, 2, 0, 2)
+        self._filter_chips_layout.setSpacing(6)
+        self._filter_chips_layout.addStretch(1)
+        self._filter_chips_host.hide()
+        table_layout.addWidget(self._filter_chips_host)
         self.table_status = QLabel()
         self.table_status.setObjectName('small-label')
         table_layout.addWidget(self.table_status)
@@ -463,11 +492,11 @@ class KnowledgeTab(QWidget):
         splitter.setStretchFactor(1, 1)
         install_splitter_prefs(
             splitter,
-            defaults=[260, 780],
-            defaults_for_extent=lambda extent: [260, max(360, extent - 260)],
+            defaults=[296, 744],
+            defaults_for_extent=lambda extent: [296, max(380, extent - 296)],
             page_id='personal-knowledge',
-            tab_id='list-detail',
-            min_sizes=[220, 360],
+            tab_id='list-detail-v2',
+            min_sizes=[240, 380],
             accessible_name='个人资料列表/详情分隔',
         )
         root.addWidget(splitter, 1)
@@ -668,6 +697,26 @@ class KnowledgeTab(QWidget):
         entry = current.data(Qt.ItemDataRole.UserRole) if current else None
         self._show_entry_detail(entry)
 
+    def _on_entry_double_clicked(self, item):
+        entry = item.data(Qt.ItemDataRole.UserRole) if item else None
+        if not isinstance(entry, dict):
+            return
+        title = str(entry.get('title') or '未命名')
+        if entry.get('content_type') == 'workbook_sheet':
+            QToolTip.showText(QCursor.pos(), f'已打开「{title}」，双击右侧任意单元格即可复制内容', self.entry_list)
+            return
+        text = str(entry.get('content') or '')
+        if not text:
+            return
+        QApplication.clipboard().setText(text)
+        preview = ' '.join(text.split())
+        if len(preview) > 40:
+            preview = preview[:39] + '…'
+        toast = f'✓ 已复制「{title}」：{preview}'
+        QToolTip.showText(QCursor.pos(), toast, self.entry_list)
+        if hasattr(self, 'meta_label'):
+            self.meta_label.setText(toast)
+
     def _show_entry_detail(self, entry):
         same_sheet = entry and self._current and entry.get('id') == self._current.get('id')
         self._current = entry
@@ -712,6 +761,8 @@ class KnowledgeTab(QWidget):
                 self.filter_column.blockSignals(True)
                 self.filter_column.setCurrentIndex(0)
                 self.filter_column.blockSignals(False)
+                self._column_filter_rules = []
+                self._rebuild_filter_chips()
             self._show_workbook(entry)
             self.content_stack.setCurrentIndex(1)
             self.copy_btn.setText('复制表格')
@@ -800,6 +851,7 @@ class KnowledgeTab(QWidget):
         """自我学习界面按用户确认的明文策略展示表头与单元格内容。"""
         rows = entry.get('rows') or []
         return [['' if value is None else str(value) for value in row] for row in rows]
+
 
     def _step_workbook_page(self, delta: int):
         if not self._current or self._current.get('content_type') != 'workbook_sheet':
@@ -936,53 +988,156 @@ class KnowledgeTab(QWidget):
             if visual != position:
                 header.moveSection(visual, position)
 
+    def _add_column_filter_rule(self):
+        kw = self.sheet_filter.text().strip()
+        if not kw:
+            return
+        col_data = self.filter_column.currentData()
+        col_idx = -1 if col_data is None else int(col_data)
+        col_label = self.filter_column.currentText() or '全部列'
+        rule = (col_idx, col_label, kw)
+        if rule not in self._column_filter_rules:
+            self._column_filter_rules.append(rule)
+        self.sheet_filter.blockSignals(True)
+        self.sheet_filter.clear()
+        self.sheet_filter.blockSignals(False)
+        self._rebuild_filter_chips()
+        self._apply_sheet_filter()
+
+    def _remove_column_filter_rule(self, index: int):
+        if 0 <= index < len(self._column_filter_rules):
+            self._column_filter_rules.pop(index)
+            self._rebuild_filter_chips()
+            self._apply_sheet_filter()
+
+    def _clear_all_sheet_filters(self):
+        self._column_filter_rules = []
+        self.sheet_filter.blockSignals(True)
+        self.sheet_filter.clear()
+        self.sheet_filter.blockSignals(False)
+        self._rebuild_filter_chips()
+        self._apply_sheet_filter()
+
+    def _rebuild_filter_chips(self):
+        while self._filter_chips_layout.count() > 1:
+            item = self._filter_chips_layout.takeAt(0)
+            w = item.widget() if item is not None else None
+            if w is not None:
+                w.hide()
+                w.deleteLater()
+        for idx, (_col_idx, col_label, kw) in enumerate(self._column_filter_rules):
+            chip = QPushButton(f'{col_label} 包含 “{kw}”  ×')
+            chip.setObjectName('req-stat-chip')
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.setToolTip('点击移除此筛选条件')
+            chip.clicked.connect(lambda _checked=False, i=idx: self._remove_column_filter_rule(i))
+            self._filter_chips_layout.insertWidget(idx, chip)
+        has_rules = bool(self._column_filter_rules)
+        self._filter_chips_host.setVisible(has_rules)
+        self.clear_filters_btn.setVisible(has_rules or bool(self.sheet_filter.text().strip()))
+
+    def _parse_inline_sheet_filters(self, raw_text: str, default_col: int, header_row: list) -> list[tuple[int, str]]:
+        """解析输入框条件：支持空格分隔的「列名:关键字」/「列字母:关键字」多列 AND 筛选。"""
+        text = str(raw_text or '').strip()
+        if not text:
+            return []
+        col_lookup: dict[str, int] = {}
+        for idx in range(len(header_row)):
+            col_lookup[self._column_name(idx).casefold()] = idx
+            title = str(header_row[idx] or '').strip()
+            if title:
+                col_lookup[title.casefold()] = idx
+        tokens = [t for t in text.split() if t]
+        # 若任意 token 符合 列名:值 / 列名：值，按多列条件解析
+        has_pair = any((':' in t or '：' in t) for t in tokens)
+        if not has_pair:
+            return [(default_col, text.casefold())]
+        parsed: list[tuple[int, str]] = []
+        for tok in tokens:
+            sep = ':' if ':' in tok else ('：' if '：' in tok else '')
+            if sep:
+                left, right = tok.split(sep, 1)
+                left_k = left.strip().casefold()
+                val = right.strip().casefold()
+                if not val:
+                    continue
+                if left_k in col_lookup:
+                    parsed.append((col_lookup[left_k], val))
+                else:
+                    # 允许表头部分匹配
+                    matched_col = next((i for name, i in col_lookup.items() if left_k and left_k in name), None)
+                    parsed.append((default_col if matched_col is None else matched_col, val))
+            else:
+                parsed.append((default_col, tok.casefold()))
+        return parsed
+
     def _apply_sheet_filter(self, *_args):
+        if hasattr(self, 'clear_filters_btn'):
+            self.clear_filters_btn.setVisible(bool(self._column_filter_rules) or bool(self.sheet_filter.text().strip()))
         if self._current and self._current.get('content_type') == 'workbook_sheet':
             self._filter_workbook_rows(self._current)
 
     def _filter_workbook_rows(self, entry):
         from tools.personal_knowledge import workbook_visible_row_indexes
-        for item, background in self._highlighted_cells:
-            item.setBackground(background)
-        self._highlighted_cells = []
-        rows = self._workbook_rows
-        query = self._sanitize_search_query(self.search_edit.text()) if hasattr(self, 'search_edit') else ''
-        visible = workbook_visible_row_indexes(entry, query, display_rows=rows)
-        visible_set = None if visible is None else set(visible)
-        manually_hidden = self._hidden_rows.get(entry.get('id'), set())
-        filter_text = self.sheet_filter.text().strip().casefold()
-        filter_column = self.filter_column.currentData()
-        shown = 0
-        terms = [term.casefold() for term in query.split() if term.strip()]
-        first_match = None
-        for row_index, row in enumerate(rows):
-            cells = row if filter_column in (-1, None) else row[filter_column:filter_column + 1]
-            row_visible = (row_index != 0 and row_index not in manually_hidden
-                           and (visible_set is None or row_index in visible_set)
-                           and (not filter_text or any(filter_text in cell.casefold() for cell in cells)))
-            self.table_view.setRowHidden(row_index, not row_visible)
-            self.table_view.frozen.setRowHidden(row_index, not row_visible)
-            shown += bool(row_visible)
-            if not terms or not row_visible:
-                continue
-            row_text = ' '.join(str(value) for value in row).casefold()
-            if not any(term in row_text for term in terms):
-                continue
-            for column_index in range(min(len(row), self.table_view.columnCount())):
-                item = self.table_view.item(row_index, column_index)
-                if item and any(term in item.text().casefold() for term in terms):
-                    self._highlighted_cells.append((item, QBrush(item.background())))
-                    try:
-                        from ui.theme_manager import ThemeManager
-                        item.setBackground(QColor(ThemeManager.instance().token('SEARCH_MATCH')))
-                    except Exception:
-                        item.setBackground(QColor('#FFF19C'))
-                    first_match = first_match or item
-        if first_match:
-            self.table_view.setCurrentItem(first_match)
-            self.table_view.scrollToItem(first_match, QAbstractItemView.ScrollHint.PositionAtCenter)
-            self.table_view.clearSelection()
-        self.table_status.setText(f'显示 {shown} / {max(0, len(rows) - 1)} 行；双击复制单元格，点击表头排序')
+        try:
+            from ui.theme_manager import ThemeManager
+            match_color = QColor(ThemeManager.instance().token('SEARCH_MATCH'))
+        except Exception:
+            match_color = QColor('#FFF19C')
+        self.table_view.setUpdatesEnabled(False)
+        self.table_view.frozen.setUpdatesEnabled(False)
+        try:
+            for item, background in self._highlighted_cells:
+                item.setBackground(background)
+            self._highlighted_cells = []
+            rows = self._workbook_rows
+            query = self._sanitize_search_query(self.search_edit.text()) if hasattr(self, 'search_edit') else ''
+            visible = workbook_visible_row_indexes(entry, query, display_rows=rows)
+            visible_set = None if visible is None else set(visible)
+            manually_hidden = self._hidden_rows.get(entry.get('id'), set())
+            filter_column = self.filter_column.currentData()
+            default_col = -1 if filter_column is None else int(filter_column)
+            header_row = rows[0] if rows else []
+            conditions: list[tuple[int, str]] = [
+                (col_idx, kw.casefold()) for col_idx, _label, kw in getattr(self, '_column_filter_rules', [])
+            ]
+            conditions.extend(self._parse_inline_sheet_filters(self.sheet_filter.text(), default_col, header_row))
+            shown = 0
+            terms = [term.casefold() for term in query.split() if term.strip()]
+            first_match = None
+            for row_index, row in enumerate(rows):
+                matched_all = True
+                for col_idx, needle in conditions:
+                    cells = row if col_idx < 0 else row[col_idx:col_idx + 1]
+                    if not any(needle in str(cell).casefold() for cell in cells):
+                        matched_all = False
+                        break
+                row_visible = (row_index != 0 and row_index not in manually_hidden
+                               and (visible_set is None or row_index in visible_set)
+                               and matched_all)
+                self.table_view.setRowHidden(row_index, not row_visible)
+                self.table_view.frozen.setRowHidden(row_index, not row_visible)
+                shown += bool(row_visible)
+                if not terms or not row_visible:
+                    continue
+                row_text = ' '.join(str(value) for value in row).casefold()
+                if not any(term in row_text for term in terms):
+                    continue
+                for column_index in range(min(len(row), self.table_view.columnCount())):
+                    item = self.table_view.item(row_index, column_index)
+                    if item and any(term in item.text().casefold() for term in terms):
+                        self._highlighted_cells.append((item, QBrush(item.background())))
+                        item.setBackground(match_color)
+                        first_match = first_match or item
+            if first_match:
+                self.table_view.setCurrentItem(first_match)
+                self.table_view.scrollToItem(first_match, QAbstractItemView.ScrollHint.PositionAtCenter)
+                self.table_view.clearSelection()
+            cond_note = f' · 已启用 {len(conditions)} 个筛选条件' if conditions else ''
+            self.table_status.setText(f'显示 {shown} / {max(0, len(rows) - 1)} 行{cond_note}；双击复制单元格，点击表头排序')
+        finally:
+            self.table_view.setUpdatesEnabled(True)
+            self.table_view.frozen.setUpdatesEnabled(True)
         self._table_autofit.schedule()
 
     def _open_table_cell(self, row, column, *, sensitive_only=False):
@@ -1011,7 +1166,16 @@ class KnowledgeTab(QWidget):
 
     def _copy_table_cell(self, row, column):
         if 0 <= row < len(self._workbook_rows) and 0 <= column < self.table_view.columnCount():
-            QApplication.clipboard().setText(self._projected_cell(row, column))
+            value = self._projected_cell(row, column)
+            QApplication.clipboard().setText(value)
+            preview = ' '.join(str(value or '').split())
+            if len(preview) > 48:
+                preview = preview[:47] + '…'
+            cell_ref = f'{self._column_name(column)}{self._source_row_index(row) + 1}'
+            toast_text = f'✓ 已复制 ({cell_ref})：{preview}' if preview else f'✓ 已复制空单元格 ({cell_ref})'
+            QToolTip.showText(QCursor.pos(), toast_text, self.table_view)
+            if hasattr(self, 'table_status'):
+                self.table_status.setText(toast_text)
 
     def _projected_cell(self, row, column):
         if 0 <= row < len(self._workbook_rows) and 0 <= column < len(self._workbook_rows[row]):
@@ -1186,7 +1350,10 @@ class KnowledgeTab(QWidget):
         suffix = '当前展示' if visible_only else '整表'
         suggested = f"{os.path.splitext(self._current.get('source', '学习资料'))[0]}_{self._current.get('sheet_name', 'Sheet')}_{suffix}.xlsx"
         start = get_dialog_save_path('personal_table_export', suggested)
-        path, _ = QFileDialog.getSaveFileName(self, f'导出{suffix}', start, 'Excel 工作簿 (*.xlsx)')
+        path, _ = QFileDialog.getSaveFileName(
+            self, f'导出{suffix}', start, 'Excel 工作簿 (*.xlsx)',
+            options=QFileDialog.Option.DontUseNativeDialog,
+        )
         if not path:
             return
         remember_dialog_path('personal_table_export', path)
@@ -1218,7 +1385,10 @@ class KnowledgeTab(QWidget):
         from tools.dialog_paths import get_dialog_save_path, remember_dialog_path
         suggested = f"{os.path.splitext(self._current.get('source', '学习资料'))[0]}_编辑后.docx"
         start = get_dialog_save_path('personal_word_export', suggested)
-        path, _ = QFileDialog.getSaveFileName(self, '导出 Word 文档', start, 'Word 文档 (*.docx)')
+        path, _ = QFileDialog.getSaveFileName(
+            self, '导出 Word 文档', start, 'Word 文档 (*.docx)',
+            options=QFileDialog.Option.DontUseNativeDialog,
+        )
         if not path:
             return
         remember_dialog_path('personal_word_export', path)
@@ -1264,6 +1434,9 @@ class KnowledgeTab(QWidget):
 
     def _import_documents(self):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
+        if getattr(self, '_doc_import_worker', None) is not None and self._doc_import_worker.isRunning():
+            show_info(self, '文档导入', '已有文档正在后台解析导入中，请稍候。')
+            return
         start = get_dialog_start_dir('personal_doc_import')
         paths, _ = QFileDialog.getOpenFileNames(
             self, '选择要整理的文档', start,
@@ -1272,30 +1445,57 @@ class KnowledgeTab(QWidget):
         if not paths:
             return
         remember_dialog_path('personal_doc_import', paths)
-        entries, errors = [], []
-        for path in paths:
+
+        class _DocImportWorker(QThread):
+            finished_batch = pyqtSignal(list, list, list, list)
+
+            def __init__(self, target_paths, parent=None):
+                super().__init__(parent)
+                self._paths = list(target_paths)
+
+            def run(self):
+                entries, errors, need_pwd = [], [], []
+                for path in self._paths:
+                    try:
+                        if os.path.splitext(path)[1].lower() == '.xlsx':
+                            entries.extend(extract_workbook_entries(path, source=os.path.basename(path)))
+                        else:
+                            entries.extend(extract_document_entries(path))
+                    except PermissionError as exc:
+                        if str(exc) == 'PASSWORD_REQUIRED':
+                            need_pwd.append(path)
+                        else:
+                            errors.append(f'{os.path.basename(path)}：{exc}')
+                    except (OSError, ValueError) as exc:
+                        errors.append(f'{os.path.basename(path)}：{exc}')
+                self.finished_batch.emit(self._paths, entries, errors, need_pwd)
+
+        if getattr(self, '_import_loading', None) is None:
+            from ui.aurora_progress import AuroraProgress
+            self._import_loading = AuroraProgress(self)
+        self._import_loading.start_busy(f'正在导入并解析 {len(paths)} 个文档…')
+        worker = _DocImportWorker(paths, self)
+        worker.finished_batch.connect(self._on_import_documents_done)
+        self._doc_import_worker = worker
+        worker.start()
+
+    def _on_import_documents_done(self, paths, entries, errors, need_pwd):
+        if getattr(self, '_import_loading', None) is not None:
+            self._import_loading.finish('文档解析完成')
+        entries = list(entries)
+        errors = list(errors)
+        for path in need_pwd:
+            password, accepted = QInputDialog.getText(
+                self, '工作簿密码', f'请输入 {os.path.basename(path)} 的打开密码：',
+                QLineEdit.EchoMode.Password,
+            )
+            if not accepted:
+                errors.append(f'{os.path.basename(path)}：已取消密码输入')
+                continue
             try:
-                if os.path.splitext(path)[1].lower() == '.xlsx':
-                    entries.extend(extract_workbook_entries(path, source=os.path.basename(path)))
-                else:
-                    entries.extend(extract_document_entries(path))
-            except PermissionError as exc:
-                if str(exc) != 'PASSWORD_REQUIRED':
-                    errors.append(f'{os.path.basename(path)}：{exc}')
-                    continue
-                password, accepted = QInputDialog.getText(
-                    self, '工作簿密码', f'请输入 {os.path.basename(path)} 的打开密码：',
-                    QLineEdit.EchoMode.Password,
-                )
-                if not accepted:
-                    errors.append(f'{os.path.basename(path)}：已取消密码输入')
-                    continue
-                try:
-                    entries.extend(extract_workbook_entries(path, password, source=os.path.basename(path)))
-                except (OSError, ValueError) as password_error:
-                    errors.append(f'{os.path.basename(path)}：{password_error}')
-            except (OSError, ValueError) as exc:
-                errors.append(f'{os.path.basename(path)}：{exc}')
+                entries.extend(extract_workbook_entries(path, password, source=os.path.basename(path)))
+            except (OSError, ValueError) as password_error:
+                errors.append(f'{os.path.basename(path)}：{password_error}')
         added, duplicates = self._append_entries(entries)
         message = f'已从 {len(paths) - len(errors)} 个文档新增 {added} 条，跳过重复 {duplicates} 条。'
         if errors:
@@ -1389,7 +1589,10 @@ class KnowledgeTab(QWidget):
         file_filter = 'Excel 工作簿 (*.xlsx)' if is_table else '文档 (*.txt *.md *.log *.sql *.json *.xml *.yaml *.yml *.csv *.docx)'
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('personal_doc_update')
-        path, _ = QFileDialog.getOpenFileName(self, '选择更新后的文件', start, file_filter)
+        path, _ = QFileDialog.getOpenFileName(
+            self, '选择更新后的文件', start, file_filter,
+            options=QFileDialog.Option.DontUseNativeDialog,
+        )
         if not path:
             return
         remember_dialog_path('personal_doc_update', path)
@@ -1457,6 +1660,7 @@ class KnowledgeTab(QWidget):
 
 class DailyReportTab(QWidget):
     reminder_due = pyqtSignal(str, str)
+    reports_changed = pyqtSignal()
     _REPORT_FIELDS = REPORT_FIELDS
     _ROLE_KIND = int(Qt.ItemDataRole.UserRole) + 1
 
@@ -1499,9 +1703,20 @@ class DailyReportTab(QWidget):
         self.reminder_status = QLabel()
         self.reminder_status.setObjectName('small-label')
         reminder_layout.addWidget(self.reminder_status, 1)
+        self.quick_jot_btn = QPushButton('随手记')
+        self.quick_jot_btn.setProperty('compactAction', True)
+        from ui.design_system import apply_button as _apply_btn
+        _apply_btn(self.quick_jot_btn, 'primary', compact=True)
+        self.quick_jot_btn.clicked.connect(self._open_quick_jot_popup)
+        reminder_layout.addWidget(self.quick_jot_btn)
+        self.period_summary_btn = QPushButton('生成周报 / 汇总')
+        self.period_summary_btn.setProperty('compactAction', True)
+        self.period_summary_btn.setToolTip('将随手记与日报按【需求名】自动归并去重，一键生成周报或月度汇总')
+        _apply_btn(self.period_summary_btn, 'secondary', compact=True)
+        self.period_summary_btn.clicked.connect(self._open_period_summary_dialog)
+        reminder_layout.addWidget(self.period_summary_btn)
         self.reminder_settings_btn = QPushButton('提醒设置')
         self.reminder_settings_btn.setProperty('compactAction', True)
-        from ui.design_system import apply_button as _apply_btn
         _apply_btn(self.reminder_settings_btn, 'ghost', compact=True)
         self.reminder_settings_btn.clicked.connect(self._open_reminder_settings)
         reminder_layout.addWidget(self.reminder_settings_btn)
@@ -1557,12 +1772,13 @@ class DailyReportTab(QWidget):
         self.date_tree.setHeaderHidden(True)
         self.date_tree.setRootIsDecorated(True)
         self.date_tree.setAnimated(True)
-        self.date_tree.setIndentation(12)
+        self.date_tree.setIndentation(10)
         self.date_tree.setItemsExpandable(True)
         self.date_tree.setExpandsOnDoubleClick(False)
         self.date_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.date_tree.customContextMenuRequested.connect(self._show_date_menu)
         self.date_tree.currentItemChanged.connect(self._select_history)
+        self.date_tree.itemClicked.connect(self._on_date_tree_clicked)
         self.date_tree.itemExpanded.connect(self._on_month_expand_changed)
         self.date_tree.itemCollapsed.connect(self._on_month_expand_changed)
         left_layout.addWidget(self.date_tree)
@@ -1583,7 +1799,7 @@ class DailyReportTab(QWidget):
         date_caption = QLabel('日报日期')
         apply_caption(date_caption)
         date_row.addWidget(date_caption)
-        self.date_edit = QDateEdit(QDate.currentDate())
+        self.date_edit = UnifiedDateEdit(QDate.currentDate())
         self.date_edit.setObjectName('release-date')
         self.date_edit.setDisplayFormat('yyyy-MM-dd')
         size_date(self.date_edit)
@@ -1671,12 +1887,12 @@ class DailyReportTab(QWidget):
             from ui.splitter_prefs import install_splitter_prefs, layout_bucket
             install_splitter_prefs(
                 splitter,
-                defaults=[264, 780],
-                defaults_for_extent=lambda extent: [264, max(520, extent - 264)],
+                defaults=[300, 744],
+                defaults_for_extent=lambda extent: [300, max(520, extent - 300)],
                 page_id='daily-report',
-                tab_id='history-editor',
+                tab_id='history-editor-v2',
                 bucket=layout_bucket('standard'),
-                min_sizes=[264, 520],
+                min_sizes=[288, 520],
                 accessible_name='日报历史/编辑分隔',
             )
         except Exception:
@@ -1910,6 +2126,7 @@ class DailyReportTab(QWidget):
             pin_header = QTreeWidgetItem([f'置顶  ·  {len(pinned_dates)}'])
             pin_header.setData(0, Qt.ItemDataRole.UserRole, '__pinned__')
             pin_header.setData(0, self._ROLE_KIND, 'pinned')
+            pin_header.setFlags(Qt.ItemFlag.ItemIsEnabled)
             font = pin_header.font(0)
             font.setBold(True)
             pin_header.setFont(0, font)
@@ -1933,6 +2150,7 @@ class DailyReportTab(QWidget):
             header = QTreeWidgetItem([header_text])
             header.setData(0, Qt.ItemDataRole.UserRole, mk)
             header.setData(0, self._ROLE_KIND, 'month')
+            header.setFlags(Qt.ItemFlag.ItemIsEnabled)
             font = header.font(0)
             font.setBold(True)
             header.setFont(0, font)
@@ -1956,6 +2174,12 @@ class DailyReportTab(QWidget):
         if selected is not None:
             self.date_tree.setCurrentItem(selected)
         self.date_tree.blockSignals(False)
+
+    def _on_date_tree_clicked(self, item, _column=0):
+        if item is None or self._loading:
+            return
+        if item.data(0, self._ROLE_KIND) in ('month', 'pinned'):
+            item.setExpanded(not item.isExpanded())
 
     def _on_month_expand_changed(self, item):
         if item is None or self._loading:
@@ -2099,6 +2323,7 @@ class DailyReportTab(QWidget):
         self._refresh_dates()
         self.delete_btn.setEnabled(True)
         self._update_unsaved_hint()
+        self.reports_changed.emit()
         show_success(self, '日报', '日报已保存到本机。')
 
     def _copy_report(self):
@@ -2208,21 +2433,111 @@ class DailyReportTab(QWidget):
         self._loaded_key = ''
         self._refresh_dates()
         self._load_date(self.date_edit.date())
+        self.reports_changed.emit()
+
+    def select_date(self, date_str: str):
+        """定位并打开指定日期（YYYY-MM-DD）的日报。"""
+        key = str(date_str or '').strip()[:10]
+        parsed = QDate.fromString(key, 'yyyy-MM-dd')
+        if not parsed.isValid():
+            return
+        self._load_date(parsed)
+        tree = getattr(self, 'date_tree', None)
+        if tree is None:
+            return
+        for i in range(tree.topLevelItemCount()):
+            group = tree.topLevelItem(i)
+            for j in range(group.childCount()):
+                child = group.child(j)
+                if (
+                    child.data(0, self._ROLE_KIND) == 'date'
+                    and child.data(0, Qt.ItemDataRole.UserRole) == key
+                ):
+                    group.setExpanded(True)
+                    tree.blockSignals(True)
+                    tree.setCurrentItem(child)
+                    tree.blockSignals(False)
+                    tree.scrollToItem(child)
+                    return
+
+    def reload_from_store(self, *, focus_date: str = '', force_reload_date: str = ''):
+        """从磁盘同步最新日报与草稿（首页速记/删除后调用），安全保留其他日期未保存编辑。"""
+        current_key = self._loaded_key or self._date_key()
+        force_key = str(force_reload_date or '').strip()[:10]
+        focus_key = str(focus_date or '').strip()[:10]
+
+        keep_current_editor = bool(
+            current_key
+            and current_key != force_key
+            and self._is_dirty(current_key)
+        )
+        current_snapshot = self._fields_snapshot(self._current_values()) if keep_current_editor else None
+
+        self._reports = load_reports()
+        disk_drafts = load_drafts()
+        if keep_current_editor and current_snapshot is not None:
+            disk_drafts[current_key] = current_snapshot
+        self._drafts = disk_drafts
+
+        if focus_key:
+            self.select_date(focus_key)
+            return
+
+        if current_key and not keep_current_editor:
+            self._loading = True
+            try:
+                self._sync_editors_date(current_key)
+                report = self._drafts.get(current_key) or self._reports.get(current_key) or {}
+                self._apply_report_to_editors(report)
+                self._loaded_key = current_key
+                self.delete_btn.setEnabled(current_key in self._reports)
+                self._refresh_dates()
+                self._update_unsaved_hint()
+            finally:
+                self._loading = False
+        else:
+            self._refresh_dates()
+            if current_key:
+                self.delete_btn.setEnabled(current_key in self._reports)
+            self._update_unsaved_hint()
+
+    def _open_quick_jot_popup(self):
+        parent = self.window()
+        opener = getattr(parent, 'open_quick_jot', None)
+        if callable(opener):
+            opener()
+            return
+        from ui.quick_jot_popup import QuickJotPopup
+        if getattr(self, '_standalone_jot', None) is None:
+            self._standalone_jot = QuickJotPopup(language=self.language)
+            self._standalone_jot.jot.note_saved.connect(
+                lambda r: self.reload_from_store(force_reload_date=str((r or {}).get('date') or ''))
+            )
+        self._standalone_jot.open_focused()
 
     def _refresh_reminder_status(self):
         self._reminder = load_reminder_settings()
         enabled = bool(self._reminder.get('enabled'))
         time_text = self._reminder.get('time') or '17:30'
+        noon_on = bool(self._reminder.get('noon_enabled'))
+        noon_text = self._reminder.get('noon_time') or '12:00'
+        hotkey_text = str(self._reminder.get('quick_jot_hotkey') or '').strip()
+        hk_part = f' · 随手记热键 {hotkey_text}' if hotkey_text else ''
         zh = self.language == 'zh'
+        if hasattr(self, 'quick_jot_btn'):
+            self.quick_jot_btn.setText('随手记' if zh else 'Quick Jot')
+        if hasattr(self, 'period_summary_btn'):
+            self.period_summary_btn.setText('生成周报 / 汇总' if zh else 'Weekly / Monthly Summary')
         if enabled:
+            slots = f'{noon_text} / {time_text}' if noon_on else f'{time_text}'
             self.reminder_status.setText(
-                f'提醒已开启 · 每天 {time_text}（与设置页同步）' if zh else
-                f'Reminder on · daily {time_text} (synced with Settings)'
+                f'到点提醒已开启 · 每天 {slots}{hk_part}' if zh else
+                f'Reminder on · daily {slots}' + (f' · Hotkey {hotkey_text}' if hotkey_text else '')
             )
         else:
             self.reminder_status.setText(
-                '提醒未开启 · 可在设置中开启' if zh else
-                'Reminder off · enable in Settings'
+                f'到点提醒未开启（可在设置开启）{hk_part}' if zh else
+                'Reminder off (enable in Settings)' + (f' · Hotkey {hotkey_text}' if hotkey_text else '')
             )
         self.reminder_enabled.blockSignals(True)
         self.reminder_enabled.setChecked(enabled)
@@ -2275,6 +2590,10 @@ class DailyReportTab(QWidget):
     def _check_reminder(self):
         self._reminder = load_reminder_settings()
         self._refresh_reminder_status()
+        parent = self.window()
+        if hasattr(parent, '_check_daily_reminder_tick'):
+            # 主窗口常驻定时器已统一接管随手记弹窗提醒，避免双触发
+            return
         if not is_reminder_due(self._reminder):
             return
         today = datetime.date.today().isoformat()
@@ -2297,9 +2616,322 @@ class DailyReportTab(QWidget):
                 editor.append(addition)
         self._save_report()
 
+    def _open_period_summary_dialog(self):
+        self._stash_current_editors()
+        dlg = PeriodReportDialog(
+            reports=self._reports,
+            drafts=self._drafts,
+            language=self.language,
+            parent=self,
+        )
+        dlg.exec()
+
+
+class _PeriodPolishWorker(QThread):
+    completed = pyqtSignal(str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, raw_summary: str, cfg: dict, parent=None):
+        super().__init__(parent)
+        self._raw_summary = str(raw_summary or '')
+        self._cfg = dict(cfg or {})
+        self.cancelled = False
+
+    def run(self):
+        try:
+            from tools.intranet_llm import chat_completions, scrub_chat_messages
+            messages = [
+                {
+                    'role': 'system',
+                    'content': (
+                        '你是企业内网研发/运维/测试团队的周报精炼助手。'
+                        '请在不编造任何未提及事实、不改变业务单号/表名/需求名的前提下，'
+                        '将用户给出的汇总草稿润色为条理清晰、精炼专业的工作周报，保留原有分类结构。'
+                    ),
+                },
+                {'role': 'user', 'content': self._raw_summary},
+            ]
+            polished = chat_completions(scrub_chat_messages(messages), cfg=self._cfg)
+            if not self.cancelled:
+                self.completed.emit(str(polished or '').strip())
+        except Exception as exc:
+            if not self.cancelled:
+                self.failed.emit(str(exc))
+
+
+class PeriodReportDialog(QDialog):
+    """将多日随手记与日报按【需求名】自动聚类去重，生成周报/月报并支持可选内网 AI 润色。"""
+
+    def __init__(self, *, reports: dict, drafts: dict | None = None, language: str = 'zh', parent=None):
+        super().__init__(parent)
+        self.language = language
+        self._reports = dict(reports or {})
+        self._drafts = dict(drafts or {})
+        self._last_bundle: dict = {}
+        self._worker: _PeriodPolishWorker | None = None
+        zh = language == 'zh'
+        self.setWindowTitle('生成周报 / 阶段工作汇总' if zh else 'Weekly / Period Summary')
+        clamp_dialog_geometry(self, 840, 620, min_width=760, min_height=500)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(12)
+
+        # 顶部筛选与润色条件卡：两行错落排版，杜绝 6 控件挤单行导致重叠或裁切
+        filter_card = QFrame()
+        filter_card.setObjectName('ds-muted')
+        filter_layout = QVBoxLayout(filter_card)
+        filter_layout.setContentsMargins(14, 12, 14, 12)
+        filter_layout.setSpacing(10)
+
+        range_row = QHBoxLayout()
+        range_row.setContentsMargins(0, 0, 0, 0)
+        range_row.setSpacing(8)
+        preset_lbl = QLabel('统计区间' if zh else 'Range')
+        apply_caption(preset_lbl, width=64)
+        range_row.addWidget(preset_lbl)
+
+        self.preset_combo = QComboBox()
+        self.preset_combo.addItem('本周（周一至周日）' if zh else 'This Week', 'this_week')
+        self.preset_combo.addItem('上周（周一至周日）' if zh else 'Last Week', 'last_week')
+        self.preset_combo.addItem('本月（1 日至今）' if zh else 'This Month', 'this_month')
+        self.preset_combo.addItem('上月全月' if zh else 'Last Month', 'last_month')
+        self.preset_combo.addItem('自定义日期' if zh else 'Custom Range', 'custom')
+        size_combo(self.preset_combo, 'md')
+        self.preset_combo.setFixedWidth(164)
+        self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
+        range_row.addWidget(self.preset_combo)
+
+        start_d, end_d = period_date_range('this_week')
+        self.start_edit = UnifiedDateEdit(QDate(start_d.year, start_d.month, start_d.day))
+        self.start_edit.setDisplayFormat('yyyy-MM-dd')
+        size_date(self.start_edit)
+        self.start_edit.dateChanged.connect(self._on_custom_date_changed)
+        range_row.addWidget(self.start_edit)
+
+        tilde_lbl = QLabel('至' if zh else 'to')
+        tilde_lbl.setObjectName('field-hint')
+        tilde_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        range_row.addWidget(tilde_lbl)
+
+        self.end_edit = UnifiedDateEdit(QDate(end_d.year, end_d.month, end_d.day))
+        self.end_edit.setDisplayFormat('yyyy-MM-dd')
+        size_date(self.end_edit)
+        self.end_edit.dateChanged.connect(self._on_custom_date_changed)
+        range_row.addWidget(self.end_edit)
+        range_row.addStretch(1)
+        filter_layout.addLayout(range_row)
+
+        output_row = QHBoxLayout()
+        output_row.setContentsMargins(0, 0, 0, 0)
+        output_row.setSpacing(10)
+        fmt_lbl = QLabel('输出排版' if zh else 'Format')
+        apply_caption(fmt_lbl, width=64)
+        output_row.addWidget(fmt_lbl)
+
+        self.format_combo = QComboBox()
+        self.format_combo.addItem('纯文本（OA / 企微直粘）' if zh else 'Plain Text', 'plain_text')
+        self.format_combo.addItem('Markdown 格式' if zh else 'Markdown', 'markdown')
+        size_combo(self.format_combo, 'md')
+        self.format_combo.setFixedWidth(180)
+        self.format_combo.currentIndexChanged.connect(self._render_from_bundle)
+        output_row.addWidget(self.format_combo)
+
+        output_row.addStretch(1)
+
+        self.model_combo = QComboBox()
+        size_combo(self.model_combo, 'md')
+        self.model_combo.setFixedWidth(210)
+        self._load_models()
+        output_row.addWidget(self.model_combo)
+
+        self.polish_btn = QPushButton('✨ AI 提炼润色' if zh else '✨ AI Polish')
+        apply_button(self.polish_btn, 'secondary', compact=True)
+        self.polish_btn.clicked.connect(self._run_ai_polish)
+        has_model = self.model_combo.currentData() is not None
+        self.polish_btn.setEnabled(has_model)
+        if not has_model:
+            self.polish_btn.setToolTip('在「设置 → 模型服务」启用模型后可一键润色；不配模型也可直接用纯本地归并结果')
+        output_row.addWidget(self.polish_btn)
+
+        self.reset_raw_btn = QPushButton('还原本地原稿' if zh else 'Reset')
+        apply_button(self.reset_raw_btn, 'ghost', compact=True)
+        self.reset_raw_btn.clicked.connect(self._render_from_bundle)
+        self.reset_raw_btn.hide()
+        output_row.addWidget(self.reset_raw_btn)
+        filter_layout.addLayout(output_row)
+        layout.addWidget(filter_card)
+
+        stats_row = QHBoxLayout()
+        stats_row.setContentsMargins(2, 0, 2, 0)
+        self.stats_label = QLabel()
+        self.stats_label.setObjectName('field-hint')
+        stats_row.addWidget(self.stats_label, 1)
+        layout.addLayout(stats_row)
+
+        self.preview_edit = QPlainTextEdit()
+        self.preview_edit.setObjectName('private-content')
+        self.preview_edit.setPlaceholderText('暂无区间内的日报或随手记内容…')
+        layout.addWidget(self.preview_edit, 1)
+
+        bottom = QHBoxLayout()
+        hint = QLabel('提示：平时随手记带上【需求名】芯片，此处会自动按需求归类去重，可直接编辑微调后复制。' if zh else 'Items prefixed with 【Requirement】 are grouped automatically.')
+        hint.setObjectName('field-hint')
+        hint.setWordWrap(True)
+        bottom.addWidget(hint, 1)
+
+        self.export_btn = QPushButton('导出文件…' if zh else 'Export…')
+        apply_button(self.export_btn, 'secondary', compact=True)
+        self.export_btn.clicked.connect(self._export_file)
+        bottom.addWidget(self.export_btn)
+
+        self.copy_btn = QPushButton('复制全文' if zh else 'Copy Summary')
+        apply_button(self.copy_btn, 'primary', compact=True, icon='copy', icon_size=15)
+        self.copy_btn.clicked.connect(self._copy_text)
+        bottom.addWidget(self.copy_btn)
+
+        close_btn = QPushButton('关闭' if zh else 'Close')
+        apply_button(close_btn, 'ghost', compact=True)
+        close_btn.clicked.connect(self.reject)
+        bottom.addWidget(close_btn)
+        layout.addLayout(bottom)
+
+        self._rebuild_summary()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        play_dialog_enter(self)
+
+    def closeEvent(self, event):
+        if self._worker is not None:
+            self._worker.cancelled = True
+        super().closeEvent(event)
+
+    def _load_models(self):
+        try:
+            from tools.intranet_llm import list_enabled_items
+            items = list_enabled_items()
+        except Exception:
+            items = []
+        self.model_combo.clear()
+        for item in items:
+            self.model_combo.addItem(f"{item.get('name') or ''} ({item.get('model') or ''})", item)
+        if not items:
+            self.model_combo.addItem('纯本地归并（未配内网模型）', None)
+            self.model_combo.setEnabled(False)
+
+    def _on_preset_changed(self):
+        preset = str(self.preset_combo.currentData() or 'this_week')
+        if preset != 'custom':
+            s, e = period_date_range(preset)
+            self.start_edit.blockSignals(True)
+            self.end_edit.blockSignals(True)
+            self.start_edit.setDate(QDate(s.year, s.month, s.day))
+            self.end_edit.setDate(QDate(e.year, e.month, e.day))
+            self.start_edit.blockSignals(False)
+            self.end_edit.blockSignals(False)
+        self._rebuild_summary()
+
+    def _on_custom_date_changed(self):
+        idx = self.preset_combo.findData('custom')
+        if idx >= 0 and self.preset_combo.currentIndex() != idx:
+            self.preset_combo.blockSignals(True)
+            self.preset_combo.setCurrentIndex(idx)
+            self.preset_combo.blockSignals(False)
+        self._rebuild_summary()
+
+    def _rebuild_summary(self):
+        s_str = self.start_edit.date().toString('yyyy-MM-dd')
+        e_str = self.end_edit.date().toString('yyyy-MM-dd')
+        preset = str(self.preset_combo.currentData() or 'this_week')
+        title = '工作周报' if preset in ('this_week', 'last_week') else '阶段工作汇总'
+        self._last_bundle = aggregate_period_report(
+            self._reports, s_str, e_str, drafts=self._drafts, title=title,
+        )
+        self._render_from_bundle()
+
+    def _render_from_bundle(self):
+        fmt_key = str(self.format_combo.currentData() or 'plain_text')
+        text = str(self._last_bundle.get(fmt_key) or '')
+        self.preview_edit.setPlainText(text)
+        self.reset_raw_btn.hide()
+        days = int(self._last_bundle.get('days_count') or 0)
+        total = int(self._last_bundle.get('total_completed') or 0)
+        groups = len(self._last_bundle.get('requirement_groups') or [])
+        issues = len(self._last_bundle.get('issues') or [])
+        self.stats_label.setText(
+            f'已提取 {days} 天记录 · {total} 项完成产出 · {groups} 个需求专项 · {issues} 项问题风险'
+            if self.language == 'zh' else
+            f'{days} day(s) · {total} item(s) · {groups} requirement group(s)'
+        )
+
+    def _run_ai_polish(self):
+        cfg = self.model_combo.currentData()
+        if not isinstance(cfg, dict):
+            return
+        raw = self.preview_edit.toPlainText().strip()
+        if not raw:
+            return
+        if self._worker is not None and self._worker.isRunning():
+            return
+        self.polish_btn.setEnabled(False)
+        self.polish_btn.setText('正在提炼…' if self.language == 'zh' else 'Polishing…')
+        worker = _PeriodPolishWorker(raw, cfg, self)
+        self._worker = worker
+        worker.completed.connect(self._on_polish_ok)
+        worker.failed.connect(self._on_polish_fail)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _on_polish_ok(self, polished: str):
+        self._worker = None
+        self.polish_btn.setEnabled(True)
+        self.polish_btn.setText('✨ AI 提炼润色' if self.language == 'zh' else '✨ AI Polish')
+        if polished:
+            self.preview_edit.setPlainText(polished)
+            self.reset_raw_btn.show()
+
+    def _on_polish_fail(self, err: str):
+        self._worker = None
+        self.polish_btn.setEnabled(True)
+        self.polish_btn.setText('✨ AI 提炼润色' if self.language == 'zh' else '✨ AI Polish')
+        show_warning(self, 'AI 润色失败', str(err or '调用内网模型异常，已保留本地汇总原稿。'))
+
+    def _copy_text(self):
+        text = self.preview_edit.toPlainText().strip()
+        if not text:
+            return
+        QApplication.clipboard().setText(text)
+        show_success(self, '阶段汇总', '已复制汇总全文到剪贴板，可直接粘贴到周报系统或企微。')
+
+    def _export_file(self):
+        text = self.preview_edit.toPlainText()
+        if not text.strip():
+            return
+        from tools.dialog_paths import get_dialog_save_path, remember_dialog_path
+        is_md = str(self.format_combo.currentData()) == 'markdown'
+        ext = '.md' if is_md else '.txt'
+        default_name = f"summary_{self._last_bundle.get('start_date', 'report')}_{self._last_bundle.get('end_date', '')}{ext}"
+        start = get_dialog_save_path('daily_period_summary_export', default_name)
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            '导出工作汇总',
+            start,
+            'Markdown (*.md);;Text (*.txt)' if is_md else 'Text (*.txt);;Markdown (*.md)',
+        )
+        if not path:
+            return
+        remember_dialog_path('daily_period_summary_export', path)
+        try:
+            with open(path, 'w', encoding='utf-8') as stream:
+                stream.write(text)
+            show_success(self, '阶段汇总', f'已导出：{path}')
+        except OSError as exc:
+            show_warning(self, '导出失败', str(exc))
+
 
 class PersonalPanel(QWidget):
     reminder_due = pyqtSignal(str, str)
+    reports_changed = pyqtSignal()
 
     def __init__(self, language='zh'):
         super().__init__()
@@ -2322,6 +2954,7 @@ class PersonalPanel(QWidget):
         self.knowledge_tab = KnowledgeTab(language)
         self.daily_tab = DailyReportTab(language)
         self.daily_tab.reminder_due.connect(self.reminder_due.emit)
+        self.daily_tab.reports_changed.connect(self.reports_changed.emit)
         self.stack.addWidget(self.knowledge_tab)
         self.stack.addWidget(self.daily_tab)
         root.addWidget(self.stack, 1)
@@ -2375,12 +3008,14 @@ class PersonalPanel(QWidget):
             )
         self._sync_page_header()
 
-    def open_daily_report(self):
+    def open_daily_report(self, date_str: str = ''):
         self.stack.setCurrentWidget(self.daily_tab)
         self._sync_page_header()
-        # 从设置页改完提醒后切回：必须主动刷新，不能只靠 showEvent
+        # 从设置页改完提醒或首页速记后切回：主动刷新提醒与日报列表
         if hasattr(self.daily_tab, 'reload_reminder_settings'):
             self.daily_tab.reload_reminder_settings()
+        if hasattr(self.daily_tab, 'reload_from_store'):
+            self.daily_tab.reload_from_store(focus_date=date_str)
 
     def open_learning(self):
         self.stack.setCurrentWidget(self.knowledge_tab)

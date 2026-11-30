@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 import datetime
+import importlib
 import json
 import math
 import os
+import time
 
 from PyQt6.QtCore import QPoint, QEvent, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
@@ -91,7 +93,18 @@ class MainWindow(QMainWindow):
         self._shutdown_finalized = False
         self._agent_shutdown_error = ''
         self._startup_ready = False
+        self._announcement_checked = False
         self._boot_step = 0
+        self._startup_started_at = time.perf_counter()
+        self._startup_interactive_at = None
+        self._startup_warmup_started_at = None
+        self._startup_warmup_started = False
+        self._startup_warmup_done = 0
+        self._startup_warmup_total = 0
+        self._startup_failures = 0
+        self._startup_waiting_web_shell = False
+        self._startup_panel_timings = {}
+        self._startup_metrics = {}
         self._user_navigated = False
         # 从 data/settings.json 恢复彩蛋解锁（升级替换程序文件不丢）
         self._private_unlocked = bool(self._settings.get('private_unlocked', False))
@@ -132,11 +145,18 @@ class MainWindow(QMainWindow):
             main_shell=self.main_shell_renderer,
             dashboard=self.dashboard_renderer,
         )
-        self._show_startup_loading('正在加载模块…' if self.language == 'zh' else 'Loading modules…')
+        self._startup_all_done = False
+        self._startup_veil = None
         # 测试/offscreen：同步 boot，避免用例拿到半成品窗口
         if os.environ.get('QT_QPA_PLATFORM') == 'offscreen' or os.environ.get('PENGTOOLS_SYNC_BOOT') == '1':
             self._complete_startup_sync()
         else:
+            from ui.startup_veil import StartupVeil
+            self._startup_veil = StartupVeil(self, language=self.language)
+            self._startup_veil.begin(
+                '正在初始化界面与工作台…' if self.language == 'zh' else 'Initializing workspace…',
+                progress=8.0,
+            )
             QTimer.singleShot(0, self._startup_tick)
 
     def _center_on_screen(self):
@@ -253,28 +273,37 @@ class MainWindow(QMainWindow):
             log_web_event('web_shell_disabled_startup', reason=reason)
             layout.addWidget(self._create_prism_sidebar())
 
-        content = QFrame()
-        content.setObjectName('content_area')
-        content.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self._content_frame = content
-        self._content_layout = QVBoxLayout(content)
+        from ui.page_chrome import FloatingSurfaceHost
+
+        self._workspace_card = QFrame()
+        self._workspace_card.setObjectName('workspace-floating-card')
+        self._workspace_card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._content_layout = QVBoxLayout(self._workspace_card)
         self._content_layout.setContentsMargins(0, 0, 0, 0)
         self._content_layout.setSpacing(0)
+
+        content = FloatingSurfaceHost(
+            self._workspace_card,
+            radius=18,
+            margins=(2, 12, 12, 12),
+        )
+        content.setObjectName('content_area')
+        self._content_frame = content
 
         self._context_header = None
 
         # Tabs identify the current module; keep the workspace directly below them.
-        self._module_tabs = ModuleTabs(language=self.language, parent=content)
+        self._module_tabs = ModuleTabs(language=self.language, parent=self._workspace_card)
         self.module_tabs = self._module_tabs
         self._module_tabs.activate_requested.connect(self._on_module_tab_activate)
         self._module_tabs.close_requested.connect(self._on_module_tab_close)
         self._module_tabs.context_requested.connect(self._on_module_tab_context)
         self._content_layout.addWidget(self._module_tabs, 0)
 
-        self._page_body = QFrame(self._content_frame)
+        self._page_body = QFrame(self._workspace_card)
         self._page_body.setObjectName('page-body')
         self._page_body_layout = QVBoxLayout(self._page_body)
-        self._page_body_layout.setContentsMargins(20, 20, 20, 20)
+        self._page_body_layout.setContentsMargins(16, 12, 16, 14)
         self._page_body_layout.setSpacing(0)
 
         self.stack = QStackedWidget()
@@ -423,6 +452,8 @@ class MainWindow(QMainWindow):
         help_menu = QMenu('帮助' if zh else 'Help', self)
         guide = help_menu.addAction('使用说明' if zh else 'User guide')
         guide.triggered.connect(self._show_user_guide)
+        whats_new = help_menu.addAction('更新公告' if zh else "What's New")
+        whats_new.triggered.connect(lambda: self._show_release_announcement(from_startup=False))
         about = help_menu.addAction('关于' if zh else 'About')
         about.triggered.connect(self._show_about)
         unlock = help_menu.addAction('解锁私人工具…' if zh else 'Unlock private tools…')
@@ -738,6 +769,8 @@ class MainWindow(QMainWindow):
             return self.ops_panel
         from panels.ops_panel import OpsPanel
         panel = OpsPanel(self.language)
+        panel.send_to_ops_log.connect(self._send_ops_command_to_log)
+        panel.open_ai_log_workspace.connect(self._open_ops_command_in_ai_log)
         self._mount_panel(6, panel)
         self.ops_panel = panel
         self._apply_panel_chrome(panel)
@@ -747,6 +780,30 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         return panel
+
+    def _send_ops_command_to_log(self, command: str):
+        panel = self._ensure_ops_log_panel()
+        self._show_panel(12)
+        if hasattr(panel, 'receive_command_from_library'):
+            panel.receive_command_from_library(command)
+        self.status_bar.showMessage(
+            '已填入「日志排查」终端命令栏（未自动执行，核对后回车运行）'
+            if self.language == 'zh' else
+            'Filled into Log Investigation terminal input (review before running)',
+            5000,
+        )
+
+    def _open_ops_command_in_ai_log(self, prompt: str):
+        panel = self._ensure_ops_log_panel()
+        self._show_panel(12)
+        if hasattr(panel, 'open_ai_workspace_with_prompt'):
+            panel.open_ai_workspace_with_prompt(prompt)
+        self.status_bar.showMessage(
+            '已切换到「AI 日志与系统排查」并带入当前命令上下文'
+            if self.language == 'zh' else
+            'Opened AI Log Investigation with command context',
+            4500,
+        )
 
     def _ensure_settings_panel(self):
         if self.settings_panel is not None:
@@ -769,6 +826,7 @@ class MainWindow(QMainWindow):
         from panels.personal_panel import PersonalPanel
         panel = PersonalPanel(self.language)
         panel.reminder_due.connect(self._show_private_notification)
+        panel.reports_changed.connect(self._on_personal_reports_changed)
         self._mount_panel(8, panel)
         self.personal_panel = panel
         self._apply_panel_chrome(panel)
@@ -799,6 +857,7 @@ class MainWindow(QMainWindow):
             return self.format_panel
         from panels.format_panel import FormatToolsPanel
         panel = FormatToolsPanel(self.language)
+        panel.send_to_data_center.connect(self._open_sql_in_data_center)
         self._mount_panel(10, panel)
         self.format_panel = panel
         self._apply_panel_chrome(panel)
@@ -808,6 +867,10 @@ class MainWindow(QMainWindow):
         """设置 ↔ 日报提醒 / 悬浮栏：双方都创建后才接线。"""
         settings = self.settings_panel
         personal = self.personal_panel
+        if settings is not None and not getattr(self, '_wired_main_reminder', False):
+            if hasattr(settings, 'reminder_settings_changed'):
+                settings.reminder_settings_changed.connect(self._on_reminder_settings_changed)
+                self._wired_main_reminder = True
         if settings is not None and personal is not None:
             if hasattr(settings, 'reminder_settings_changed') and not getattr(self, '_wired_reminder', False):
                 settings.reminder_settings_changed.connect(personal.reload_reminder_settings)
@@ -846,6 +909,8 @@ class MainWindow(QMainWindow):
             )
         if self.hotkey_service is None:
             self._setup_hotkeys()
+        if getattr(self, '_daily_reminder_timer', None) is None:
+            self._setup_daily_reminder_scheduler()
 
     def _panel_needs_create(self, nav_index: int) -> bool:
         nav_index = canonical_nav_index(nav_index)
@@ -905,21 +970,89 @@ class MainWindow(QMainWindow):
 
     def _warmup_boot_steps(self):
         zh = self.language == 'zh'
+        # 已下线隐藏「加解密」(5) 并把「车辆 VIN」(4) 合并进「测试数据」(1)，减少启动预热开销
         return [
-            ('证件与 VIN' if zh else 'IDs & VIN', lambda: (self._ensure_credit_panel(), self._ensure_vin_panel())),
-            ('运维与网关' if zh else 'Ops & gateway', lambda: (self._ensure_ops_panel(), self._ensure_gateway_panel())),
-            ('SQL 与文档' if zh else 'SQL & docs', lambda: (self._ensure_sql_panel(), self._ensure_docx_panel())),
+            ('测试数据' if zh else 'Test Data', self._ensure_credit_panel),
+            ('命令库' if zh else 'Commands', self._ensure_ops_panel),
+            ('发版联动' if zh else 'Release Link', self._ensure_sql_panel),
+            ('接口文档' if zh else 'API docs', self._ensure_docx_panel),
             ('格式工具' if zh else 'Format tools', self._ensure_format_panel),
             ('需求管理' if zh else 'Requirements', self._ensure_requirement_panel),
             ('个人模块' if zh else 'Personal', self._ensure_personal_panel),
+            ('模型聊天' if zh else 'Model chat', self._ensure_model_chat_panel),
+            ('Agent 工作台' if zh else 'Agent workbench', self._ensure_agent_workbench_panel),
+            ('接口排查' if zh else 'API debug', self._ensure_interface_debug_panel),
+            ('日志排查' if zh else 'Log inspect', self._ensure_ops_log_panel),
+            ('数据中心' if zh else 'Data center', self._ensure_data_center_panel),
         ]
 
+    def _startup_import_steps(self):
+        """保留兼容入口：五个纯本地模块现已纳入分阶段骨架预热（零外连）。"""
+        return []
+
+    def _web_shell_pending(self) -> bool:
+        """WebEngine 首页与侧栏尚未完成加载与桥接握手时，暂停重型后台预热避免抢占主线程超时。"""
+        return (
+            bool(getattr(self, '_web_shell_enabled', False))
+            and not bool(getattr(self, '_web_shell_ready_announced', False))
+        )
+
+    def _capture_startup_veil_backdrop(self) -> None:
+        veil = getattr(self, '_startup_veil', None)
+        if veil is not None and veil.is_active:
+            veil.capture_blurred_backdrop()
+
+    def _dismiss_startup_veil_now(self) -> None:
+        veil = getattr(self, '_startup_veil', None)
+        if veil is not None:
+            try:
+                veil.dismiss_now()
+            except Exception:
+                pass
+            self._startup_veil = None
+
+    def _resume_startup_warmup_after_web_shell(self) -> None:
+        if self._shutting_down:
+            return
+        veil = getattr(self, '_startup_veil', None)
+        if veil is not None and veil.is_active:
+            veil.set_progress(
+                24.0,
+                '界面已就绪，正在预热常用模块…' if self.language == 'zh' else 'UI ready, warming up modules…',
+            )
+            QTimer.singleShot(60, self._capture_startup_veil_backdrop)
+        if not getattr(self, '_startup_waiting_web_shell', False):
+            return
+        self._startup_waiting_web_shell = False
+        QTimer.singleShot(80, self._startup_tick)
+
+    def _update_startup_progress(self, label: str) -> None:
+        if self._startup_warmup_total <= 0:
+            return
+        veil = getattr(self, '_startup_veil', None)
+        if veil is not None and veil.is_active:
+            pct = 24.0 + (self._startup_warmup_done / self._startup_warmup_total) * 74.0
+            veil.set_progress(pct, label)
+            return
+        if self._user_navigated:
+            return
+        progress = round(self._startup_warmup_done / self._startup_warmup_total * 100)
+        loading = getattr(self, '_startup_loading', None)
+        if loading is None:
+            return
+        loading.set_progress(progress, label)
+
     def _become_interactive(self):
-        """首页可用后立刻收起全局 Loading，其余面板后台预热。"""
+        """首页可用后先释放交互，后台预热使用独立的非阻塞进度提示。"""
         if self._startup_ready:
             return
         self._startup_ready = True
-        self._hide_startup_loading()
+        self._startup_interactive_at = time.perf_counter()
+        self._startup_metrics['interactive_ms'] = round(
+            (self._startup_interactive_at - self._startup_started_at) * 1000
+        )
+        if self._user_navigated or not self._web_shell_pending():
+            self._hide_startup_loading()
         if self.quick_panel is not None:
             self.quick_panel.set_language(self.language)
             if self._settings.get('floating_show_on_startup'):
@@ -941,25 +1074,52 @@ class MainWindow(QMainWindow):
         )
 
     def _startup_tick(self):
-        """先让窗口可点，再后台预热其余面板，不再用全局浮层罩到全部完成。"""
+        """全窗口虚化遮罩下完成 WebEngine 首屏与全部 14 个本地面板预热，就绪后一次性展示。"""
         if self._shutting_down:
             return
+        veil = getattr(self, '_startup_veil', None)
+        veil_active = veil is not None and veil.is_active
         interactive = self._interactive_boot_steps()
         if self._boot_step < len(interactive):
             message, action = interactive[self._boot_step]
-            if not self._user_navigated:
+            if veil_active:
+                veil.set_progress(10.0 + self._boot_step * 5.0, message)
+            elif not self._user_navigated:
                 self._show_startup_loading(message)
             try:
                 action()
             except Exception as exc:
+                self._startup_failures += 1
                 self.status_bar.showMessage(f'模块加载异常：{exc}', 5000)
             self._boot_step += 1
-            QApplication.processEvents()
-            QTimer.singleShot(0, self._startup_tick)
+            QTimer.singleShot(20, self._startup_tick)
             return
         if not self._startup_ready:
             self._become_interactive()
+        if self._web_shell_pending():
+            self._startup_waiting_web_shell = True
+            if veil_active:
+                veil.set_progress(
+                    20.0,
+                    '正在加载首页与导航界面…' if self.language == 'zh' else 'Loading dashboard & chrome…',
+                )
+            return
         warmup = self._warmup_boot_steps()
+        imports = self._startup_import_steps()
+        if not self._startup_warmup_started:
+            self._startup_warmup_started = True
+            self._startup_warmup_started_at = time.perf_counter()
+            self._startup_warmup_total = len(warmup) + len(imports)
+            if veil_active:
+                veil.set_progress(
+                    24.0,
+                    '正在预热工作台模块…' if self.language == 'zh' else 'Warming up modules…',
+                )
+            elif not self._user_navigated:
+                self._show_startup_loading(
+                    '正在后台预热模块…' if self.language == 'zh' else 'Warming up modules…'
+                )
+
         warmup_index = self._boot_step - len(interactive)
         if warmup_index < len(warmup):
             label, action = warmup[warmup_index]
@@ -967,14 +1127,40 @@ class MainWindow(QMainWindow):
                 self.status_bar.showMessage(f'后台预热{label}…', 1500)
             else:
                 self.status_bar.showMessage(f'Warming up {label}…', 1500)
+            t0 = time.perf_counter()
             try:
                 action()
             except Exception as exc:
+                self._startup_failures += 1
                 self.status_bar.showMessage(f'模块加载异常：{exc}', 5000)
+            self._startup_panel_timings[label] = round((time.perf_counter() - t0) * 1000)
             self._boot_step += 1
-            QTimer.singleShot(0, self._startup_tick)
+            self._startup_warmup_done += 1
+            self._update_startup_progress(
+                f'正在预热 {label}（{self._startup_warmup_done}/{self._startup_warmup_total}）…'
+                if self.language == 'zh'
+                else f'Warming up {label} ({self._startup_warmup_done}/{self._startup_warmup_total})…'
+            )
+            QTimer.singleShot(60, self._startup_tick)
             return
-        self._apply_language_to_created_panels()
+
+        import_index = warmup_index - len(warmup)
+        if import_index < len(imports):
+            label, module_name = imports[import_index]
+            try:
+                importlib.import_module(module_name)
+            except Exception as exc:
+                self._startup_failures += 1
+                self.status_bar.showMessage(f'模块预加载异常：{exc}', 5000)
+            self._boot_step += 1
+            self._startup_warmup_done += 1
+            self._update_startup_progress(
+                f'准备{label}…' if self.language == 'zh' else f'Preparing {label}…'
+            )
+            QTimer.singleShot(60, self._startup_tick)
+            return
+
+        self._finish_startup()
 
     def _apply_language_to_created_panels(self):
         for panel in self._iter_created_panels():
@@ -985,12 +1171,10 @@ class MainWindow(QMainWindow):
                     pass
 
     def _complete_startup_sync(self):
-        """测试/同步模式：一次建齐常用面板（接口/日志仍按需）。"""
+        """测试/同步模式：一次建齐常用面板（接口/日志仍按需；已下线的加解密不再创建）。"""
         self._ensure_settings_panel()
         self._ensure_credit_panel()
-        self._ensure_vin_panel()
         self._ensure_ops_panel()
-        self._ensure_gateway_panel()
         self._ensure_sql_panel()
         self._ensure_docx_panel()
         self._ensure_format_panel()
@@ -1000,8 +1184,34 @@ class MainWindow(QMainWindow):
         self._finish_startup()
 
     def _finish_startup(self):
+        self._startup_all_done = True
         self._become_interactive()
         self._apply_language_to_created_panels()
+        self._hide_startup_loading()
+        veil = getattr(self, '_startup_veil', None)
+        if veil is not None and veil.is_active:
+            veil.capture_blurred_backdrop()
+            veil.complete_and_reveal(
+                '全部模块已就绪' if self.language == 'zh' else 'All modules ready'
+            )
+            self._startup_veil = None
+        if not getattr(self, '_announcement_checked', False):
+            self._announcement_checked = True
+            QTimer.singleShot(450, self._maybe_show_release_announcement)
+        finished_at = time.perf_counter()
+        self._startup_metrics['ready_ms'] = round(
+            (finished_at - self._startup_started_at) * 1000
+        )
+        if self._startup_warmup_started_at is not None:
+            self._startup_metrics['warmup_ms'] = round(
+                (finished_at - self._startup_warmup_started_at) * 1000
+            )
+        self._startup_metrics['preloaded_panels'] = self._startup_warmup_done
+        self._startup_metrics['startup_failures'] = self._startup_failures
+        if self._startup_panel_timings:
+            slowest = max(self._startup_panel_timings.items(), key=lambda kv: kv[1])
+            self._startup_metrics['slowest_panel'] = f'{slowest[0]}:{slowest[1]}ms'
+        log_web_event('startup_ready', **self._startup_metrics)
 
     def _create_prism_sidebar(self):
         """Create the native fallback rail from the authoritative nav DTO.
@@ -1011,25 +1221,30 @@ class MainWindow(QMainWindow):
         user menu and collapse affordances reachable without keeping a hidden
         legacy widget alive.
         """
+        from ui.page_chrome import FloatingSurfaceHost
         from ui.prism_sidebar import PrismSidebar
 
-        shell = QFrame()
-        shell.setObjectName('sidebar')
-        shell.setFixedWidth(248)
-        outer = QVBoxLayout(shell)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
+        card = QFrame()
+        card.setObjectName('sidebar-floating-card')
+        card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(0, 0, 0, 0)
+        card_layout.setSpacing(0)
 
         prism = PrismSidebar(
             self._build_web_nav_model(),
             language=self.language,
-            parent=shell,
+            parent=card,
         )
         prism.setObjectName('prism-sidebar')
         prism.navigate_requested.connect(self._show_panel)
         prism.palette_requested.connect(self._open_quick_panel)
         self._prism_sidebar = prism
-        outer.addWidget(prism, 1)
+        card_layout.addWidget(prism, 1)
+
+        shell = FloatingSurfaceHost(card, radius=18, margins=(12, 12, 10, 12))
+        shell.setObjectName('sidebar')
+        shell.setFixedWidth(248)
 
         self._sidebar = shell
         self._brand_block = prism.findChild(QFrame, 'sidebar-brand')
@@ -1519,6 +1734,8 @@ class MainWindow(QMainWindow):
         act_en.triggered.connect(lambda: self._set_language(1))
         hotkey = menu.addAction('悬浮栏  Ctrl+Shift+P' if zh else 'Floating bar  Ctrl+Shift+P')
         hotkey.triggered.connect(self.toggle_quick_panel)
+        jot_act = menu.addAction('随手记（记录今日工作）' if zh else 'Quick Jot (Log Today)')
+        jot_act.triggered.connect(self.open_quick_jot)
         menu.addSeparator()
         about = menu.addAction('关于' if zh else 'About')
         about.triggered.connect(self._show_about)
@@ -1527,43 +1744,60 @@ class MainWindow(QMainWindow):
             unlock.triggered.connect(self._unlock_private_tools)
         help_act = menu.addAction('使用说明' if zh else 'User Guide')
         help_act.triggered.connect(self._show_user_guide)
+        whats_new_act = menu.addAction('更新公告' if zh else "What's New")
+        whats_new_act.triggered.connect(lambda: self._show_release_announcement(from_startup=False))
         menu.addSeparator()
         quit_act = menu.addAction('退出软件' if zh else 'Exit')
         quit_act.triggered.connect(self.exit_application)
 
+    def _maybe_show_release_announcement(self):
+        """启动就绪后按需弹出最新版本更新公告（无头/测试或已选择不再提醒时静默跳过）。"""
+        if self._shutting_down or not self.isVisible():
+            return
+        if os.environ.get('QT_QPA_PLATFORM') == 'offscreen' or os.environ.get('PENGTOOLS_NO_ANNOUNCEMENT') == '1':
+            return
+        try:
+            from tools.release_notes import should_show_release_announcement
+            if not should_show_release_announcement(self._settings):
+                return
+        except Exception:
+            return
+        self._show_release_announcement(from_startup=True)
+
+    def _show_release_announcement(self, *, from_startup: bool = False):
+        """打开版本更新公告弹窗，并在关闭时保存「本次更新不再提醒 / 永久关闭弹窗」偏好。"""
+        from ui.release_notes_dialog import show_release_notes_dialog
+        patch = show_release_notes_dialog(
+            settings=self._settings,
+            from_startup=from_startup,
+            language=self.language,
+            on_open_guide=self._show_user_guide,
+            parent=self,
+        )
+        if not isinstance(patch, dict):
+            return
+        changed = any(self._settings.get(k) != v for k, v in patch.items())
+        if changed:
+            self._settings.update(patch)
+            try:
+                save_settings(self._settings)
+            except Exception:
+                pass
+            sp = getattr(self, 'settings_panel', None)
+            if sp is not None and isinstance(getattr(sp, '_loaded_settings', None), dict):
+                sp._loaded_settings.update(patch)
+
     def _show_about(self):
-        """左下角关于：励志搞笑文案，署名 Lihp。"""
-        from ui.confirm_dialog import show_info
-        zh = self.language == 'zh'
-        if zh:
-            title = f'关于 {APP_NAME}'
-            message = (
-                f'👋 嗨，我是 {APP_NAME}，Lihp 亲手喂大的离线打工人。\n\n'
-                f'今天也要记得：Bug 怕认真的人，需求怕写清楚的人，'
-                f'而加班最怕的是——你其实已经写完了却还在刷新邮箱。\n\n'
-                f'☕ 建议：先喝口水，再点一次「保存」。\n'
-                f'🚀 励志一句：代码可以重构，青春不行；但你可以先把日报写了。\n\n'
-                f'作者：Lihp\n'
-                f'版本：{app_version_text()}\n'
-                f'构建：{APP_BUILD_DATE}\n'
-                f'口号：离线也能起飞，摸鱼也要有工具感。\n\n'
-                f'完整操作请看菜单中的「使用说明」。'
-            )
-            btn = '笑完继续干'
-        else:
-            title = f'About {APP_NAME}'
-            message = (
-                f'Hi, I am {APP_NAME} — raised offline by Lihp.\n\n'
-                f'Bugs fear careful people. Specs fear clear people. '
-                f'Overtime fears the person who already finished but still refreshes email.\n\n'
-                f'Author: Lihp\n'
-                f'Version: {app_version_text()}\n'
-                f'Build: {APP_BUILD_DATE}\n'
-                f'Motto: Ship offline. Keep smiling. Save the daily report.\n\n'
-                f'See User Guide in the menu for full documentation.'
-            )
-            btn = 'Back to work'
-        show_info(self, title, message, kind='info', button_text=btn)
+        """帮助 / 左下角关于：趣味卡片版，带语录切换与使用说明直达。"""
+        from ui.help_dialog import show_about_dialog
+        show_about_dialog(
+            app_name=APP_NAME,
+            version_text=app_version_text(),
+            build_date=APP_BUILD_DATE,
+            language=self.language,
+            on_open_guide=self._show_user_guide,
+            parent=self,
+        )
         self.status_bar.showMessage(
             f'{APP_NAME} {app_version_text()} · Lihp · {APP_BUILD_DATE}', 5000
         )
@@ -1588,6 +1822,12 @@ class MainWindow(QMainWindow):
         # result is the documented Qt hand-off for every message we do not
         # claim, and leaves WM_CLOSE/WM_SYSCOMMAND/Alt+F4 to the OS/Qt path.
         return False, 0
+
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        veil = getattr(self, '_startup_veil', None)
+        if veil is not None and veil.is_active:
+            veil.sync_to_host()
 
     def changeEvent(self, event):  # noqa: N802
         super().changeEvent(event)
@@ -1621,10 +1861,13 @@ class MainWindow(QMainWindow):
                 else ('Expand all menus' if icon_only else 'Collapse menus')
             )
         if getattr(self, '_prism_sidebar', None) is not None:
-            self._prism_sidebar.setFixedWidth(target_width)
             self._prism_sidebar.set_icon_only(icon_only)
             self._sync_prism_sidebar_index()
-            self._sidebar.layout().setContentsMargins(0, 0, 0, 0)
+            if hasattr(self._sidebar, 'set_card_margins'):
+                if icon_only:
+                    self._sidebar.set_card_margins(10, 12, 8, 12)
+                else:
+                    self._sidebar.set_card_margins(12, 12, 10, 12)
             self.version_label.setVisible(
                 not icon_only and not low_height and not self.version_label.property('titlebarHidden')
             )
@@ -1638,10 +1881,13 @@ class MainWindow(QMainWindow):
                     '展开导航栏' if self.language == 'zh' else 'Expand navigation'
                 )
             margin = content_margin_for_mode(mode)
+            inner_h = 16 if margin >= 16 else 12
+            inner_top = 12 if margin >= 16 else 10
+            inner_bottom = 14 if margin >= 16 else 12
             if hasattr(self, '_page_body_layout') and self._page_body_layout is not None:
-                self._page_body_layout.setContentsMargins(margin, margin, margin, margin)
+                self._page_body_layout.setContentsMargins(inner_h, inner_top, inner_h, inner_bottom)
             if hasattr(self, '_context_header') and self._context_header is not None:
-                self._context_header.set_horizontal_padding(margin)
+                self._context_header.set_horizontal_padding(inner_h)
                 self._context_header.set_compact(is_icon_nav(mode))
             self.layout_mode_changed.emit(mode, low_height)
             return
@@ -1841,6 +2087,7 @@ class MainWindow(QMainWindow):
         panel.open_gateway.connect(self._open_gateway_from_iface)
         panel.open_format_json.connect(self._open_format_json)
         panel.open_format_xml.connect(self._open_format_xml)
+        panel.record_issue_requested.connect(self._record_iface_issue_to_daily)
         self._mount_panel(11, panel)
         self.interface_debug_panel = panel
         self._apply_panel_chrome(panel)
@@ -1960,6 +2207,7 @@ class MainWindow(QMainWindow):
         holder = getattr(self, '_dash_holder', None)
         if holder is not None:
             holder.setCurrentIndex(1)
+        self._resume_startup_warmup_after_web_shell()
 
     def _check_web_shell_ready(self):
         """统一健康判定：loadFinished(True) 与 bridge ready 双四条件全部满足才 announce 一次。"""
@@ -1978,6 +2226,7 @@ class MainWindow(QMainWindow):
             self.status_bar.showMessage('V2 界面已就绪', 3000)
         except Exception:
             pass
+        self._resume_startup_warmup_after_web_shell()
 
     def _on_web_page_ready(self, page_name):
         """pageReady 仅代表 QWebChannel + 页面 JS 初始化完成。"""
@@ -2115,11 +2364,26 @@ class MainWindow(QMainWindow):
             from PyQt6.QtGui import QDesktopServices
             QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
             return {'ok': True}
+        if payload.get('action') == 'open_daily':
+            date_str = str(payload.get('date') or '').strip()
+            QTimer.singleShot(0, lambda d=date_str: self._open_daily_report(d))
+            return {'ok': True}
+        if payload.get('action') == 'open_quick_jot':
+            QTimer.singleShot(0, self.open_quick_jot)
+            return {'ok': True}
         result = home_actions.handle(payload)
         if result.get('changed'):
-            # 写入后异步刷新：首页 summary 与已打开的需求管理同步，不阻塞本次返回
-            QTimer.singleShot(0, self._after_home_action_change)
+            # 写入后异步刷新：首页 summary 与已打开的需求管理/日报页同步，不阻塞本次返回
+            changed_date = str(result.get('date') or '') if result.get('daily_changed') else ''
+            QTimer.singleShot(0, lambda d=changed_date: self._after_home_action_change(daily_date=d))
         return result
+
+    def _open_daily_report(self, date_str: str = ''):
+        """首页点击某天「打开当天日报」：切到日报并直接定位到该日期。"""
+        if not self._show_panel(9):
+            return
+        if self.personal_panel is not None:
+            self.personal_panel.open_daily_report(date_str)
 
     def _apply_home_username(self, name: str) -> None:
         """称呼变化后同步首页问候、Web 顶栏与头像字。"""
@@ -2130,7 +2394,25 @@ class MainWindow(QMainWindow):
             self.user_chip.setText(_user_initials(name))
         QTimer.singleShot(0, self._push_dashboard_summary)
 
-    def _after_home_action_change(self):
+    def _on_personal_reports_changed(self):
+        self._push_dashboard_summary()
+        self._refresh_quick_jot_surfaces()
+
+    def _refresh_quick_jot_surfaces(self):
+        popup = getattr(self, 'quick_jot_popup', None)
+        if popup is not None and popup.isVisible():
+            try:
+                popup.jot.refresh_context()
+            except Exception:
+                pass
+        qp = getattr(self, 'quick_panel', None)
+        if qp is not None and hasattr(qp, 'refresh_jot'):
+            try:
+                qp.refresh_jot()
+            except Exception:
+                pass
+
+    def _after_home_action_change(self, daily_date: str = ''):
         self._push_dashboard_summary()
         panel = getattr(self, 'requirement_panel', None)
         if panel is not None and hasattr(panel, 'reload_requirements'):
@@ -2140,15 +2422,12 @@ class MainWindow(QMainWindow):
                 pass
         personal = getattr(self, 'personal_panel', None)
         daily_tab = getattr(personal, 'daily_tab', None) if personal is not None else None
-        if daily_tab is not None:
-            for method_name in ('_reload_from_store', 'reload_reports', '_refresh_history'):
-                fn = getattr(daily_tab, method_name, None)
-                if callable(fn):
-                    try:
-                        fn()
-                    except Exception:
-                        pass
-                    break
+        if daily_tab is not None and hasattr(daily_tab, 'reload_from_store'):
+            try:
+                daily_tab.reload_from_store(force_reload_date=daily_date)
+            except Exception:
+                pass
+        self._refresh_quick_jot_surfaces()
 
     def _on_web_create_requirement(self):
         """Web 首页点击 '+ 新建需求'：切换到需求管理并直接弹出新增对话框。"""
@@ -2195,6 +2474,14 @@ class MainWindow(QMainWindow):
             requested_index = int(index)
         except (TypeError, ValueError):
             return False
+        if requested_index == 5:
+            # 加解密模块已下线隐藏，不再实例化或跳转
+            if hasattr(self, 'status_bar') and self.status_bar is not None:
+                self.status_bar.showMessage(
+                    '加解密模块已下线隐藏' if self.language == 'zh' else 'Crypto module has been retired',
+                    3000,
+                )
+            return False
         index = canonical_nav_index(requested_index)
         if index < 0:
             return False
@@ -2240,6 +2527,9 @@ class MainWindow(QMainWindow):
                 panel = getattr(self, _DATA_CENTER_ATTR, None)
                 if panel is not None:
                     panel.focus_legacy_nav(requested_index)
+            elif index == 1 and requested_index == 4 and self.credit_panel is not None:
+                if hasattr(self.credit_panel, 'select_vin_tab'):
+                    self.credit_panel.select_vin_tab()
         except Exception as exc:
             self._hide_startup_loading()
             self.status_bar.showMessage(f'打开页面失败：{exc}', 5000)
@@ -2265,14 +2555,7 @@ class MainWindow(QMainWindow):
             self.personal_panel.open_daily_report()
         elif index == 10 and self.requirement_panel is not None:
             self.requirement_panel.refresh_systems()
-        prev_stack_idx = self.stack.currentIndex()
         self.stack.setCurrentIndex(stack_index)
-        if prev_stack_idx != stack_index:
-            try:
-                from ui.motion import play_page_enter
-                play_page_enter(self.stack.currentWidget())
-            except Exception:
-                pass
         if getattr(self, '_module_tabs', None) is not None:
             self._module_tabs.open_nav(index, activate=True)
         if getattr(self, '_prism_sidebar', None) is not None:
@@ -2337,6 +2620,52 @@ class MainWindow(QMainWindow):
                 self.format_panel.open_json(text or '')
         except Exception:
             pass
+
+    def _open_sql_in_data_center(self, sql: str):
+        snippet = str(sql or '').strip()
+        if not snippet:
+            return
+        QApplication.clipboard().setText(snippet)
+        self._show_panel(14)
+        panel = getattr(self, _DATA_CENTER_ATTR, None)
+        if panel is not None:
+            try:
+                workspace = panel._active_workspace() if hasattr(panel, '_active_workspace') else None
+                host = getattr(workspace, 'host', None) if workspace is not None else None
+                if host is not None and callable(getattr(host, '_new_sql_tab', None)):
+                    host._new_sql_tab(snippet, title='MyBatis SQL')
+                    self.status_bar.showMessage(
+                        '已将拼装好的 SQL 送入数据中心新建查询页签（未自动执行，核对后点运行）'
+                        if self.language == 'zh' else
+                        'Opened stitched SQL in Data Center query tab',
+                        5000,
+                    )
+                    return
+            except Exception:
+                pass
+        self.status_bar.showMessage(
+            '已切到数据中心并将 SQL 复制到剪贴板，双击左侧连接打开工作区后可直接粘贴查询'
+            if self.language == 'zh' else
+            'Switched to Data Center and copied SQL to clipboard',
+            5000,
+        )
+
+    def _record_iface_issue_to_daily(self, jot_line: str):
+        text = str(jot_line or '').strip()
+        if not text:
+            return
+        res = self._handle_home_action({
+            'action': 'add_day_note',
+            'field': 'issues',
+            'text': text,
+        })
+        if res.get('ok'):
+            self.status_bar.showMessage(
+                '✓ 已将该接口异常记入今日「问题与风险」（可在随手记或日报查看）'
+                if self.language == 'zh' else
+                '✓ Logged interface issue into today\'s Daily Report',
+                4500,
+            )
 
     def _open_gateway_from_iface(self, payload):
         """接口排查送入：支持纯文本报文，或 dict{cipher,key}。"""
@@ -2450,13 +2779,23 @@ class MainWindow(QMainWindow):
         font = app.font()
         font.setPointSize(max(8, int(candidate['font_size']) - 2))
         try:
-            from ui.theme_manager import ThemeManager, DEFAULT_THEME_ID
-            ThemeManager.instance().apply(
-                app,
-                candidate.get('ui_theme', DEFAULT_THEME_ID),
-                font_size=candidate.get('font_size', 12),
+            from ui.theme_manager import ThemeManager, DEFAULT_THEME_ID, resolve_theme_id
+            target_theme = resolve_theme_id(candidate.get('ui_theme', DEFAULT_THEME_ID))
+            target_font_size = int(candidate.get('font_size', 12))
+            theme_unchanged = (
+                app is not None
+                and app.property('ui_theme') == target_theme
+                and app.property('ui_font_size') == target_font_size
+                and bool(app.styleSheet())
             )
-            app.setFont(font)
+            if not theme_unchanged:
+                ThemeManager.instance().apply(
+                    app,
+                    target_theme,
+                    font_size=target_font_size,
+                )
+            if app is not None and app.font().pointSize() != font.pointSize():
+                app.setFont(font)
             saved = save_settings(candidate) if persist else candidate
         except Exception as exc:
             app.setFont(previous_font)
@@ -2608,6 +2947,7 @@ class MainWindow(QMainWindow):
 
     def _setup_hotkeys(self):
         from ui.hotkey_service import HotkeyService
+        from tools.daily_reports import load_reminder_settings
         if self.quick_panel is None:
             # 热键回调在服务创建时再绑悬浮栏
             self.hotkey_service = HotkeyService(QApplication.instance(), self.toggle_quick_panel)
@@ -2617,6 +2957,126 @@ class MainWindow(QMainWindow):
             lambda: self.status_bar.showMessage('Ctrl+Shift+P 已被其他程序占用', 5000)
         )
         self.hotkey_service.register()
+
+        reminder_cfg = load_reminder_settings()
+        jot_spec = str(reminder_cfg.get('quick_jot_hotkey') or 'Alt+Shift+D').strip()
+        self.quick_jot_hotkey = HotkeyService(
+            QApplication.instance(),
+            self.toggle_quick_jot,
+            hotkey_id=0x504A,
+            spec=jot_spec,
+        )
+        self.quick_jot_hotkey.registration_failed.connect(
+            lambda: self.status_bar.showMessage(f'随手记热键 {self.quick_jot_hotkey.spec} 已被占用，可在设置中修改', 5000)
+        )
+        if jot_spec:
+            self.quick_jot_hotkey.register()
+
+    def _ensure_quick_jot_popup(self):
+        popup = getattr(self, 'quick_jot_popup', None)
+        if popup is not None:
+            return popup
+        from ui.quick_jot_popup import QuickJotPopup
+        popup = QuickJotPopup(
+            language=self.language,
+            add_note_handler=self._handle_home_action,
+            delete_note_handler=self._handle_home_action,
+            open_daily_handler=self._open_daily_from_popup,
+            reminder_action_handler=self._handle_reminder_popup_action,
+        )
+        self.quick_jot_popup = popup
+        return popup
+
+    def _open_daily_from_popup(self, date_str: str = '') -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        self._open_daily_report(date_str)
+
+    def open_quick_jot(self) -> None:
+        if getattr(self, '_shutting_down', False):
+            return
+        popup = self._ensure_quick_jot_popup()
+        popup.set_language(self.language)
+        popup.open_focused()
+
+    def toggle_quick_jot(self) -> None:
+        if getattr(self, '_shutting_down', False):
+            return
+        popup = getattr(self, 'quick_jot_popup', None)
+        if popup is not None and popup.isVisible():
+            if getattr(popup, '_gentle_mode', False):
+                popup.open_focused()
+            else:
+                popup.dismiss()
+            return
+        self.open_quick_jot()
+
+    def _setup_daily_reminder_scheduler(self) -> None:
+        if os.environ.get('QT_QPA_PLATFORM') == 'offscreen':
+            return
+        self._daily_reminder_timer = QTimer(self)
+        self._daily_reminder_timer.setInterval(20000)
+        self._daily_reminder_timer.timeout.connect(self._check_daily_reminder_tick)
+        self._daily_reminder_timer.start()
+        QTimer.singleShot(3500, self._check_daily_reminder_tick)
+
+    def _check_daily_reminder_tick(self) -> None:
+        if getattr(self, '_shutting_down', False):
+            return
+        popup = getattr(self, 'quick_jot_popup', None)
+        if popup is not None and popup.isVisible():
+            return
+        from tools.daily_reports import check_due_reminder_slot, load_reminder_settings
+        settings = load_reminder_settings()
+        slot = check_due_reminder_slot(settings)
+        if not slot:
+            return
+        self.open_quick_jot_reminder(slot)
+
+    def open_quick_jot_reminder(self, slot: str = 'evening') -> None:
+        if getattr(self, '_shutting_down', False):
+            return
+        popup = self._ensure_quick_jot_popup()
+        popup.set_language(self.language)
+        anchor = None
+        qp = getattr(self, 'quick_panel', None)
+        if qp is not None and qp.isVisible():
+            anchor = qp.pos()
+        popup.open_gentle_reminder(slot=slot, anchor_pos=anchor)
+
+    def _handle_reminder_popup_action(self, slot: str, action: str) -> None:
+        from tools.daily_reports import (
+            load_reminder_settings,
+            mark_reminder_handled,
+            save_reminder_settings,
+        )
+        current = load_reminder_settings()
+        updated = mark_reminder_handled(current, slot=slot, action=action)
+        normalized = save_reminder_settings(updated)
+        personal = getattr(self, 'personal_panel', None)
+        if personal is not None and hasattr(personal, 'reload_reminder_settings'):
+            try:
+                personal.reload_reminder_settings(normalized)
+            except Exception:
+                pass
+        sp = getattr(self, 'settings_panel', None)
+        if sp is not None and hasattr(sp, 'reload_reminder_from_store'):
+            try:
+                sp.reload_reminder_from_store()
+            except Exception:
+                pass
+
+    def _on_reminder_settings_changed(self, settings: dict | None = None) -> None:
+        from tools.daily_reports import load_reminder_settings
+        cfg = settings if isinstance(settings, dict) else load_reminder_settings()
+        jot_hk = getattr(self, 'quick_jot_hotkey', None)
+        spec = str(cfg.get('quick_jot_hotkey') or '').strip()
+        if jot_hk is not None:
+            jot_hk.rebind(spec)
+        popup = getattr(self, 'quick_jot_popup', None)
+        if popup is not None:
+            popup.set_hotkey_hint(spec)
 
     def _setup_clock(self):
         self._clock_timer = QTimer(self)
@@ -2794,6 +3254,7 @@ class MainWindow(QMainWindow):
             event.accept()
             return
         self._shutting_down = True
+        self._dismiss_startup_veil_now()
         if not self._manual_shutdown_done:
             outcome = self._advance_manual_shutdown()
             if outcome != 'ready':
@@ -2837,6 +3298,19 @@ class MainWindow(QMainWindow):
         self._shutdown_finalized = True
         if self.hotkey_service:
             self.hotkey_service.unregister()
+        jot_hotkey = getattr(self, 'quick_jot_hotkey', None)
+        if jot_hotkey is not None:
+            jot_hotkey.unregister()
+        rem_timer = getattr(self, '_daily_reminder_timer', None)
+        if rem_timer is not None:
+            rem_timer.stop()
+        jot_popup = getattr(self, 'quick_jot_popup', None)
+        if jot_popup is not None:
+            try:
+                jot_popup.close()
+                jot_popup.deleteLater()
+            except Exception:
+                pass
         keep_awake_service = getattr(self, 'keep_awake_service', None)
         if keep_awake_service:
             keep_awake_service.stop()

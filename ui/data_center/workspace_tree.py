@@ -101,34 +101,37 @@ class _CatalogRowDelegate(QStyledItemDelegate):
     def _paint_engine_section(self, painter, option, index) -> None:
         theme = ThemeManager.instance()
         token = lambda name: QColor(theme.token(name))  # noqa: E731
-        rect = QRectF(option.rect).adjusted(1, 0, -2, 0)
+        rect = QRectF(option.rect).adjusted(2, 0, -4, 0)
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if index.row() > 0:
-            painter.setPen(token("BORDER"))
+            divider = token("BORDER")
+            divider.setAlpha(150)
+            painter.setPen(divider)
             painter.drawLine(int(rect.left()), int(rect.top()) + 1, int(rect.right()), int(rect.top()) + 1)
         dialect = str(index.data(ENGINE_ROLE) or "").lower()
         _text, badge_token = _ENGINE_BADGES.get(dialect, ("", "TEXT_MUTED"))
         color = token(badge_token)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(color)
-        painter.drawRoundedRect(QRectF(rect.left() + 2, rect.center().y() - 4, 8, 8), 2, 2)
+        painter.drawEllipse(QRectF(rect.left() + 2, rect.center().y() - 3.5, 7, 7))
         font = QFont(option.font)
         font.setBold(True)
         metrics = QFontMetrics(font)
         label = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
-        left = rect.left() + 16
+        left = rect.left() + 14
         painter.setFont(font)
         painter.setPen(token("TEXT_STRONG"))
-        text_rect = QRectF(left, rect.top(), max(0.0, rect.width() - 16), rect.height())
+        text_rect = QRectF(left, rect.top(), max(0.0, rect.width() - 14), rect.height())
         painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, label)
         count = index.data(SECTION_COUNT_ROLE)
         if count:
             count_font = QFont(option.font)
+            count_font.setPointSizeF(max(7.5, (option.font.pointSizeF() or 9.0) * 0.85))
             painter.setFont(count_font)
             painter.setPen(token("TEXT_MUTED"))
             painter.drawText(
-                text_rect.adjusted(metrics.horizontalAdvance(label) + 8, 0, 0, 0),
+                text_rect.adjusted(metrics.horizontalAdvance(label) + 6, 0, 0, 0),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, str(count),
             )
         painter.restore()
@@ -251,6 +254,7 @@ class WorkspaceTree(QTreeView):
     directory_more_requested = pyqtSignal(str, object, object, str, int)
     directory_node_activated = pyqtSignal(str, object, object, int)
     directory_node_structure_requested = pyqtSignal(str, object, object, int)
+    directory_node_select_sql_requested = pyqtSignal(str, object, object, int)
     directory_node_export_requested = pyqtSignal(str, object, object, int)
 
     def __init__(self, *, language: str = "zh", parent: QWidget | None = None):
@@ -263,8 +267,9 @@ class WorkspaceTree(QTreeView):
         self.setMouseTracking(True)
         self.setItemDelegate(_CatalogRowDelegate(self))
         self.setExpandsOnDoubleClick(False)
-        self.setIndentation(14)
+        self.setIndentation(16)
         self.setAnimated(False)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.source_model = QStandardItemModel(self)
         self.proxy_model = _RecursiveFilterProxy(self)
         self.proxy_model.setSourceModel(self.source_model)
@@ -331,6 +336,13 @@ class WorkspaceTree(QTreeView):
         self._connection_indices.clear()
         self._connection_items.clear()
         path_nodes: dict[tuple[str, ...], QStandardItem] = {(): self.source_model.invisibleRootItem()}
+        # 数据中心专注 OceanBase：仅展示 OceanBase 连接（不改动磁盘上的其他连接配置）
+        ob_summaries = [
+            item for item in summaries
+            if "oceanbase" in str(item.dialect or "").casefold()
+        ]
+        if ob_summaries:
+            summaries = ob_summaries
         # 同类型数据库排在一起（按引擎清单顺序，未知类型靠后），类型内保持原顺序
         engine_order = {key: rank for rank, key in enumerate(_ENGINE_BADGES)}
         summaries = sorted(summaries, key=lambda item: engine_order.get(item.dialect, len(engine_order)))
@@ -729,18 +741,37 @@ class WorkspaceTree(QTreeView):
         connection_item = self._connection_items.get(connection_id)
         if connection_item is not None and bool(connection_item.data(TREE_CLOSING_ROLE)):
             return
+        gen = int(item.data(TREE_GENERATION_ROLE) or 0)
+        zh = self.language == "zh"
+        tbl_name = str(getattr(node, "name", "") or getattr(node, "label", "") or "").strip()
+        schema_name = str(getattr(node, "schema", "") or getattr(node, "database", "") or "").strip()
+        qualified = f"{schema_name}.{tbl_name}" if schema_name and tbl_name else tbl_name
+
         menu = QMenu(self)
-        action = menu.addAction("查看表结构" if self.language == "zh" else "View structure")
-        action.triggered.connect(
-            lambda: self.directory_node_structure_requested.emit(
-                connection_id, target, node, int(item.data(TREE_GENERATION_ROLE) or 0)
-            )
+        act_query = menu.addAction("查询前 200 行" if zh else "Query top 200 rows")
+        act_query.triggered.connect(
+            lambda: self.directory_node_activated.emit(connection_id, target, node, gen)
         )
-        export = menu.addAction("导出表数据…" if self.language == "zh" else "Export table data…")
+        action = menu.addAction("查看表结构" if zh else "View structure")
+        action.triggered.connect(
+            lambda: self.directory_node_structure_requested.emit(connection_id, target, node, gen)
+        )
+        act_sql = menu.addAction("生成 SELECT 语句" if zh else "Generate SELECT SQL")
+        act_sql.triggered.connect(
+            lambda: self.directory_node_select_sql_requested.emit(connection_id, target, node, gen)
+        )
+        menu.addSeparator()
+        if tbl_name:
+            from PyQt6.QtWidgets import QApplication
+            act_copy = menu.addAction("复制表名" if zh else "Copy table name")
+            act_copy.triggered.connect(lambda: QApplication.clipboard().setText(tbl_name))
+            if qualified and qualified != tbl_name:
+                act_copy_q = menu.addAction("复制全限定名" if zh else "Copy qualified name")
+                act_copy_q.triggered.connect(lambda: QApplication.clipboard().setText(qualified))
+            menu.addSeparator()
+        export = menu.addAction("导出表数据…" if zh else "Export table data…")
         export.triggered.connect(
-            lambda: self.directory_node_export_requested.emit(
-                connection_id, target, node, int(item.data(TREE_GENERATION_ROLE) or 0)
-            )
+            lambda: self.directory_node_export_requested.emit(connection_id, target, node, gen)
         )
         menu.exec(self.viewport().mapToGlobal(pos))
 

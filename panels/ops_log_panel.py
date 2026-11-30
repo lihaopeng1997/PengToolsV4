@@ -28,13 +28,13 @@ _REMOTE_FILE_ICON_PROVIDER = QFileIconProvider()
 from tools.ops_ssh import (
     DEFAULT_CATEGORY_NAME, UNCATEGORIZED_ID, OpsSshError,
     build_export_jobs, build_remote_grep_command, category_name_map, close_ssh_client,
-    decrypt_secret, delete_category, ensure_category, exec_remote, extract_logs_parallel,
+    decrypt_secret, delete_category, delete_log_preset, ensure_category, exec_remote, extract_logs_parallel,
     download_remote_file, format_connection_ok, list_remote_dir, list_remote_log_files,
     load_categories, load_log_settings, safe_download_filename,
     load_server_store, load_servers, make_job_key, open_ssh_client, paramiko_available,
     parent_remote_path, primary_log_path, remote_home_dir, save_log_settings,
     parse_keywords, save_server_store, save_servers, server_has_credentials, server_services,
-    split_extra_keywords, test_connection,
+    split_extra_keywords, test_connection, upsert_log_preset,
 )
 from tools.ops_cmd_history import append_command, command_list, load_history, save_history
 from ui.button_busy_ring import set_button_busy
@@ -44,6 +44,7 @@ from ui.dialog_buttons import clamp_dialog_geometry
 from ui.field_metrics import CompactStepper, apply_form, size_combo, size_line, size_pick_combo
 from ui.password_field import PasswordField
 from ui.motion import play_dialog_enter
+from ui.guided_tour import make_guide_button, start_guided_tour
 from ui.page_chrome import make_page_header, make_page_toolbar
 from ui.splitter_prefs import install_splitter_prefs
 from ui.table_utils import autofit_columns
@@ -512,6 +513,7 @@ class ServerEditorDialog(QDialog):
         path, _filter = QFileDialog.getOpenFileName(
             self, '选择私钥文件' if self.language == 'zh' else 'Choose private key',
             start if os.path.isdir(start) else os.path.expanduser('~'), 'All files (*)',
+            options=QFileDialog.Option.DontUseNativeDialog,
         )
         if path:
             self.key_path_edit.setText(path)
@@ -1057,9 +1059,9 @@ class OpsLogPanel(QWidget):
         self._harness_allowed_cmds: list[str] = []
         self._executor = ThreadPoolExecutor(max_workers=2)
         self._bridge = _ExportBridge(self)
-        self._bridge.result_ready.connect(self._on_result_row)
-        self._bridge.finished.connect(self._on_export_finished)
-        self._bridge.failed.connect(self._on_export_failed)
+        self._bridge.result_ready.connect(self._on_result_row, Qt.ConnectionType.QueuedConnection)
+        self._bridge.finished.connect(self._on_export_finished, Qt.ConnectionType.QueuedConnection)
+        self._bridge.failed.connect(self._on_export_failed, Qt.ConnectionType.QueuedConnection)
         self._setup_ui()
         self.set_language(language)
         self._reload_servers()
@@ -1333,6 +1335,28 @@ class OpsLogPanel(QWidget):
         w = self.term_tabs.currentWidget() if hasattr(self, 'term_tabs') else None
         return w if w is not None else getattr(self, 'terminal', None)
 
+    def _focus_current_terminal(self):
+        """聚焦当前终端：回到底部、同步 PTY 尺寸并立即点亮光标。"""
+        term = self._current_terminal()
+        if term is None:
+            return
+        view = getattr(term, 'view', term)
+        try:
+            sb = view.verticalScrollBar()
+            if sb is not None:
+                sb.setValue(sb.maximum())
+        except Exception:
+            pass
+        try:
+            view.setFocus(Qt.FocusReason.OtherFocusReason)
+            QTimer.singleShot(0, lambda v=view: v.setFocus(Qt.FocusReason.OtherFocusReason))
+            if hasattr(view, '_apply_pty_resize'):
+                view._apply_pty_resize()
+            if hasattr(view, 'viewport'):
+                view.viewport().update()
+        except Exception:
+            pass
+
     def _save_session_at(self, index: int):
         if index is None or index < 0 or index >= len(getattr(self, '_term_sessions', [])):
             return
@@ -1602,13 +1626,8 @@ class OpsLogPanel(QWidget):
             return ''
 
     def _refresh_linux_query_buttons(self):
-        try:
-            from tools.intranet_llm import is_enabled
-            ready = is_enabled()
-        except Exception:
-            ready = False
         if hasattr(self, 'nl_query_btn'):
-            self.nl_query_btn.setEnabled(ready and not getattr(self, '_query_generating', False))
+            self.nl_query_btn.setEnabled(not getattr(self, '_query_generating', False))
         self._refresh_exec_query_button()
 
     def _refresh_exec_query_button(self, *_args):
@@ -1621,7 +1640,16 @@ class OpsLogPanel(QWidget):
         term = self._current_terminal()
         if term is not None:
             connected = bool(getattr(term, 'shell_alive', False))
-        self.exec_query_btn.setEnabled(bool(ok and connected and not getattr(self, '_query_wait_term', None)))
+        waiting = bool(getattr(self, '_query_wait_term', None))
+        has_ai_cmds = bool(getattr(self, '_harness_allowed_cmds', None)) and bool(text)
+        can_exec = bool(ok and connected and not waiting)
+        self.exec_query_btn.setEnabled(can_exec)
+        self.exec_query_btn.setVisible(bool(can_exec or waiting or has_ai_cmds))
+
+    def _set_last_fill_cmd(self, cmd: str):
+        self._last_fill_cmd = (cmd or '').strip()
+        if hasattr(self, 'cmd_fill_terminal_btn') and self.cmd_fill_terminal_btn is not None:
+            self.cmd_fill_terminal_btn.setVisible(bool(self._last_fill_cmd))
 
     def _generate_linux_query(self):
         if getattr(self, '_query_generating', False):
@@ -1652,7 +1680,7 @@ class OpsLogPanel(QWidget):
     def _finish_query_generation(self):
         self._query_generating = False
         set_button_busy(self.nl_query_btn, False)
-        self.nl_query_btn.setText('生成查询' if self.language == 'zh' else 'NL query')
+        self.nl_query_btn.setText('AI 生成' if self.language == 'zh' else 'NL query')
         self._refresh_linux_query_buttons()
 
     def _on_linux_query_ok(self, payload):
@@ -1822,7 +1850,7 @@ class OpsLogPanel(QWidget):
                 )
         self.log_file_combo.setCurrentIndex(pick)
         self.log_file_combo.blockSignals(False)
-        size_pick_combo(self.log_file_combo)
+        size_combo(self.log_file_combo, fill=True)
         self._log_files_loading = False
         self._refresh_output_context()
 
@@ -1891,7 +1919,7 @@ class OpsLogPanel(QWidget):
             if p:
                 self.service_combo.addItem('默认' if self.language == 'zh' else 'Default', p)
         self.service_combo.blockSignals(False)
-        size_pick_combo(self.service_combo)
+        size_combo(self.service_combo, fill=True)
         if self.service_combo.count():
             self.service_combo.setCurrentIndex(0)
             self._on_service_combo_changed()
@@ -1934,7 +1962,7 @@ class OpsLogPanel(QWidget):
         toolbar, tool_l = make_page_toolbar(divided=True)
         self._log_manual_toolbar = toolbar
         self.connect_btn = QPushButton()
-        apply_button(self.connect_btn, 'secondary', compact=True, icon='terminal', icon_size=16)
+        apply_button(self.connect_btn, 'primary', compact=True, icon='terminal', icon_size=16)
         self.connect_btn.clicked.connect(self._connect_session)
         self.toolbar_export_btn = QPushButton()
         apply_button(self.toolbar_export_btn, 'secondary', compact=True, icon='export', icon_size=16)
@@ -1955,7 +1983,11 @@ class OpsLogPanel(QWidget):
         # 左栏分段已能切到多机截取，工具栏不再重复放一个
         self.toolbar_export_btn.hide()
         tool_l.addWidget(self.toolbar_server_btn)
+        # 左侧当前主机卡和「更多操作」均已有服务器管理入口，顶栏不再重复占屏
+        self.toolbar_server_btn.hide()
         tool_l.addWidget(self.more_btn)
+        self.guide_btn = make_guide_button(self._start_guided_tour, self.language, toolbar)
+        tool_l.addWidget(self.guide_btn)
         tool_l.addStretch(1)
         tool_l.addWidget(self.toolbar_hint)
         root.addWidget(toolbar)
@@ -1990,7 +2022,7 @@ class OpsLogPanel(QWidget):
         left_scroll.setFrameShape(QFrame.Shape.NoFrame)
         left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         left_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        left_scroll.setMinimumWidth(260)
+        left_scroll.setMinimumWidth(356)
         self._left_scroll = left_scroll
         # 不设 MaximumWidth，交给 splitter 左右拖
         left_scroll.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
@@ -2037,7 +2069,7 @@ class OpsLogPanel(QWidget):
         self.server_title.setObjectName('section-title')
         pick_row.addWidget(self.server_title)
         self.server_combo = QComboBox()
-        size_pick_combo(self.server_combo)
+        size_combo(self.server_combo, fill=True)
         self.server_combo.currentIndexChanged.connect(self._on_server_combo_changed)
         self.server_combo.setMinimumWidth(0)
         pick_row.addStretch(1)
@@ -2084,7 +2116,7 @@ class OpsLogPanel(QWidget):
         form.setContentsMargins(0, 0, 0, 0)
         form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
         self.service_combo = QComboBox()
-        size_pick_combo(self.service_combo)
+        size_combo(self.service_combo, fill=True)
         self.service_combo.currentIndexChanged.connect(self._on_service_combo_changed)
         # 可绑目录：路径框 + 刷新日志列表
         path_wrap = QWidget()
@@ -2102,7 +2134,7 @@ class OpsLogPanel(QWidget):
         path_l.addWidget(self.refresh_logs_btn)
         # 目录下的 .log 文件下拉（按日期新→旧）
         self.log_file_combo = QComboBox()
-        size_pick_combo(self.log_file_combo)
+        size_combo(self.log_file_combo, fill=True)
         self.log_file_combo.currentIndexChanged.connect(self._on_log_file_combo_changed)
         self.keyword_edit = QLineEdit()
         size_line(self.keyword_edit, 'std')
@@ -2145,12 +2177,15 @@ class OpsLogPanel(QWidget):
         self.session_export_btn = QPushButton()
         apply_button(self.session_export_btn, 'secondary', compact=True, icon='export', icon_size=16)
         self.session_export_btn.clicked.connect(self._export_current_session)
-        # 一行：主动作「终端截取」在前，其余等宽排开
+        # 一行紧凑工具条：不再整行等比撑大成巨型按钮
         from PyQt6.QtWidgets import QSizePolicy as _SP
         for b in (self.run_grep_btn, self.tail_btn, self.preview_btn, self.session_export_btn):
-            b.setMinimumWidth(0)
-            b.setSizePolicy(_SP.Policy.Expanding, b.sizePolicy().verticalPolicy())
-            qbtn.addWidget(b, 1)
+            b.setObjectName('ops-compact-btn')
+            b.setFixedHeight(26)
+            b.setSizePolicy(_SP.Policy.Maximum, _SP.Policy.Fixed)
+            qbtn.addWidget(b, 0)
+        self.run_grep_btn.setProperty('primaryCompact', True)
+        qbtn.addStretch(1)
         sess_l.addLayout(qbtn)
         self.stream_note = QLabel()
         self.stream_note.setObjectName('field-hint')
@@ -2191,31 +2226,37 @@ class OpsLogPanel(QWidget):
         path_row.setSpacing(4)
         self.path_up_btn = QPushButton()
         apply_button(self.path_up_btn, 'ghost', compact=True)
+        self.path_up_btn.setObjectName('remote-up-btn')
         self.path_up_btn.clicked.connect(self._remote_go_up)
         self.path_go_btn = QPushButton()
         apply_button(self.path_go_btn, 'secondary', compact=True)
+        self.path_go_btn.setObjectName('remote-go-btn')
         self.path_go_btn.clicked.connect(self._remote_goto_path)
         self.path_refresh_btn = QPushButton()
         apply_button(self.path_refresh_btn, 'ghost', compact=True, icon='refresh', icon_size=16)
+        self.path_refresh_btn.setObjectName('remote-refresh-btn')
         self.path_refresh_btn.clicked.connect(self._refresh_remote_dir)
         self.download_btn = QPushButton()
         apply_button(self.download_btn, 'secondary', compact=True)
+        self.download_btn.setObjectName('remote-download-btn')
         self.download_btn.clicked.connect(self._download_selected_remote)
         self.use_path_btn = QPushButton()
         apply_button(self.use_path_btn, 'secondary', compact=True)
+        self.use_path_btn.setObjectName('remote-use-btn')
         self.use_path_btn.clicked.connect(self._use_selected_as_log_path)
-        # 一行：上级 / 刷新(图标) / 打开 / 下载 / 选用
+        # 一行紧凑工具按钮：↑ 上级 / ↻ / 打开 / ↓ 下载 / ✓ 选用（不再铺满整行）
         for b in (
             self.path_up_btn, self.path_refresh_btn, self.path_go_btn,
             self.download_btn, self.use_path_btn,
         ):
-            b.setMinimumWidth(0)
+            b.setObjectName('ops-compact-btn')
+            b.setFixedHeight(26)
             if b is self.path_refresh_btn:
-                b.setFixedWidth(34)
-                path_row.addWidget(b)
+                b.setFixedWidth(28)
             else:
-                b.setSizePolicy(QSizePolicy.Policy.Expanding, b.sizePolicy().verticalPolicy())
-                path_row.addWidget(b, 1)
+                b.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+            path_row.addWidget(b, 0)
+        path_row.addStretch(1)
         rb.addLayout(path_row)
         self.remote_tree = QTreeWidget()
         self.remote_tree.setObjectName('ops-remote-tree')
@@ -2392,29 +2433,38 @@ class OpsLogPanel(QWidget):
         session_l.setSpacing(8)
 
         top_bar = QHBoxLayout()
+        top_bar.setContentsMargins(10, 5, 10, 5)
+        top_bar.setSpacing(6)
         self.console_title = QLabel()
         self.console_title.setObjectName('section-title')
-        top_bar.addWidget(self.console_title)
+        self.console_title.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        top_bar.addWidget(self.console_title, 1)
         self.output_context_label = QLabel()
         self.output_context_label.setObjectName('small-label')
-        top_bar.addWidget(self.output_context_label, 1)
+        self.output_context_label.setMaximumWidth(320)
+        self.output_context_label.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        top_bar.addWidget(self.output_context_label)
         self.focus_term_btn = QPushButton()
         apply_button(self.focus_term_btn, 'ghost', compact=True)
-        self.focus_term_btn.clicked.connect(
-            lambda: self._current_terminal() and self._current_terminal().setFocus()
-        )
+        self.focus_term_btn.setObjectName('terminal-focus-btn')
+        self.focus_term_btn.clicked.connect(self._focus_current_terminal)
         self.clear_console_btn = QPushButton()
         apply_button(self.clear_console_btn, 'ghost', compact=True)
+        self.clear_console_btn.setObjectName('terminal-clear-btn')
         self.clear_console_btn.clicked.connect(
             lambda: self._current_terminal() and self._current_terminal().clear()
         )
         self.new_term_btn = QPushButton()
         apply_button(self.new_term_btn, 'ghost', compact=True)
+        self.new_term_btn.setObjectName('terminal-new-btn')
         self.new_term_btn.clicked.connect(self._add_term_tab)
         top_bar.addWidget(self.focus_term_btn)
         top_bar.addWidget(self.clear_console_btn)
         top_bar.addWidget(self.new_term_btn)
-        session_l.addLayout(top_bar)
+        terminal_header = QFrame()
+        terminal_header.setObjectName('ops-terminal-header')
+        terminal_header.setLayout(top_bar)
+        session_l.addWidget(terminal_header)
 
         # SSH Terminal Island: 外壳 TERM_CHROME + TERM_BORDER
         self.term_shell = QFrame()
@@ -2444,28 +2494,35 @@ class OpsLogPanel(QWidget):
         self._last_fill_cmd = ''
         self.terminal = self._create_terminal_tab('会话 1 · 未连接')
         term_shell_l.addWidget(self.term_tabs, 1)
-        # 命令栏贴在控制台底部，连上后和提示符同一侧，不再隔着整块终端。
-        cmd_row = QHBoxLayout()
+        session_l.addWidget(self.term_shell, 1)
+
+        # 命令栏独立置于终端下方浅色卡片中，避免深色背景导致次级按钮文字不可辨认
+        self.cmd_bar = QFrame()
+        self.cmd_bar.setObjectName('ops-cmd-bar')
+        cmd_row = QHBoxLayout(self.cmd_bar)
+        cmd_row.setContentsMargins(10, 8, 10, 8)
         cmd_row.setSpacing(8)
         self.cmd_input = QLineEdit()
-        size_line(self.cmd_input, 'std')
-        self.cmd_input.setPlaceholderText('输入命令后点「执行到当前终端」，或打开历史…')
+        self.cmd_input.setObjectName('ops-cmd-input')
+        size_line(self.cmd_input, 'compact')
+        self.cmd_input.setClearButtonEnabled(True)
+        self.cmd_input.setPlaceholderText('输入 Linux 命令回车执行，或输入中文点「AI 生成」…')
         self.cmd_input.returnPressed.connect(self._send_cmd_bar)
         # 兼容旧名
         self.cmd_history_combo = QComboBox()
         self.cmd_history_combo.hide()
-        # 「执行到当前终端」只保留输入框旁这一个（页头不再重复），作为会话模式唯一主按钮
         self.cmd_send_bottom_btn = QPushButton()
-        apply_button(self.cmd_send_bottom_btn, 'primary', compact=True)
+        apply_button(self.cmd_send_bottom_btn, 'primary', compact=True, icon='terminal', icon_size=14)
         self.cmd_send_bottom_btn.clicked.connect(self._send_cmd_bar)
         self.cmd_fill_terminal_btn = QPushButton()
         apply_button(self.cmd_fill_terminal_btn, 'secondary', compact=True)
         self.cmd_fill_terminal_btn.clicked.connect(self._fill_terminal_from_last_cmd)
+        self.cmd_fill_terminal_btn.hide()
         self.cmd_fill_btn = QPushButton()  # 「历史」
-        apply_button(self.cmd_fill_btn, 'ghost', compact=True)
+        apply_button(self.cmd_fill_btn, 'secondary', compact=True)
         self.cmd_fill_btn.clicked.connect(self._open_cmd_history_dialog)
         self.nl_query_btn = QPushButton()
-        apply_button(self.nl_query_btn, 'secondary', compact=True)
+        apply_button(self.nl_query_btn, 'fold', compact=True, icon='workbench', icon_size=14)
         self.nl_query_btn.clicked.connect(self._generate_linux_query)
         self._query_wait_term = None
         self._query_wait_timer = QTimer(self)
@@ -2476,6 +2533,7 @@ class OpsLogPanel(QWidget):
         apply_button(self.exec_query_btn, 'secondary', compact=True)
         self.exec_query_btn.clicked.connect(self._execute_linux_query)
         self.exec_query_btn.setEnabled(False)
+        self.exec_query_btn.hide()
         self.cmd_input.textChanged.connect(self._refresh_exec_query_button)
         cmd_row.addWidget(self.cmd_input, 1)
         cmd_row.addWidget(self.nl_query_btn)
@@ -2483,8 +2541,7 @@ class OpsLogPanel(QWidget):
         cmd_row.addWidget(self.cmd_fill_terminal_btn)
         cmd_row.addWidget(self.cmd_fill_btn)
         cmd_row.addWidget(self.cmd_send_bottom_btn)
-        term_shell_l.addLayout(cmd_row)
-        session_l.addWidget(self.term_shell, 1)
+        session_l.addWidget(self.cmd_bar)
         self._reload_cmd_history()
         self._rebuild_more_menu()
         self._refresh_header_session_status()
@@ -2517,6 +2574,29 @@ class OpsLogPanel(QWidget):
         bar_grid.setColumnStretch(0, 3)
         bar_grid.setColumnStretch(2, 2)
         bar_l.addLayout(bar_grid)
+        # 排障速查预设条：保存常用服务器组+日志路径+上下文，粘贴单号/TraceId 回车即刻捞日志
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(6)
+        self.preset_lbl = QLabel('排障预设:' if self.language == 'zh' else 'Preset:')
+        self.preset_lbl.setObjectName('small-label')
+        preset_row.addWidget(self.preset_lbl)
+        self.preset_combo = QComboBox()
+        size_pick_combo(self.preset_combo, 180)
+        self.preset_combo.currentIndexChanged.connect(self._on_log_preset_selected)
+        preset_row.addWidget(self.preset_combo)
+        self.save_preset_btn = QPushButton('存为预设' if self.language == 'zh' else 'Save preset')
+        apply_button(self.save_preset_btn, 'secondary', compact=True)
+        self.save_preset_btn.setFixedHeight(24)
+        self.save_preset_btn.setToolTip('将左侧当前勾选的服务器服务与上下文行数保存为常用单号排障预设')
+        self.save_preset_btn.clicked.connect(self._save_current_as_log_preset)
+        preset_row.addWidget(self.save_preset_btn)
+        self.del_preset_btn = QPushButton('删除预设' if self.language == 'zh' else 'Delete')
+        apply_button(self.del_preset_btn, 'ghost', compact=True)
+        self.del_preset_btn.setFixedHeight(24)
+        self.del_preset_btn.clicked.connect(self._delete_selected_log_preset)
+        preset_row.addWidget(self.del_preset_btn)
+        preset_row.addStretch(1)
+        bar_l.addLayout(preset_row)
         # 常用异常关键字快捷芯片（一键填入/追加，生产快速排障少敲字）
         quick_kw_row = QHBoxLayout()
         quick_kw_row.setSpacing(6)
@@ -2597,6 +2677,30 @@ class OpsLogPanel(QWidget):
         preview_head.addWidget(self.preview_open_btn)
         preview_head.addWidget(self.preview_copy_btn)
         preview_l.addLayout(preview_head)
+        self.stack_pin_banner = QFrame()
+        self.stack_pin_banner.setObjectName('ops-stack-pin-banner')
+        self.stack_pin_banner.setStyleSheet(
+            'QFrame#ops-stack-pin-banner {'
+            ' background: #F5F1FF; border: 1px solid #D7CCF6; border-radius: 8px;'
+            '}'
+            'QLabel#ops-stack-pin-text { color: #3A2A78; font-size: 12px; font-weight: 600; background: transparent; }'
+        )
+        pin_row = QHBoxLayout(self.stack_pin_banner)
+        pin_row.setContentsMargins(10, 6, 10, 6)
+        pin_row.setSpacing(8)
+        self.stack_pin_label = QLabel()
+        self.stack_pin_label.setObjectName('ops-stack-pin-text')
+        self.stack_pin_label.setWordWrap(True)
+        self.stack_pin_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        pin_row.addWidget(self.stack_pin_label, 1)
+        self.stack_pin_copy_btn = QPushButton('复制首帧' if self.language == 'zh' else 'Copy frame')
+        apply_button(self.stack_pin_copy_btn, 'secondary', compact=True)
+        self.stack_pin_copy_btn.setFixedHeight(24)
+        self.stack_pin_copy_btn.clicked.connect(self._copy_pinned_stack_frame)
+        pin_row.addWidget(self.stack_pin_copy_btn)
+        self._pinned_stack_summary = ''
+        self.stack_pin_banner.hide()
+        preview_l.addWidget(self.stack_pin_banner)
         self.result_preview = QPlainTextEdit()
         self.result_preview.setObjectName('ops-capture-preview')
         self.result_preview.setReadOnly(True)
@@ -2636,11 +2740,14 @@ class OpsLogPanel(QWidget):
         self.main_split.setStretchFactor(1, 1)
         install_splitter_prefs(
             self.main_split,
-            defaults=[260, 884],
-            defaults_for_extent=lambda extent: [260, max(480, extent - 260)],
+            defaults=[368, 776],
+            defaults_for_extent=lambda extent: [
+                max(356, min(420, int(extent * 0.32))),
+                max(480, extent - max(356, min(420, int(extent * 0.32)))),
+            ],
             page_id='ops-log',
-            tab_id='main',
-            min_sizes=[260, 480],
+            tab_id='main-v2',
+            min_sizes=[356, 480],
             accessible_name='日志排查主分隔',
         )
         # 允许把左侧拖宽看全路径/表单
@@ -2713,8 +2820,8 @@ class OpsLogPanel(QWidget):
                 split.setSizes([left.minimumWidth(), max(0, total - left.minimumWidth())])
 
     def _left_min_width(self) -> int:
-        """多机截取要看清地址与日志路径，左栏更宽；会话模式保持紧凑。"""
-        return 380 if getattr(self, '_work_mode', 'session') == 'export' else 260
+        """多机截取要看清地址与日志路径；会话模式也需保证按钮行与目录框不裁切。"""
+        return 400 if getattr(self, '_work_mode', 'session') == 'export' else 356
 
 
     def _capture_settings(self) -> dict:
@@ -2830,7 +2937,41 @@ class OpsLogPanel(QWidget):
             if idx >= 0:
                 self.server_combo.setCurrentIndex(idx)
         self.server_combo.blockSignals(False)
-        size_pick_combo(self.server_combo)
+        size_combo(self.server_combo, fill=True)
+
+    def _start_guided_tour(self):
+        zh = self.language == 'zh'
+        steps = [
+            (
+                self.server_toggle_btn,
+                '配置 SSH 服务器' if zh else 'Configure SSH servers',
+                '点击「管理」添加服务器 IP、账号密码/密钥以及各服务的日志路径，支持分组管理。'
+                if zh else
+                'Click Manage to add SSH hosts, credentials, and service log paths.',
+            ),
+            (
+                self.connect_btn,
+                '连接独立终端会话' if zh else 'Connect terminal session',
+                '选好服务器后点击紫色「连接本会话」，打开交互式终端；支持多标签同时连多台主机。'
+                if zh else
+                'Select a host and click Connect; each terminal tab keeps an independent SSH session.',
+            ),
+            (
+                self.mode_seg,
+                '单机排查 / 多机截取切换' if zh else 'Session vs. Multi-host capture',
+                '「会话」用于单机终端、预览日志与浏览远端目录；切到「多机截取」可并行检索并批量导出多台服务器日志。'
+                if zh else
+                'Use Session for single-host terminal/files, or Multi-host capture for parallel log export.',
+            ),
+            (
+                self.log_workspaces.tabBar(),
+                'AI 日志与系统排查' if zh else 'AI Log & System Investigation',
+                '切到顶部「AI 日志与系统排查」标签，可聚合扫描本地/远端日志并用内网大模型定位根因。'
+                if zh else
+                'Switch to the AI tab to scan logs, monitor Linux hosts, and analyze anomalies with your intranet LLM.',
+            ),
+        ]
+        start_guided_tour(self, steps, module_title='日志排查' if zh else 'Log Investigation', language=self.language)
 
     # ── 语言 ────────────────────────────────────────────
     def set_language(self, language):
@@ -2902,18 +3043,18 @@ class OpsLogPanel(QWidget):
             self.manage_cat_btn.setText('分类' if zh else 'Categories')
             self.manage_cat_btn.setToolTip('管理服务器分类（集成/模拟/自定义）' if zh else 'Manage server categories')
         self._fill_category_filter(preserve=True)
-        self.path_up_btn.setText('上级' if zh else 'Up')
+        self.path_up_btn.setText('↑ 上级' if zh else '↑ Up')
         self.path_up_btn.setToolTip('返回上一级目录' if zh else 'Parent directory')
         self.path_go_btn.setText('打开' if zh else 'Go')
         self.path_go_btn.setToolTip('打开上方路径中的目录' if zh else 'Open path')
         self.path_refresh_btn.setToolTip('刷新当前目录' if zh else 'Refresh')
-        self.download_btn.setText('下载' if zh else 'Download')
+        self.download_btn.setText('↓ 下载' if zh else '↓ Save')
         self.download_btn.setToolTip(
             '把选中的文件下载到本机。文件夹请双击进入后再选文件'
             if zh else
             'Download the selected file. Open a folder and pick a file'
         )
-        self.use_path_btn.setText('选用' if zh else 'Use')
+        self.use_path_btn.setText('✓ 选用' if zh else '✓ Use')
         self.use_path_btn.setToolTip(
             '目录：绑定为日志目录并刷新文件列表；文件：绑定父目录并选中该日志'
             if zh else
@@ -2925,10 +3066,10 @@ class OpsLogPanel(QWidget):
             'Double-click folder/file; Use to bind log dir or file.'
         )
         self.preview_btn.setText('预览' if zh else 'Preview')
-        self.run_grep_btn.setText('终端截取' if zh else 'Grep')
+        self.run_grep_btn.setText('▷ 截取' if zh else '▷ Grep')
         self.tail_btn.setText('看尾部' if zh else 'Tail')
         if hasattr(self, 'session_export_btn'):
-            self.session_export_btn.setText('导出日志' if zh else 'Export')
+            self.session_export_btn.setText('导出' if zh else 'Export')
             self.session_export_btn.setToolTip(
                 '按当前服务/日志文件/关键字导出到本地（关键字建文件夹，文件名为 IP-服务.log）'
                 if zh else
@@ -3077,9 +3218,9 @@ class OpsLogPanel(QWidget):
                     connected = bool(s.get('client') and s.get('connected'))
                 self._apply_tab_chrome(i, connected=connected)
         if hasattr(self, 'nl_query_btn'):
-            self.nl_query_btn.setText('生成查询' if zh else 'NL query')
+            self.nl_query_btn.setText('AI 生成' if zh else 'NL query')
             self.nl_query_btn.setToolTip(
-                '把中文排查意图转成只读 Linux 命令，禁止删除/重启' if zh else 'Natural language to read-only Linux commands'
+                '把中文排查意图转成只读 Linux 命令（禁止删除/重启）' if zh else 'Natural language to read-only Linux commands'
             )
             self.exec_query_btn.setText('执行查询' if zh else 'Run query')
             self.exec_query_btn.setToolTip(
@@ -3088,7 +3229,7 @@ class OpsLogPanel(QWidget):
             self._refresh_linux_query_buttons()
         if hasattr(self, 'cmd_input'):
             self.cmd_input.setPlaceholderText(
-                '中文排查意图或 Linux 命令…' if zh else 'Chinese intent or Linux command…'
+                '输入 Linux 命令回车执行，或输入中文点「AI 生成」…' if zh else 'Enter Linux command to run, or Chinese intent for AI query…'
             )
         self._update_connect_button_text()
 
@@ -3123,16 +3264,19 @@ class OpsLogPanel(QWidget):
                     w.setMinimumHeight(0)
         install_splitter_prefs(
             self.main_split,
-            defaults=[260, 884] if mode != 'narrow' else [240, 420],
-            defaults_for_extent=(lambda extent: [260, max(400, extent - 260)])
+            defaults=[368, 776] if mode != 'narrow' else [240, 420],
+            defaults_for_extent=(lambda extent: [
+                max(356, min(420, int(extent * 0.32))),
+                max(400, extent - max(356, min(420, int(extent * 0.32)))),
+            ])
                 if mode != 'narrow' else None,
             page_id='ops-log',
-            tab_id='main',
+            tab_id='main-v2',
             bucket=layout_bucket(mode),
             min_sizes=(
                 [200, 220] if mode == 'narrow'
-                else [260, 400] if mode == 'compact'
-                else [260, 480]
+                else [320, 400] if mode == 'compact'
+                else [356, 480]
             ),
             accessible_name='日志排查主分隔',
         )
@@ -3303,6 +3447,7 @@ class OpsLogPanel(QWidget):
             self.tail_spin.setValue(int(s.get('tail_lines') or 100))
         if hasattr(self, 'export_dir_edit'):
             self.export_dir_edit.setText(str(s.get('export_dir') or ''))
+        self._reload_log_presets_combo(s.get('presets'))
         # 会话模式默认展示远端目录；设置项仅控制「是否默认展开」
         if hasattr(self, 'remote_toggle_btn'):
             show = bool(s.get('show_remote_browser', True))
@@ -3494,18 +3639,26 @@ class OpsLogPanel(QWidget):
         worker.finished_err.connect(self._on_list_ssh_test_err)
         worker.finished.connect(self._on_list_ssh_test_done)
         self._ssh_test_worker = worker
+        if getattr(self, '_list_ssh_loading', None) is None:
+            from ui.aurora_progress import AuroraProgress
+            self._list_ssh_loading = AuroraProgress(self)
+        self._list_ssh_loading.start_busy(f'正在测试 SSH：{name}…' if zh else f'Testing SSH: {name}…')
         worker.start()
 
     def _on_list_ssh_test_done(self):
         return
 
     def _on_list_ssh_test_ok(self, result: dict):
+        if getattr(self, '_list_ssh_loading', None) is not None:
+            self._list_ssh_loading.finish('SSH 连通正常' if self.language == 'zh' else 'SSH reachable')
         text = format_connection_ok(result, self.language)
         self.session_status.setText(text.replace('\n', '  ·  '))
         show_success(self, 'PengTools · SSH', text)
 
     def _on_list_ssh_test_err(self, message: str):
         zh = self.language == 'zh'
+        if getattr(self, '_list_ssh_loading', None) is not None:
+            self._list_ssh_loading.fail('SSH 连接失败' if zh else 'SSH failed')
         msg = message or ('连接失败' if zh else 'Connection failed')
         self.session_status.setText(('测试失败：' if zh else 'Failed: ') + msg)
         show_error(self, 'PengTools · SSH', msg)
@@ -3630,6 +3783,43 @@ class OpsLogPanel(QWidget):
         self._set_cmd_bar_text(cmd)
         if hasattr(self, 'cmd_input'):
             self.cmd_input.setFocus()
+
+    def receive_command_from_library(self, command: str) -> bool:
+        """接收来自「命令库」的命令并填入终端命令栏（绝不自动执行）。"""
+        raw = str(command or '').strip()
+        if not raw:
+            return False
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith('#')]
+        cmd = ' && '.join(lines) if len(lines) <= 2 else (lines[0] if lines else raw)
+        if hasattr(self, 'log_workspaces'):
+            self.log_workspaces.setCurrentIndex(0)
+        if hasattr(self, '_set_work_mode'):
+            self._set_work_mode('session', persist=False)
+        self._set_last_fill_cmd(cmd)
+        self._set_cmd_bar_text(cmd)
+        zh = self.language == 'zh'
+        if hasattr(self, 'toolbar_hint') and self.toolbar_hint is not None:
+            self.toolbar_hint.setText(
+                '已从命令库填入命令（未自动执行），请核对目标主机与参数后按回车执行'
+                if zh else
+                'Command filled from library (not executed yet); review host & params before running.'
+            )
+        return True
+
+    def open_ai_workspace_with_prompt(self, prompt: str = '') -> bool:
+        """切换到「AI 日志与系统排查」并预填问题上下文（不自动发送）。"""
+        if hasattr(self, 'log_workspaces'):
+            self.log_workspaces.setCurrentIndex(1)
+        if getattr(self, 'log_analysis_workspace', None) is None:
+            self._open_log_analysis(1)
+        ws = getattr(self, 'log_analysis_workspace', None)
+        if ws is None:
+            return False
+        text = str(prompt or '').strip()
+        if text and hasattr(ws, 'input') and ws.input is not None:
+            ws.input.setPlainText(text)
+            ws.input.setFocus()
+        return True
 
     def _disconnect_session(self):
         """只断开当前标签，不影响其它会话标签。"""
@@ -4132,6 +4322,7 @@ class OpsLogPanel(QWidget):
             self,
             '下载到本机' if zh else 'Download to',
             start,
+            options=QFileDialog.Option.DontUseNativeDialog,
         )
         if not local:
             return
@@ -4196,7 +4387,7 @@ class OpsLogPanel(QWidget):
                 context_lines=int(cap.get('context_lines') or 20),
                 case_insensitive=bool(cap.get('case_insensitive', True)),
             )
-            self._last_fill_cmd = cmd
+            self._set_last_fill_cmd(cmd)
             self._console_append(f'[预览] {cmd}')
             term = self._current_terminal()
             if term is not None:
@@ -4227,7 +4418,7 @@ class OpsLogPanel(QWidget):
         except OpsSshError as exc:
             show_warning(self, 'PengTools', str(exc))
             return
-        self._last_fill_cmd = cmd
+        self._set_last_fill_cmd(cmd)
         term.setFocus()
         # 打进当前会话，不要误写到第一个标签页
         term.send_command_line(cmd)
@@ -4248,7 +4439,7 @@ class OpsLogPanel(QWidget):
         import shlex
         # 默认看尾部；若需要实时跟踪可在终端手输 tail -f
         cmd = f'tail -n {int(n)} -- {shlex.quote(path)}'
-        self._last_fill_cmd = cmd
+        self._set_last_fill_cmd(cmd)
         term.setFocus()
         term.send_command_line(cmd)
 
@@ -4291,7 +4482,6 @@ class OpsLogPanel(QWidget):
             host.setFlags(
                 Qt.ItemFlag.ItemIsEnabled
                 | Qt.ItemFlag.ItemIsUserCheckable
-                | Qt.ItemFlag.ItemIsAutoTristate
             )
             host.setCheckState(0, Qt.CheckState.Checked if server.get('enabled', True) else Qt.CheckState.Unchecked)
             host.setData(0, Qt.ItemDataRole.UserRole, {'type': 'server', 'server_id': server.get('id')})
@@ -4347,19 +4537,44 @@ class OpsLogPanel(QWidget):
         if column != 0 or item is None:
             return
         data = item.data(0, Qt.ItemDataRole.UserRole)
-        if not isinstance(data, dict) or data.get('type') != 'server':
+        if not isinstance(data, dict):
             return
-        # 服务器勾选 → 同步子服务
-        state = item.checkState(0)
+        node_type = data.get('type')
         tree = self.export_server_list
-        tree.blockSignals(True)
-        for i in range(item.childCount()):
-            ch = item.child(i)
-            if ch is None or not (ch.flags() & Qt.ItemFlag.ItemIsEnabled):
-                continue
-            if ch.flags() & Qt.ItemFlag.ItemIsUserCheckable:
-                ch.setCheckState(0, state if state != Qt.CheckState.PartiallyChecked else Qt.CheckState.Checked)
-        tree.blockSignals(False)
+        if node_type == 'server':
+            state = item.checkState(0)
+            if state == Qt.CheckState.PartiallyChecked:
+                return
+            tree.blockSignals(True)
+            for i in range(item.childCount()):
+                ch = item.child(i)
+                if ch is None or not (ch.flags() & Qt.ItemFlag.ItemIsEnabled):
+                    continue
+                if ch.flags() & Qt.ItemFlag.ItemIsUserCheckable:
+                    ch.setCheckState(0, state)
+            tree.blockSignals(False)
+        elif node_type == 'service':
+            parent = item.parent()
+            if parent is None:
+                return
+            total = 0
+            checked = 0
+            for i in range(parent.childCount()):
+                ch = parent.child(i)
+                if ch is not None and (ch.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+                    total += 1
+                    if ch.checkState(0) == Qt.CheckState.Checked:
+                        checked += 1
+            if total > 0:
+                if checked == 0:
+                    p_state = Qt.CheckState.Unchecked
+                elif checked == total:
+                    p_state = Qt.CheckState.Checked
+                else:
+                    p_state = Qt.CheckState.PartiallyChecked
+                tree.blockSignals(True)
+                parent.setCheckState(0, p_state)
+                tree.blockSignals(False)
 
     def _on_export_tree_context_menu(self, pos):
         """导出树右键菜单：选择/清除指定日志文件。"""
@@ -4538,29 +4753,170 @@ class OpsLogPanel(QWidget):
         return str(path or '')
 
     def _preview_result_row(self, row: int):
-        """右侧预览选中结果的截取内容，并高亮关键字。"""
+        """右侧预览选中结果的截取内容，并高亮关键字与置顶首个业务异常栈帧。"""
         zh = self.language == 'zh'
         path = self._result_row_path(row)
         if not path or not os.path.isfile(path):
             self.result_preview.clear()
+            if hasattr(self, 'stack_pin_banner'):
+                self.stack_pin_banner.hide()
+                self._pinned_stack_summary = ''
             msg_item = self.result_table.item(row, 2) if row >= 0 else None
             self.preview_title.setText(msg_item.text() if msg_item is not None else '')
             return
-        limit = 2 * 1024 * 1024
+        limit = 256 * 1024
         try:
             with open(path, 'rb') as stream:
                 raw = stream.read(limit + 1)
         except OSError as exc:
             self.result_preview.setPlainText(str(exc))
+            if hasattr(self, 'stack_pin_banner'):
+                self.stack_pin_banner.hide()
             return
         truncated = len(raw) > limit
         text = raw[:limit].decode('utf-8', errors='replace')
         self.result_preview.setPlainText(text)
         lines = text.count('\n') + (1 if text and not text.endswith('\n') else 0)
         name = os.path.basename(path)
-        suffix = ('（仅显示前 2MB）' if zh else ' (first 2MB)') if truncated else ''
+        suffix = ('（仅预览前 256KB，完整内容双击打开本地文件）' if zh else ' (first 256KB)') if truncated else ''
         self.preview_title.setText(f'{name} · {lines} 行{suffix}' if zh else f'{name} · {lines} lines{suffix}')
+        self._update_stack_pin_banner(text)
         self._highlight_preview_terms()
+
+    def _update_stack_pin_banner(self, text: str):
+        if not hasattr(self, 'stack_pin_banner'):
+            return
+        sample = str(text or '')[:65536]
+        if ('Exception' not in sample and 'Error' not in sample and 'Throwable' not in sample) or '\tat ' not in sample and '  at ' not in sample:
+            self.stack_pin_banner.hide()
+            self._pinned_stack_summary = ''
+            return
+        try:
+            from tools.text_dev_helpers import extract_java_stack
+            info = extract_java_stack(sample)
+        except Exception:
+            self.stack_pin_banner.hide()
+            self._pinned_stack_summary = ''
+            return
+        exc_name = str(info.get('first_exception') or '').strip()
+        exc_msg = str(info.get('first_message') or '').strip()
+        biz_at = str(info.get('first_business_at') or '').strip()
+        if not exc_name and not biz_at:
+            self.stack_pin_banner.hide()
+            self._pinned_stack_summary = ''
+            return
+        head = f'{exc_name}: {exc_msg[:80]}' if exc_name and exc_msg else (exc_name or 'Java 异常')
+        pin_text = f'📍 业务首帧定位：{head}' + (f'\n    ↳ {biz_at}' if biz_at else '')
+        self._pinned_stack_summary = str(info.get('summary') or pin_text)
+        self.stack_pin_label.setText(pin_text)
+        self.stack_pin_banner.show()
+
+    def _copy_pinned_stack_frame(self):
+        from PyQt6.QtWidgets import QApplication
+        if self._pinned_stack_summary:
+            QApplication.clipboard().setText(self._pinned_stack_summary)
+
+    def _reload_log_presets_combo(self, presets=None, select_id: str = ''):
+        if not hasattr(self, 'preset_combo'):
+            return
+        zh = self.language == 'zh'
+        items = list(presets) if isinstance(presets, list) else list(load_log_settings().get('presets') or [])
+        self.preset_combo.blockSignals(True)
+        self.preset_combo.clear()
+        self.preset_combo.addItem(
+            '选择单号排障预设（自动勾选集群与上下文）…' if zh else 'Select log preset…',
+            None,
+        )
+        sel_idx = 0
+        for idx, p in enumerate(items, 1):
+            n_targets = len(p.get('selected_keys') or [])
+            self.preset_combo.addItem(f"{p.get('name')}（{n_targets} 路）", p)
+            if select_id and p.get('id') == select_id:
+                sel_idx = idx
+        self.preset_combo.setCurrentIndex(sel_idx)
+        self.preset_combo.blockSignals(False)
+        if hasattr(self, 'del_preset_btn'):
+            self.del_preset_btn.setEnabled(sel_idx > 0)
+
+    def _on_log_preset_selected(self, index: int):
+        if not hasattr(self, 'preset_combo'):
+            return
+        preset = self.preset_combo.itemData(index)
+        if hasattr(self, 'del_preset_btn'):
+            self.del_preset_btn.setEnabled(isinstance(preset, dict))
+        if not isinstance(preset, dict):
+            return
+        wanted = set(preset.get('selected_keys') or [])
+        tree = self.export_server_list
+        tree.blockSignals(True)
+
+        def _apply_node(node):
+            for i in range(node.childCount()):
+                ch = node.child(i)
+                data = ch.data(0, Qt.ItemDataRole.UserRole)
+                if isinstance(data, dict) and data.get('type') == 'service':
+                    jk = str(data.get('job_key') or '')
+                    if ch.flags() & Qt.ItemFlag.ItemIsUserCheckable:
+                        ch.setCheckState(0, Qt.CheckState.Checked if jk in wanted else Qt.CheckState.Unchecked)
+                _apply_node(ch)
+                if isinstance(data, dict) and data.get('type') == 'server':
+                    total = sum(1 for k in range(ch.childCount()) if ch.child(k).flags() & Qt.ItemFlag.ItemIsUserCheckable)
+                    checked = sum(1 for k in range(ch.childCount()) if ch.child(k).checkState(0) == Qt.CheckState.Checked)
+                    if total > 0:
+                        ch.setCheckState(
+                            0,
+                            Qt.CheckState.Unchecked if checked == 0 else (
+                                Qt.CheckState.Checked if checked == total else Qt.CheckState.PartiallyChecked
+                            ),
+                        )
+
+        _apply_node(tree.invisibleRootItem())
+        tree.blockSignals(False)
+        self._refresh_export_selection()
+        if hasattr(self, 'export_context'):
+            self.export_context.setValue(int(preset.get('context_lines') or 20))
+        self.export_keyword.setPlaceholderText(
+            f"已套用「{preset.get('name')}」：直接粘贴业务单号 / TraceId 回车即刻捞日志"
+            if self.language == 'zh' else
+            f"Preset [{preset.get('name')}]: paste TraceId / OrderNo and press Enter"
+        )
+        self.export_keyword.setFocus()
+        self.export_keyword.selectAll()
+
+    def _save_current_as_log_preset(self):
+        zh = self.language == 'zh'
+        selected = self._selected_export_keys()
+        if not selected:
+            show_warning(self, '排障预设' if zh else 'Log Preset', '请先在左侧勾选要纳入预设的服务器与服务日志路径。' if zh else 'Check at least one service path first.')
+            return
+        dlg = QInputDialog(self)
+        dlg.setWindowTitle('保存排障速查预设' if zh else 'Save Log Preset')
+        dlg.setLabelText('预设名称（例如：车险核心投保集群 / 支付网关排障）' if zh else 'Preset name:')
+        dlg.setOkButtonText('保存' if zh else 'Save')
+        dlg.setCancelButtonText('取消' if zh else 'Cancel')
+        if not dlg.exec():
+            return
+        name = (dlg.textValue() or '').strip()
+        if not name:
+            return
+        ctx = int(self.export_context.value()) if hasattr(self, 'export_context') else 20
+        try:
+            presets = upsert_log_preset(name, selected, context_lines=ctx)
+        except OpsSshError as exc:
+            show_warning(self, '排障预设' if zh else 'Log Preset', str(exc))
+            return
+        saved_id = next((str(p.get('id') or '') for p in presets if p.get('name') == name), '')
+        self._reload_log_presets_combo(presets, select_id=saved_id)
+        show_success(self, '排障预设' if zh else 'Log Preset', f'已保存预设「{name}」（共 {len(selected)} 路日志），下次选择后粘贴单号回车即可并发截取。')
+
+    def _delete_selected_log_preset(self):
+        if not hasattr(self, 'preset_combo'):
+            return
+        preset = self.preset_combo.currentData()
+        if not isinstance(preset, dict):
+            return
+        presets = delete_log_preset(str(preset.get('id') or ''))
+        self._reload_log_presets_combo(presets)
 
     def _highlight_preview_terms(self):
         from PyQt6.QtGui import QColor, QTextCharFormat, QTextCursor, QTextDocument
@@ -4576,7 +4932,7 @@ class OpsLogPanel(QWidget):
             if not term:
                 continue
             cursor = QTextCursor(doc)
-            while len(selections) < 3000:
+            while len(selections) < 300:
                 cursor = doc.find(term, cursor, QTextDocument.FindFlag(0))
                 if cursor.isNull():
                     break
@@ -4607,6 +4963,7 @@ class OpsLogPanel(QWidget):
             self,
             '选择导出目录' if self.language == 'zh' else 'Export folder',
             start,
+            options=QFileDialog.Option.DontUseNativeDialog,
         )
         if path:
             remember_dialog_path('ops_log_export_dir', path, is_directory=True)
@@ -4675,6 +5032,7 @@ class OpsLogPanel(QWidget):
             self,
             '选择导出文件夹' if zh else 'Choose export folder',
             start_dir,
+            options=QFileDialog.Option.DontUseNativeDialog,
         )
         if not path_pick:
             return
@@ -4696,6 +5054,9 @@ class OpsLogPanel(QWidget):
         case_i = bool(cap.get('case_insensitive', True))
         self._persist_settings_from_ui()
         self._running = True
+        self._capture_terms = [keyword] + [k for k in extras if k]
+        self._result_rows = {}
+        self._preview_has_hits = False
         if hasattr(self, 'session_export_btn'):
             self.session_export_btn.setEnabled(False)
         if hasattr(self, 'export_btn'):
@@ -4706,7 +5067,10 @@ class OpsLogPanel(QWidget):
             self.result_table.setRowCount(0)
         if hasattr(self, 'send_to_ai_btn'):
             self.send_to_ai_btn.setEnabled(False)
-        self.status_label.setText('正在导出当前日志…' if zh else 'Exporting current log…')
+        busy_msg = '正在后台流式导出日志…' if zh else 'Exporting current log…'
+        self.status_label.setText(busy_msg)
+        self.session_status.setText(busy_msg)
+        self._session_hint(busy_msg)
         bridge = self._bridge
         job = {
             'server': server,
@@ -4884,9 +5248,9 @@ class OpsLogPanel(QWidget):
             self.result_table.setItem(row, col, item)
         if ok and result.get('local_path') and hasattr(self, 'send_to_ai_btn'):
             self.send_to_ai_btn.setEnabled(True)
-        # 自动预览：优先第一个有命中的结果；全都 0 命中时至少展示第一个成功的
+        # 自动预览：仅在多机截取工作区可见时渲染预览，避免在隐藏面板上做大文本排版阻塞主线程
         hits = int(result.get('line_count') or 0) if ok else 0
-        if ok and result.get('local_path'):
+        if ok and result.get('local_path') and hasattr(self, 'capture_workspace') and self.capture_workspace.isVisible():
             if not self.result_preview.toPlainText() or (hits and not getattr(self, '_preview_has_hits', False)):
                 self._preview_has_hits = bool(hits)
                 self.result_table.setCurrentCell(row, 0)
@@ -4902,18 +5266,25 @@ class OpsLogPanel(QWidget):
         self._refresh_export_selection()
         ok_n = sum(1 for r in results if r.get('ok'))
         hits = sum(int(r.get('line_count') or 0) for r in results if r.get('ok'))
-        self.status_label.setText(
-            f'完成：{ok_n}/{len(results)} 成功' if self.language == 'zh' else f'Done: {ok_n}/{len(results)}'
-        )
+        done_msg = f'完成：{ok_n}/{len(results)} 成功' if self.language == 'zh' else f'Done: {ok_n}/{len(results)}'
+        self.status_label.setText(done_msg)
+        self._update_session_status_label()
         paths = [str(r.get('local_path') or '') for r in (results or []) if r.get('ok') and r.get('local_path')]
         if paths:
             parent = os.path.dirname(paths[0])
-            self.status_label.setText(
-                (f'完成 {ok_n}/{len(results)} · 共 {hits} 行 · {parent}'
-                 if self.language == 'zh' else
-                 f'Done {ok_n}/{len(results)} · {hits} lines · {parent}')
+            summary = (
+                f'完成 {ok_n}/{len(results)} · 共 {hits} 行 · {parent}'
+                if self.language == 'zh' else
+                f'Done {ok_n}/{len(results)} · {hits} lines · {parent}'
             )
-            self._offer_open_export(paths)
+            self.status_label.setText(summary)
+            self._session_hint(summary)
+            QTimer.singleShot(0, lambda p=list(paths): self._offer_open_export(p))
+        elif results:
+            first_err = next((str(r.get('message') or '') for r in results if not r.get('ok') and r.get('message')), '')
+            if first_err:
+                self._session_hint(first_err)
+                show_warning(self, 'PengTools', first_err)
 
     def _append_quick_keyword(self, term: str) -> None:
         """向多机截取关键字栏智能追加常用异常关键字（自动去重）。"""
@@ -5033,4 +5404,8 @@ class OpsLogPanel(QWidget):
                 self._close_session_resources(sess)
             except Exception:
                 pass
+        try:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
         super().closeEvent(event)

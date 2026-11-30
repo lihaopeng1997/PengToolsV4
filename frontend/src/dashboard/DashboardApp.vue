@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, nextTick, onMounted, onUnmounted } from 'vue'
 import type { BridgeApi, HomeActionResult } from '../shared/bridge'
-import type { DashboardSummary, StageKey } from './types'
+import type { DashboardSummary, MonthlyWorkLogItem, StageKey } from './types'
 import IconSprite from './IconSprite.vue'
 import PrismIcon from '../shared/components/PrismIcon.vue'
 import HomeHero from './components/HomeHero.vue'
@@ -30,8 +30,48 @@ const error = computed(() => props.state.error)
 const isDemoMode = computed(() => Boolean(summary.value?.is_demo || summary.value?.stats?.is_demo))
 
 const isHidden = ref(false)
-// 「需要关注」切到看板时占满整行
+// 「项目进度」切到看板（或尚无需求走空看板）时整行铺展，同时自动重排第 2 行便当格消除右侧空白
 const boardView = ref<'list' | 'board'>('list')
+const isBoardWide = computed(() => boardView.value === 'board' || !(summary.value?.progress?.board?.length))
+
+const HOME_MODE_KEY = 'pengtools.home.mode'
+function loadHomeMode(): 'simple' | 'full' {
+  try {
+    return window.localStorage.getItem(HOME_MODE_KEY) === 'simple' ? 'simple' : 'full'
+  } catch {
+    return 'full'
+  }
+}
+const homeMode = ref<'simple' | 'full'>(loadHomeMode())
+const pendingHomeMode = ref<'simple' | 'full' | null>(null)
+const modeSwitching = ref(false)
+let modeSwitchTimer = 0
+let modeRevealTimer = 0
+
+function setHomeMode(mode: 'simple' | 'full'): void {
+  if (homeMode.value === mode && !modeSwitching.value) return
+  if (pendingHomeMode.value === mode && modeSwitching.value) return
+  window.clearTimeout(modeSwitchTimer)
+  window.clearTimeout(modeRevealTimer)
+  pendingHomeMode.value = mode
+  modeSwitching.value = true
+  try {
+    window.localStorage.setItem(HOME_MODE_KEY, mode)
+  } catch {
+    // 忽略受限环境存储异常
+  }
+  // 先让切换提示与微加载环立即绘制一帧，避免大卡片同步挂载时感觉「卡住没反应」
+  window.requestAnimationFrame(() => {
+    modeSwitchTimer = window.setTimeout(() => {
+      homeMode.value = mode
+      modeRevealTimer = window.setTimeout(() => {
+        modeSwitching.value = false
+        pendingHomeMode.value = null
+        showToast(mode === 'simple' ? '已切换为「简洁视图」' : '已切换为「完整视图」')
+      }, 150)
+    }, 110)
+  })
+}
 
 function onVisibilityChange() {
   if (typeof document !== 'undefined') {
@@ -59,6 +99,8 @@ onUnmounted(() => {
     document.removeEventListener('visibilitychange', onVisibilityChange)
     document.body.classList.remove('page-hidden')
   }
+  window.clearTimeout(modeSwitchTimer)
+  window.clearTimeout(modeRevealTimer)
   removeWebRipples?.()
   removeWebRipples = null
 })
@@ -77,6 +119,7 @@ const drawer = ref<{ open: boolean; mode: 'detail' | 'create'; id: string | null
   group: null,
 })
 const busyId = ref<string | null>(null)
+const busyNoteKey = ref<string | null>(null)
 const toast = ref('')
 let toastTimer = 0
 const boardRef = ref<{ $el?: HTMLElement } | null>(null)
@@ -205,7 +248,12 @@ function onOpenRequirementSection(reqId?: string | null, section?: string | null
   }
 }
 
-function onWriteDaily(): void {
+function onWriteDaily(date?: string): void {
+  const target = String(date || '').trim()
+  if (target && canAct.value) {
+    void act({ action: 'open_daily', date: target })
+    return
+  }
   onNavClick(9)
 }
 
@@ -228,12 +276,38 @@ async function onCalendarSetDate(id?: string | null, date?: string | null): Prom
   }
 }
 
-async function onAddDayNote(date: string, text: string): Promise<void> {
-  const result = await act({ action: 'add_day_note', date, text })
+function onOpenQuickJot(): void {
+  if (canAct.value) {
+    void act({ action: 'open_quick_jot' })
+    return
+  }
+  onWriteDaily()
+}
+
+async function onAddDayNote(date: string, text: string, field = 'completed'): Promise<void> {
+  const result = await act({ action: 'add_day_note', date, text, field })
   if (!result.ok) {
     showToast(result.error || '记录失败')
   } else {
-    showToast(`已记录到 ${date} 工作足迹`)
+    showToast(`已记录到 ${date}，并同步到日报`)
+  }
+}
+
+async function onDeleteDayNote(date: string, item: MonthlyWorkLogItem): Promise<void> {
+  const key = `${date}|${item.field}|${item.index}|${item.text}`
+  busyNoteKey.value = key
+  const result = await act({
+    action: 'delete_day_note',
+    date,
+    text: item.text,
+    field: item.field,
+    index: item.index,
+  })
+  busyNoteKey.value = null
+  if (!result.ok) {
+    showToast(result.error || '删除失败')
+  } else {
+    showToast('已删除该条记录，并同步更新日报')
   }
 }
 
@@ -249,9 +323,9 @@ function onRetry(): void {
 <template>
   <IconSprite />
 
-  <div v-if="summary" class="dashboard-root" :class="{ 'page-hidden': isHidden }">
-    <!-- 首页便当格：主卡（问候+搜索）| 本月上线日历 → 阶段进度 | 需要关注 | 日报+常用工具 → 本月上线任务 | 上线总览 -->
-    <div class="bento">
+  <div v-if="summary" class="dashboard-root" :class="{ 'page-hidden': isHidden, 'is-mode-switching': modeSwitching }">
+    <!-- 首页便当格：支持「简洁 / 完整」切换；简洁视图只保留主卡、常用工具和项目进度 -->
+    <div class="bento" :class="{ 'is-board': isBoardWide, 'is-simple': homeMode === 'simple' }">
       <HomeHero
         class="home-hero b-hero"
         :greeting="summary.greeting"
@@ -263,30 +337,39 @@ function onRetry(): void {
         :tools="summary.tools"
         :focus="focus"
         :is-demo="isDemoMode"
+        :home-mode="pendingHomeMode || homeMode"
+        :mode-switching="modeSwitching"
         @write-daily="onWriteDaily"
+        @open-quick-jot="onOpenQuickJot"
         @create-requirement="onCreateRequirement"
         @focus-stage="onFocusStage"
         @rename="onRename"
         @open-requirement="onOpenRequirement"
         @navigate="onNavClick"
+        @update:home-mode="setHomeMode"
       />
 
       <CalendarTile
+        v-if="homeMode === 'full'"
         class="b-cal"
         :board="summary.progress?.board"
         :tasks="summary.monthly_release_tasks"
         :logs="summary.monthly_logs"
         :busy-id="busyId"
+        :busy-note-key="busyNoteKey"
         @open-requirement="onOpenRequirement"
         @open-requirement-section="onOpenRequirementSection"
         @set-release-date="onCalendarSetDate"
         @add-day-note="onAddDayNote"
+        @delete-day-note="onDeleteDayNote"
         @open-daily="onWriteDaily"
+        @open-quick-jot="onOpenQuickJot"
         @create-requirement="onCreateRequirement"
         @open-manager="() => onNavClick(10)"
       />
 
       <StageTile
+        v-if="homeMode === 'full'"
         class="b-stage"
         :progress="summary.progress"
         :focus="focus"
@@ -296,7 +379,7 @@ function onRetry(): void {
       <ProgressBoard
         ref="boardRef"
         class="home-board b-focus"
-        :class="{ wide: boardView === 'board' }"
+        :class="{ wide: isBoardWide || homeMode === 'simple' }"
         :progress="summary.progress"
         :focus="focus"
         :busy-id="busyId"
@@ -311,7 +394,7 @@ function onRetry(): void {
       />
 
       <div class="b-side">
-        <DailyTile :stats="summary.stats" @write-daily="onWriteDaily" />
+        <DailyTile v-if="homeMode === 'full'" :stats="summary.stats" @write-daily="onWriteDaily" />
         <QuickTools
           :tools="summary.tools"
           @navigate="onNavClick"
@@ -319,7 +402,7 @@ function onRetry(): void {
       </div>
     </div>
 
-    <div class="home-grid">
+    <div v-if="homeMode === 'full'" class="home-grid">
       <div class="home-left">
         <MonthlyTasks
           :tasks="summary.monthly_release_tasks"
@@ -354,6 +437,15 @@ function onRetry(): void {
       @open-in-manager="onOpenInManager"
     />
 
+    <Transition name="mode-veil">
+      <div v-if="modeSwitching" class="mode-switch-veil" role="status" aria-live="polite">
+        <div class="mode-switch-pill">
+          <span class="mode-spinner" aria-hidden="true"></span>
+          <span>正在切换为「{{ pendingHomeMode === 'simple' ? '简洁视图' : '完整视图' }}」…</span>
+        </div>
+      </div>
+    </Transition>
+
     <Transition name="toast">
       <div v-if="toast" class="toast" role="status">{{ toast }}</div>
     </Transition>
@@ -371,18 +463,32 @@ html, body, #app {
   margin: 0;
   min-width: 0;
   width: 100%;
+  min-height: 100vh;
 }
 body {
   font-family: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
   font-size: 14px;
   line-height: 1.5;
   color: var(--text);
-  background:
-    radial-gradient(640px 360px at 6% 0%, rgba(124, 106, 230, 0.20), transparent 65%),
-    radial-gradient(580px 420px at 94% 100%, rgba(14, 165, 233, 0.14), transparent 65%),
-    radial-gradient(460px 300px at 54% 38%, rgba(238, 233, 255, 0.55), transparent 70%),
-    var(--app-bg);
-  background-attachment: fixed;
+  background: var(--sidebar-bg, #F7F6FC);
+}
+html::-webkit-scrollbar,
+body::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+html::-webkit-scrollbar-track,
+body::-webkit-scrollbar-track {
+  background: transparent;
+}
+html::-webkit-scrollbar-thumb,
+body::-webkit-scrollbar-thumb {
+  background: rgba(108, 88, 217, 0.22);
+  border-radius: 999px;
+}
+html::-webkit-scrollbar-thumb:hover,
+body::-webkit-scrollbar-thumb:hover {
+  background: rgba(108, 88, 217, 0.42);
 }
 button, input, select, textarea { font: inherit; }
 *, *::before, *::after { box-sizing: border-box; }
@@ -395,10 +501,65 @@ button, input, select, textarea { font: inherit; }
 }
 
 .dashboard-root {
-  padding: 0 0 8px;
+  padding: 3px 6px 14px 2px;
   min-width: 0;
   box-sizing: border-box;
   animation: enter 0.22s ease both;
+}
+
+.dashboard-root.is-mode-switching .bento,
+.dashboard-root.is-mode-switching .home-grid {
+  opacity: 0.58;
+  transform: scale(0.995);
+  transition: opacity 140ms ease, transform 160ms ease;
+}
+
+.mode-switch-veil {
+  position: fixed;
+  inset: 0;
+  z-index: 55;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(235, 231, 246, 0.42);
+  pointer-events: auto;
+}
+
+.mode-switch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 18px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.98);
+  border: 1px solid rgba(108, 88, 217, 0.28);
+  color: var(--text-strong);
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: 0 12px 30px rgba(38, 36, 56, 0.14);
+}
+
+.mode-spinner {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 2px solid rgba(108, 88, 217, 0.22);
+  border-top-color: var(--primary);
+  animation: mode-spin 0.65s linear infinite;
+}
+
+@keyframes mode-spin {
+  to { transform: rotate(360deg); }
+}
+
+.mode-veil-enter-active,
+.mode-veil-leave-active {
+  transition: opacity 150ms ease;
+}
+
+.mode-veil-enter-from,
+.mode-veil-leave-to {
+  opacity: 0;
 }
 
 @keyframes enter {
@@ -472,6 +633,38 @@ button, input, select, textarea { font: inherit; }
   min-width: 0;
 }
 
+/* 看板整行模式：第 2 行由「阶段进度(4) + 日报/常用工具(8)」填满 12 列，消除右侧大块留白 */
+.bento.is-board .b-stage {
+  grid-column: span 4;
+}
+
+.bento.is-board .b-side {
+  grid-column: span 8;
+}
+
+.bento.is-board .b-side :deep(.quick-grid) {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+/* 简洁模式：主卡全宽 → 常用工具 3 列全宽 → 项目进度全宽，无留白无滚动压迫 */
+.bento.is-simple .b-hero {
+  grid-column: span 12;
+}
+
+.bento.is-simple .b-side {
+  grid-column: span 12;
+  order: 2;
+}
+
+.bento.is-simple .b-side :deep(.quick-grid) {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.bento.is-simple .b-focus {
+  grid-column: span 12;
+  order: 3;
+}
+
 .bento > * {
   min-width: 0;
   animation: section-in 520ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
@@ -482,22 +675,20 @@ button, input, select, textarea { font: inherit; }
 .bento > :nth-child(4) { animation-delay: 140ms; }
 .bento > :nth-child(5) { animation-delay: 180ms; }
 
-/* 便当格卡片的统一外观（子组件根节点带 .tile） */
+/* 便当格卡片的统一外观（与外层 18px 悬浮工作区同心协调，统一 16px 圆角与轻盈阴影） */
 .bento :deep(.tile) {
   padding: 16px 16px 14px;
-  border-radius: 20px;
-  background: rgba(253, 253, 255, 0.92);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  border-radius: 16px;
+  background: var(--surface, #FDFDFF);
   border: 1px solid var(--border);
-  box-shadow: 0 4px 16px rgba(38, 36, 56, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  box-shadow: 0 2px 10px rgba(38, 36, 56, 0.045), inset 0 1px 0 rgba(255, 255, 255, 0.96);
   transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms ease;
 }
 
 .bento :deep(.tile:hover) {
   transform: translateY(-2px);
-  border-color: rgba(108, 88, 217, 0.38);
-  box-shadow: 0 12px 28px rgba(108, 88, 217, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  border-color: rgba(108, 88, 217, 0.36);
+  box-shadow: 0 8px 20px rgba(108, 88, 217, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.98);
 }
 
 .bento :deep(.tile-head) {
@@ -526,19 +717,31 @@ button, input, select, textarea { font: inherit; }
 @media (max-width: 1199px) {
   .b-hero { grid-column: span 12; }
   .b-cal { grid-column: span 5; }
-  .b-stage { grid-column: span 7; }
+  .b-stage,
+  .bento.is-board .b-stage { grid-column: span 7; }
   .b-focus { grid-column: span 12; }
-  .b-side {
+  .b-side,
+  .bento.is-board .b-side {
     grid-column: span 12;
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  }
+  .bento.is-simple .b-side {
+    display: flex;
+    flex-direction: column;
+  }
+  .bento.is-board .b-side :deep(.quick-grid),
+  .bento.is-simple .b-side :deep(.quick-grid) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
 @media (max-width: 760px) {
   .b-cal,
-  .b-stage { grid-column: span 12; }
-  .b-side { grid-template-columns: 1fr; }
+  .b-stage,
+  .bento.is-board .b-stage { grid-column: span 12; }
+  .b-side,
+  .bento.is-board .b-side { grid-template-columns: 1fr; }
 }
 
 .toast {

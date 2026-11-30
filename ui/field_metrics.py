@@ -211,24 +211,37 @@ def apply_button_role(button, role: str = 'secondary', *, compact: bool = False)
     apply_button(button, role, compact=compact)
 
 
+_STEPPER_FULLWIDTH_MAP = str.maketrans('０１２３４５６７８９＋－−　', '0123456789+-- ')
+
+
+def _normalize_stepper_text(text: str) -> str:
+    """将全角数字/符号归一为 ASCII，便于中文输入法下正常输入数值。"""
+    return str(text or '').translate(_STEPPER_FULLWIDTH_MAP).strip()
+
+
 class CompactStepper(QWidget):
     """主题一致的数量步进：− 数字 +，统一分段外框与独立数值输入。"""
 
     valueChanged = pyqtSignal(int)
+    invalidInput = pyqtSignal(str)
 
     def __init__(self, minimum=0, maximum=200, value=0, parent=None, *, edit_width=None, suffix=''):
         super().__init__(parent)
         self.setObjectName('compact-stepper')
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._min = int(minimum)
         self._max = int(maximum)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
+        step_h = max(32, FIELD_H + 4)
+        self.setFixedHeight(step_h)
+
         self.minus_btn = QPushButton('−')
         self.minus_btn.setObjectName('compact-step-minus')
         self.minus_btn.setAccessibleName('减少')
-        self.minus_btn.setFixedSize(28, FIELD_H)
+        self.minus_btn.setFixedSize(28, step_h - 2)
         self.minus_btn.setFlat(True)
         self.minus_btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
@@ -237,20 +250,21 @@ class CompactStepper(QWidget):
         self.edit.setAccessibleName('数值')
         self.edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
         value_w = int(edit_width or LINE_NUM_W)
-        self.edit.setFixedSize(max(36, min(56, value_w) if edit_width is None else value_w), FIELD_H)
+        self.edit.setFixedSize(max(40, min(58, value_w) if edit_width is None else value_w), step_h - 2)
         self.edit.setFrame(False)
 
         self.plus_btn = QPushButton('+')
         self.plus_btn.setObjectName('compact-step-plus')
         self.plus_btn.setAccessibleName('增加')
-        self.plus_btn.setFixedSize(28, FIELD_H)
+        self.plus_btn.setFixedSize(28, step_h - 2)
         self.plus_btn.setFlat(True)
         self.plus_btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
-        self.suffix_label = QLabel(suffix or '', self)  # 先挂父对象，避免 setVisible 弹出独立小窗
+        clean_suffix = str(suffix or '').strip()
+        self.suffix_label = QLabel(clean_suffix, self)  # 先挂父对象，避免 setVisible 弹出独立小窗
         self.suffix_label.setObjectName('field-hint')
-        self.suffix_label.setContentsMargins(6, 0, 0, 0)
-        self.suffix_label.setVisible(bool(suffix))
+        self.suffix_label.setContentsMargins(4, 0, 10, 0)
+        self.suffix_label.setVisible(bool(clean_suffix))
 
         layout.addWidget(self.minus_btn)
         layout.addWidget(self.edit)
@@ -288,9 +302,21 @@ class CompactStepper(QWidget):
             return
         super().keyPressEvent(event)
 
-    def value(self) -> int:
+    def has_invalid_text(self) -> bool:
+        """当前编辑框文本非空且无法解析为整数时返回 True。"""
+        raw = _normalize_stepper_text(self.edit.text())
+        if not raw:
+            return False
         try:
-            return int(self.edit.text().strip())
+            int(raw)
+            return False
+        except ValueError:
+            return True
+
+    def value(self) -> int:
+        raw = _normalize_stepper_text(self.edit.text())
+        try:
+            return int(raw)
         except ValueError:
             return self._min
 
@@ -326,7 +352,13 @@ class CompactStepper(QWidget):
         self.suffix_label.setVisible(bool(text))
 
     def _commit_edit(self):
+        raw_display = self.edit.text().strip()
+        norm = _normalize_stepper_text(raw_display)
+        if not norm:
+            self.setValue(self._min)
+            return
         try:
-            self.setValue(int(self.edit.text().strip()))
+            self.setValue(int(norm))
         except ValueError:
             self.setValue(self._min)
+            self.invalidInput.emit(raw_display)

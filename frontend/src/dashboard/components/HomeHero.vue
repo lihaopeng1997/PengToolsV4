@@ -19,15 +19,19 @@ const props = defineProps<{
   tools?: DashboardToolItem[] | null
   focus?: StageKey | null
   isDemo?: boolean | null
+  homeMode?: 'simple' | 'full'
+  modeSwitching?: boolean
 }>()
 
 const emit = defineEmits<{
   (e: 'createRequirement'): void
   (e: 'writeDaily'): void
+  (e: 'openQuickJot'): void
   (e: 'focusStage', key: StageKey | null): void
   (e: 'rename', name: string): void
   (e: 'openRequirement', id: string): void
   (e: 'navigate', navIndex: number): void
+  (e: 'update:homeMode', mode: 'simple' | 'full'): void
 }>()
 
 // ── 称呼就地修改：点名字进入编辑，回车保存、Esc 取消 ──
@@ -103,6 +107,7 @@ const activeHit = ref(0)
 const searchInput = ref<HTMLInputElement | null>(null)
 
 const commands = computed<Hit[]>(() => [
+  { kind: 'cmd', key: 'cmd-jot', label: '随手记（记录今日做了什么）', sub: 'Alt+Shift+D', run: () => emit('openQuickJot') },
   { kind: 'cmd', key: 'cmd-new', label: '新建需求', sub: '命令', run: () => emit('createRequirement') },
   { kind: 'cmd', key: 'cmd-daily', label: '写日报', sub: '命令', run: () => emit('writeDaily') },
 ])
@@ -184,10 +189,30 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKey))
       <span class="hero-grid"></span>
     </div>
 
-    <p class="hero-eyebrow">
-      {{ props.dateLine }}
-      <span v-if="props.isDemo" class="hero-demo">示例数据</span>
-    </p>
+    <div class="hero-eyebrow">
+      <span class="hero-eyebrow-meta">
+        {{ props.dateLine }}
+        <span v-if="props.isDemo" class="hero-demo">示例数据</span>
+      </span>
+      <div class="hero-mode-seg" :class="{ switching: props.modeSwitching }" role="group" aria-label="首页视图模式">
+        <button
+          class="hero-mode-btn"
+          :class="{ active: props.homeMode === 'simple' }"
+          type="button"
+          :disabled="props.modeSwitching"
+          title="简洁视图：仅保留搜索、常用工具与项目进度"
+          @click="emit('update:homeMode', 'simple')"
+        >简洁</button>
+        <button
+          class="hero-mode-btn"
+          :class="{ active: (props.homeMode || 'full') === 'full' }"
+          type="button"
+          :disabled="props.modeSwitching"
+          title="完整视图：展示日历、阶段进度、日报与上线概览"
+          @click="emit('update:homeMode', 'full')"
+        >完整</button>
+      </div>
+    </div>
     <h1 class="hero-title">
       {{ props.greeting || '你好' }}，<input
         v-if="editingName"
@@ -250,6 +275,16 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKey))
           <span>新建需求</span>
         </button>
         <button
+          class="hero-ghost hero-jot-btn"
+          type="button"
+          data-action="quick-jot"
+          title="唤出随手记浮窗（Alt+Shift+D）"
+          @click="emit('openQuickJot')"
+        >
+          <PrismIcon name="edit" :size="14" />
+          <span>随手记</span>
+        </button>
+        <button
           class="hero-ghost"
           :class="{ pending: dailyPending }"
           type="button"
@@ -288,19 +323,17 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKey))
   justify-content: space-between;
   gap: 10px;
   padding: 22px 26px 20px;
-  border-radius: 22px;
-  background: rgba(253, 253, 255, 0.86);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
-  border: 1px solid rgba(255, 255, 255, 0.94);
-  box-shadow: 0 8px 28px rgba(38, 36, 56, 0.07), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  border-radius: 16px;
+  background: var(--surface, #FDFDFF);
+  border: 1px solid var(--border);
+  box-shadow: 0 2px 10px rgba(38, 36, 56, 0.045), inset 0 1px 0 rgba(255, 255, 255, 0.98);
   min-width: 0;
   transition: box-shadow 240ms cubic-bezier(0.22, 1, 0.36, 1), border-color 200ms ease;
 }
 
 .hero:hover {
-  border-color: rgba(124, 106, 230, 0.36);
-  box-shadow: 0 12px 32px rgba(108, 88, 217, 0.11), inset 0 1px 0 rgba(255, 255, 255, 0.98);
+  border-color: rgba(108, 88, 217, 0.36);
+  box-shadow: 0 8px 20px rgba(108, 88, 217, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.98);
 }
 
 .hero-bg {
@@ -315,27 +348,22 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKey))
 .aurora {
   position: absolute;
   border-radius: 50%;
-  filter: blur(60px);
 }
 
 .a1 {
-  width: 480px;
-  height: 320px;
+  width: 520px;
+  height: 360px;
   left: -140px;
   top: -190px;
-  background: var(--aurora-end);
-  opacity: 0.42;
-  animation: drift-a 22s ease-in-out infinite alternate;
+  background: radial-gradient(circle, rgba(139, 122, 232, 0.16) 0%, rgba(139, 122, 232, 0) 70%);
 }
 
 .a2 {
-  width: 520px;
-  height: 300px;
+  width: 540px;
+  height: 340px;
   right: -120px;
   bottom: -200px;
-  background: var(--aurora-mid);
-  opacity: 0.16;
-  animation: drift-b 26s ease-in-out infinite alternate;
+  background: radial-gradient(circle, rgba(14, 165, 233, 0.10) 0%, rgba(14, 165, 233, 0) 70%);
 }
 
 .hero-grid {
@@ -355,7 +383,57 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKey))
   color: var(--text-muted);
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
+}
+
+.hero-eyebrow-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.hero-mode-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(235, 230, 248, 0.96);
+  border: 1px solid rgba(108, 88, 217, 0.24);
+  flex-shrink: 0;
+}
+
+.hero-mode-seg.switching {
+  opacity: 0.78;
+}
+
+.hero-mode-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 5px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 150ms ease, color 150ms ease, box-shadow 150ms ease;
+}
+
+.hero-mode-btn:hover:not(:disabled) {
+  color: var(--text-strong);
+}
+
+.hero-mode-btn.active {
+  background: var(--primary);
+  color: var(--surface);
+  box-shadow: 0 2px 8px rgba(108, 88, 217, 0.28);
+}
+
+.hero-mode-btn:disabled {
+  cursor: wait;
 }
 
 .hero-demo {

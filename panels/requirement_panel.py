@@ -5,7 +5,7 @@ import os
 import re
 
 from PyQt6.QtCore import QDate, QEvent, QFileInfo, QItemSelectionModel, QRect, QSignalBlocker, QSize, QThread, QTimer, QUrl, Qt, pyqtSignal
-from PyQt6.QtGui import QBrush, QColor, QDesktopServices, QFontMetrics, QKeySequence, QTextOption
+from PyQt6.QtGui import QBrush, QColor, QDesktopServices, QFont, QFontMetrics, QKeySequence, QTextOption
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QCalendarWidget, QCheckBox, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFileDialog, QFileIconProvider, QFormLayout,
     QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
@@ -196,12 +196,13 @@ from tools.svn_workspace import (
     workspace_snapshot, working_copy_locks,
 )
 from ui.confirm_dialog import (
-    confirm_action, offer_next_steps, show_error, show_info, show_success, show_warning,
+    _GlassPrismDialog, confirm_action, offer_next_steps, show_error, show_info, show_success, show_warning,
 )
 from ui.aurora_progress import AuroraProgress
 from tools.requirement_workflow import configured_statuses, configured_stages, target_status, workflow_stage_index
 from ui.dialog_buttons import clamp_dialog_geometry
 from ui.field_metrics import CompactStepper, apply_form, size_combo, size_compact_button, size_date, size_line, size_pick_combo
+from ui.date_picker import choose_date
 from ui.motion import play_dialog_enter
 
 
@@ -264,6 +265,136 @@ def format_online_month_label(month):
     if match:
         return f'{match.group(1)}年{int(match.group(2))}月'
     return text
+
+
+class _RequirementTreeDelegate(QStyledItemDelegate):
+    """需求列表行绘制：保留清爽层次的同时为编号/状态添加克制的语义色彩与柔和状态胶囊。"""
+
+    _PILL_STYLES = {
+        'analysis': ('#EFF6FF', '#1D4ED8', '#BFDBFE'),
+        'develop': ('#F3F0FF', '#5B46C8', '#DDD6FE'),
+        'testing': ('#FFFBEB', '#B45309', '#FDE68A'),
+        'release': ('#ECFEFF', '#0E7490', '#A5F3FC'),
+        'online': ('#ECFDF5', '#047857', '#A7F3D0'),
+        'paused': ('#FEF2F2', '#B91C1C', '#FECACA'),
+    }
+
+    def paint(self, painter, option, index):  # noqa: N802
+        from PyQt6.QtCore import QRectF
+        from PyQt6.QtGui import QPainter
+        from panels.requirement_views import STAGE_COLOR_TOKENS, status_group
+
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        selected = bool(opt.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(opt.state & QStyle.StateFlag.State_MouseOver)
+        is_group = not index.parent().isValid()
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        # 绘制背景与底部分隔线
+        if is_group:
+            bg = QColor('#EFEBF9' if (selected or hovered) else '#F6F3FD')
+            painter.fillRect(opt.rect, bg)
+            painter.setPen(QColor('#EAE4F7'))
+            painter.drawLine(opt.rect.left(), opt.rect.bottom(), opt.rect.right(), opt.rect.bottom())
+            if index.column() == 0:
+                group_key = str(index.data(GROUP_MONTH_ROLE) or '')
+                accent_hex = '#6C58D9'
+                if group_key.startswith('status:'):
+                    s_key = group_key.split(':', 1)[1]
+                    accent_hex = STAGE_COLOR_TOKENS.get(s_key, ('PRIMARY', '#6C58D9'))[1]
+                elif group_key == '__pinned__':
+                    accent_hex = '#D97706'
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(accent_hex))
+                bar_y = opt.rect.top() + (opt.rect.height() - 12) / 2.0
+                painter.drawRoundedRect(QRectF(opt.rect.left() + 4, bar_y, 3.0, 12.0), 1.5, 1.5)
+                font = QFont(opt.font)
+                font.setBold(True)
+                painter.setFont(font)
+                painter.setPen(QColor('#262438'))
+                text_rect = opt.rect.adjusted(12, 0, -6, 0)
+                painter.drawText(
+                    text_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    QFontMetrics(font).elidedText(str(opt.text or ''), Qt.TextElideMode.ElideRight, max(20, text_rect.width())),
+                )
+            painter.restore()
+            return
+
+        # 普通需求行背景
+        if selected:
+            painter.fillRect(opt.rect, QColor('#ECE7FA'))
+        elif hovered:
+            painter.fillRect(opt.rect, QColor('#F7F5FC'))
+        painter.setPen(QColor('#EFEBF7'))
+        painter.drawLine(opt.rect.left(), opt.rect.bottom(), opt.rect.right(), opt.rect.bottom())
+
+        col = index.column()
+        text = str(opt.text or '')
+        font = QFont(opt.font)
+        if col == 0:
+            # 编号列：REQ 紫 / DEF(BUG) 红，左侧加一条克制的语义细色条
+            req = index.data(Qt.ItemDataRole.UserRole) or {}
+            is_bug = isinstance(req, dict) and req.get('record_kind') == 'BUG'
+            status_val = req.get('status', '') if isinstance(req, dict) else ''
+            grp = status_group(status_val)
+            strip_hex = STAGE_COLOR_TOKENS.get(grp, ('PRIMARY', '#6C58D9'))[1]
+            painter.setPen(Qt.PenStyle.NoPen)
+            strip_c = QColor(strip_hex)
+            strip_c.setAlpha(200 if selected else 140)
+            painter.setBrush(strip_c)
+            painter.drawRoundedRect(QRectF(opt.rect.left() + 2, opt.rect.top() + 5, 2.5, max(8.0, opt.rect.height() - 10)), 1.2, 1.2)
+            font.setBold(True)
+            painter.setFont(font)
+            painter.setPen(QColor('#DC2626' if is_bug else '#4D3BBD'))
+            r = opt.rect.adjusted(9, 0, -4, 0)
+            painter.drawText(
+                r,
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                QFontMetrics(font).elidedText(text, Qt.TextElideMode.ElideRight, max(20, r.width())),
+            )
+        elif col == 1:
+            painter.setFont(font)
+            painter.setPen(QColor('#262438'))
+            r = opt.rect.adjusted(4, 0, -6, 0)
+            painter.drawText(
+                r,
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                QFontMetrics(font).elidedText(text, Qt.TextElideMode.ElideRight, max(20, r.width())),
+            )
+        elif col == 2 and text:
+            # 状态列：柔和浅色胶囊 + 清晰语义色字
+            grp = status_group(text)
+            bg_hex, fg_hex, bd_hex = self._PILL_STYLES.get(grp, ('#F3F4F6', '#4B5563', '#E5E7EB'))
+            pill_font = QFont(opt.font)
+            pill_font.setBold(True)
+            base_pt = pill_font.pointSizeF() if pill_font.pointSizeF() > 0 else 9.0
+            pill_font.setPointSizeF(max(7.5, base_pt * 0.88))
+            fm = QFontMetrics(pill_font)
+            tw = fm.horizontalAdvance(text)
+            pill_w = min(float(opt.rect.width() - 4), float(tw + 14))
+            pill_h = min(float(opt.rect.height() - 8), 20.0)
+            px = opt.rect.left() + 2.0
+            py = opt.rect.top() + (opt.rect.height() - pill_h) / 2.0
+            pill_rect = QRectF(px, py, max(24.0, pill_w), max(16.0, pill_h))
+            painter.setPen(QColor(bd_hex))
+            painter.setBrush(QColor(bg_hex))
+            painter.drawRoundedRect(pill_rect, pill_h / 2.0, pill_h / 2.0)
+            painter.setFont(pill_font)
+            painter.setPen(QColor(fg_hex))
+            painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, text)
+        elif col == 3 and text:
+            # 测试点进度：全部完成用翠绿，其余柔和灰
+            parts = text.split('/')
+            all_done = len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit() and int(parts[1]) > 0 and int(parts[0]) == int(parts[1])
+            font.setBold(all_done)
+            painter.setFont(font)
+            painter.setPen(QColor('#059669' if all_done else '#7A758D'))
+            painter.drawText(opt.rect.adjusted(2, 0, -6, 0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, text)
+        painter.restore()
 
 
 class RequirementTree(QTreeWidget):
@@ -360,15 +491,21 @@ class MonthSelect(QWidget):
         year, month = parse_year_month(value)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
-        self.year_spin = CompactStepper(2000, 2099, year, edit_width=52, suffix=' 年')
+        layout.setSpacing(6)
+        self.year_spin = CompactStepper(2000, 2099, year, edit_width=56, suffix='')
+        year_unit = QLabel('年', self)
+        year_unit.setObjectName('field-hint')
+        year_unit.setAlignment(Qt.AlignmentFlag.AlignVCenter)
         self.month_combo = QComboBox()
-        size_combo(self.month_combo, 'sm')
+        self.month_combo.setFixedHeight(32)
+        self.month_combo.setMinimumWidth(92)
+        self.month_combo.setMaximumWidth(116)
         for value in range(1, 13):
             self.month_combo.addItem(f'{value:02d} 月', value)
         self.month_combo.setCurrentIndex(max(0, min(11, month - 1)))
-        layout.addWidget(self.year_spin)
-        layout.addWidget(self.month_combo)
+        layout.addWidget(self.year_spin, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(year_unit, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self.month_combo, 0, Qt.AlignmentFlag.AlignVCenter)
 
     def month_text(self):
         return f'{self.year_spin.value():04d}-{int(self.month_combo.currentData()):02d}'
@@ -394,6 +531,7 @@ class DateInput(QWidget):
         size_date(self.edit, month=month_only)
         self.edit.setPlaceholderText('yyyy-MM，可留空' if month_only else 'yyyy-MM-dd，可留空')
         self.button = QPushButton('选月份' if month_only else '选日期')
+        self.button.setObjectName('date-picker-btn')
         size_compact_button(self.button)
         self.button.clicked.connect(self._choose_date)
         layout.addWidget(self.edit, 1); layout.addWidget(self.button)
@@ -425,22 +563,10 @@ class DateInput(QWidget):
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 self.edit.setText(dialog.month_text())
             return
-        dialog = QDialog(self)
-        dialog.setWindowTitle('选择日期')
-        layout = QVBoxLayout(dialog)
-        calendar = QCalendarWidget()
         current = QDate.fromString(self.text(), 'yyyy-MM-dd')
-        calendar.setSelectedDate(current if current.isValid() else QDate.currentDate())
-        layout.addWidget(calendar)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        from ui.dialog_buttons import localize_button_box
-        localize_button_box(buttons, 'zh')
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-        calendar.activated.connect(lambda _date: dialog.accept())
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.edit.setText(calendar.selectedDate().toString('yyyy-MM-dd'))
+        selected = choose_date(self, current)
+        if selected is not None:
+            self.edit.setText(selected.toString('yyyy-MM-dd'))
 
 
 def _document_entries_with_password(path, parent):
@@ -499,7 +625,10 @@ class RequirementAttachmentDialog(QDialog):
 
     def _setup_excel(self, root):
         search_row = QHBoxLayout(); search_row.addWidget(QLabel('实时定位'))
-        self.search = QLineEdit(); self.search.setProperty('editableField', True); self.search.setClearButtonEnabled(True); self.search.textChanged.connect(self._filter_excel)
+        self.search = QLineEdit(); self.search.setProperty('editableField', True); self.search.setClearButtonEnabled(True)
+        self._excel_filter_timer = QTimer(self); self._excel_filter_timer.setSingleShot(True); self._excel_filter_timer.setInterval(160)
+        self._excel_filter_timer.timeout.connect(self._filter_excel)
+        self.search.textChanged.connect(lambda *_: self._excel_filter_timer.start())
         search_row.addWidget(self.search, 1); root.addLayout(search_row)
         rows = self._entry.get('rows', []); columns = self._entry.get('column_count') or max((len(row) for row in rows), default=0)
         self.table = QTableWidget(len(rows), columns); self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -582,26 +711,30 @@ class RequirementAttachmentDialog(QDialog):
         self._filter_excel()
 
     def _filter_excel(self):
-        for item, brush in self._highlights: item.setBackground(brush)
-        self._highlights = []; terms = [term.casefold() for term in self.search.text().split() if term]
-        first = None
-        for row in range(self.table.rowCount()):
-            text = '\t'.join(self.table.item(row, c).text() if self.table.item(row, c) else '' for c in range(self.table.columnCount())).casefold()
-            match = not terms or all(term in text for term in terms)
-            self.table.setRowHidden(row, row in self._hidden_rows or not match)
-            if terms and match:
-                for column in range(self.table.columnCount()):
-                    item = self.table.item(row, column)
-                    if item and any(term in item.text().casefold() for term in terms):
-                        self._highlights.append((item, QBrush(item.background())))
-                        try:
-                            from ui.theme_manager import ThemeManager
-                            sc = QColor(ThemeManager.instance().token('SEARCH_MATCH'))
-                        except Exception:
-                            sc = QColor('#FFF19C')
-                        item.setBackground(sc); first = first or item
-        if first:
-            self.table.setCurrentItem(first); self.table.scrollToItem(first, QAbstractItemView.ScrollHint.PositionAtCenter); self.table.clearSelection()
+        try:
+            from ui.theme_manager import ThemeManager
+            sc = QColor(ThemeManager.instance().token('SEARCH_MATCH'))
+        except Exception:
+            sc = QColor('#FFF19C')
+        self.table.setUpdatesEnabled(False)
+        try:
+            for item, brush in self._highlights: item.setBackground(brush)
+            self._highlights = []; terms = [term.casefold() for term in self.search.text().split() if term]
+            first = None
+            for row in range(self.table.rowCount()):
+                text = '\t'.join(self.table.item(row, c).text() if self.table.item(row, c) else '' for c in range(self.table.columnCount())).casefold()
+                match = not terms or all(term in text for term in terms)
+                self.table.setRowHidden(row, row in self._hidden_rows or not match)
+                if terms and match:
+                    for column in range(self.table.columnCount()):
+                        item = self.table.item(row, column)
+                        if item and any(term in item.text().casefold() for term in terms):
+                            self._highlights.append((item, QBrush(item.background())))
+                            item.setBackground(sc); first = first or item
+            if first:
+                self.table.setCurrentItem(first); self.table.scrollToItem(first, QAbstractItemView.ScrollHint.PositionAtCenter); self.table.clearSelection()
+        finally:
+            self.table.setUpdatesEnabled(True)
 
     def _sync_excel(self):
         self._entry['rows'] = [[self.table.item(r, c).text() if self.table.item(r, c) else '' for c in range(self.table.columnCount())] for r in range(self.table.rowCount())]
@@ -611,7 +744,10 @@ class RequirementAttachmentDialog(QDialog):
         from tools.dialog_paths import get_dialog_save_path, remember_dialog_path
         start = get_dialog_save_path('requirement_export', 'requirement.xlsx')
         self._sync_excel()
-        path, _ = QFileDialog.getSaveFileName(self, '导出 Excel', start, 'Excel 工作簿 (*.xlsx)')
+        path, _ = QFileDialog.getSaveFileName(
+            self, '导出 Excel', start, 'Excel 工作簿 (*.xlsx)',
+            options=QFileDialog.Option.DontUseNativeDialog,
+        )
         if not path: return
         remember_dialog_path('requirement_export', path)
         if not path.lower().endswith('.xlsx'): path += '.xlsx'
@@ -623,7 +759,10 @@ class RequirementAttachmentDialog(QDialog):
         from tools.dialog_paths import get_dialog_save_path, remember_dialog_path
         entry = copy.deepcopy(self._entry); entry['content'] = self.editor.toPlainText(); entry['document_html'] = self.editor.toHtml()
         start = get_dialog_save_path('requirement_export', 'requirement.docx')
-        path, _ = QFileDialog.getSaveFileName(self, '导出 Word', start, 'Word 文档 (*.docx)')
+        path, _ = QFileDialog.getSaveFileName(
+            self, '导出 Word', start, 'Word 文档 (*.docx)',
+            options=QFileDialog.Option.DontUseNativeDialog,
+        )
         if path:
             remember_dialog_path('requirement_export', path)
             if not path.lower().endswith('.docx'): path += '.docx'
@@ -664,12 +803,11 @@ class SvnWorker(QThread):
         self.deleteLater()
 
 
-class SvnCheckoutDialog(QDialog):
+class SvnCheckoutDialog(_GlassPrismDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle('通过 SVN 路径导入需求')
-        clamp_dialog_geometry(self, 720, 380, min_width=520, min_height=320)
-        root = QVBoxLayout(self)
+        clamp_dialog_geometry(self, 744, 430, min_width=544, min_height=370)
+        root = self._init_glass_shell('通过 SVN 路径导入需求', margins=(20, 16, 20, 16), spacing=12)
         note = QLabel('填写 SVN 地址，选择类型与上线月份后检出到本机。使用本机已缓存认证，不保存密码。')
         note.setObjectName('ops-safety-note'); note.setWordWrap(True); root.addWidget(note)
         form = QFormLayout()
@@ -681,10 +819,12 @@ class SvnCheckoutDialog(QDialog):
         self.kind_combo = QComboBox(); self.kind_combo.addItems(('需求', 'BUG'))
         size_combo(self.kind_combo, 'sm')
         self.month_enabled = QCheckBox('按上线月份归档'); self.month_enabled.setChecked(True)
-        month_row = QHBoxLayout(); month_row.setSpacing(8); month_row.addWidget(self.month_enabled)
+        month_row = QHBoxLayout(); month_row.setSpacing(10); month_row.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        month_row.addWidget(self.month_enabled, 0, Qt.AlignmentFlag.AlignVCenter)
         # 只选年月，不用带「日」的日历
         self.month_edit = MonthSelect()
-        month_row.addWidget(self.month_edit); month_row.addStretch()
+        self.month_enabled.toggled.connect(self.month_edit.setEnabled)
+        month_row.addWidget(self.month_edit, 0, Qt.AlignmentFlag.AlignVCenter); month_row.addStretch()
         folder_row = QHBoxLayout()
         self.root_edit = QLineEdit(SVN_WORKSPACE_DIR); self.root_edit.setProperty('editableField', True); size_line(self.root_edit, 'path'); folder_row.addWidget(self.root_edit, 1)
         browse = QPushButton('浏览'); size_compact_button(browse)
@@ -705,7 +845,10 @@ class SvnCheckoutDialog(QDialog):
     def _browse(self):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('requirement_local_root', self.root_edit.text())
-        folder = QFileDialog.getExistingDirectory(self, '选择本机存放目录', start)
+        folder = QFileDialog.getExistingDirectory(
+            self, '选择本机存放目录', start,
+            options=QFileDialog.Option.DontUseNativeDialog,
+        )
         if folder:
             remember_dialog_path('requirement_local_root', folder, is_directory=True)
             self.root_edit.setText(folder)
@@ -838,11 +981,58 @@ class RequirementDialog(QDialog):
         bind_folder_btn = QPushButton('绑定目录'); size_compact_button(bind_folder_btn); bind_folder_btn.clicked.connect(self._bind_local_folder)
         clear_folder_btn = QPushButton('清除'); size_compact_button(clear_folder_btn); clear_folder_btn.clicked.connect(self._clear_local_folder)
         local_path_row = QHBoxLayout(); local_path_row.addWidget(self.local_path_edit, 1); local_path_row.addWidget(bind_folder_btn); local_path_row.addWidget(clear_folder_btn)
-        self.system_bindings_host = QWidget()
-        self.system_bindings_layout = QVBoxLayout(self.system_bindings_host)
-        self.system_bindings_layout.setContentsMargins(0, 0, 0, 0)
+        self.system_bindings_host = QFrame()
+        self.system_bindings_host.setObjectName('requirement-binding-host')
+        self.system_bindings_host.setStyleSheet(
+            'QFrame#requirement-binding-host {'
+            ' background: #F7F5FD;'
+            ' border: 1px solid #DFD9F0;'
+            ' border-radius: 10px;'
+            '}'
+        )
+        host_wrap = QVBoxLayout(self.system_bindings_host)
+        host_wrap.setContentsMargins(10, 6, 10, 8)
+        host_wrap.setSpacing(6)
+        toggle_row = QHBoxLayout()
+        toggle_row.setContentsMargins(0, 0, 0, 0)
+        toggle_row.setSpacing(8)
+        self.binding_toggle_btn = QPushButton('▸ 开发目录 / 分支绑定（选填）')
+        self.binding_toggle_btn.setCheckable(True)
+        self.binding_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.binding_toggle_btn.setStyleSheet(
+            'QPushButton { border: none; background: transparent; color: #3D3952; font-weight: 600;'
+            ' text-align: left; padding: 2px 4px; }'
+            'QPushButton:hover { color: #6C58D9; }'
+        )
+        self.binding_toggle_btn.toggled.connect(self._on_binding_section_toggled)
+        toggle_row.addWidget(self.binding_toggle_btn, 1)
+        self.binding_summary_hint = QLabel('')
+        self.binding_summary_hint.setObjectName('field-hint')
+        toggle_row.addWidget(self.binding_summary_hint)
+        host_wrap.addLayout(toggle_row)
+
+        self.system_bindings_body = QWidget()
+        self.system_bindings_layout = QVBoxLayout(self.system_bindings_body)
+        self.system_bindings_layout.setContentsMargins(0, 2, 0, 0)
         self.system_bindings_layout.setSpacing(6)
+        host_wrap.addWidget(self.system_bindings_body)
         self._binding_rows = {}
+        self._binding_user_toggled = False
+        self._standalone_binding_host = QWidget()
+        standalone_layout = QVBoxLayout(self._standalone_binding_host)
+        standalone_layout.setContentsMargins(0, 0, 0, 0)
+        standalone_layout.setSpacing(4)
+        standalone_svn_row = QHBoxLayout()
+        standalone_svn_row.setContentsMargins(0, 0, 0, 0)
+        standalone_svn_row.addWidget(QLabel('开发分支 SVN 地址'))
+        standalone_svn_row.addWidget(self.svn_url_edit, 1)
+        standalone_layout.addLayout(standalone_svn_row)
+        standalone_dev_row = QHBoxLayout()
+        standalone_dev_row.setContentsMargins(0, 0, 0, 0)
+        standalone_dev_row.addWidget(QLabel('本地开发项目地址'))
+        standalone_dev_row.addLayout(self._standalone_dev_row, 1)
+        standalone_layout.addLayout(standalone_dev_row)
+        self.system_bindings_layout.addWidget(self._standalone_binding_host)
         self.actual_date = DateInput(base.get('actual_release_date') or base.get('actual_online_date', ''))
         for combo, value in (
             (self.kind_combo, inferred.get('record_kind') or base.get('record_kind', '需求')),
@@ -862,12 +1052,10 @@ class RequirementDialog(QDialog):
         form.addWidget(QLabel('负责人'), 3, 0); form.addWidget(self.owner_edit, 3, 1, 1, 3)
         form.addWidget(QLabel('所属系统'), 4, 0); form.addWidget(self.system_pick, 4, 1, 1, 3)
         form.addWidget(self.system_bindings_host, 5, 0, 1, 4)
-        self.svn_label = QLabel('开发分支 SVN 地址')
-        self.dev_label = QLabel('本地开发项目地址')
-        form.addWidget(self.svn_label, 6, 0); form.addWidget(self.svn_url_edit, 6, 1, 1, 3)
-        form.addWidget(self.dev_label, 7, 0); form.addLayout(self._standalone_dev_row, 7, 1, 1, 3)
-        form.addWidget(QLabel('绑定本地目录'), 8, 0); form.addLayout(local_path_row, 8, 1, 1, 3)
-        form.addWidget(QLabel('实际上线'), 9, 0); form.addWidget(self.actual_date, 9, 1, 1, 3)
+        form.addWidget(QLabel('绑定本地目录'), 6, 0); form.addLayout(local_path_row, 6, 1, 1, 3)
+        form.addWidget(QLabel('实际上线'), 7, 0); form.addWidget(self.actual_date, 7, 1)
+        self.actual_date.setMaximumWidth(300)
+        self.actual_date.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self._rebuild_system_bindings()
         layout.addLayout(form)
 
@@ -1009,18 +1197,47 @@ class RequirementDialog(QDialog):
                 'dev_local_path': widgets['dev'].text().strip(),
             }
 
+    def _on_binding_section_toggled(self, expanded: bool):
+        self._binding_user_toggled = True
+        self.system_bindings_body.setVisible(bool(expanded))
+        self._update_binding_header()
+
+    def _update_binding_header(self):
+        names = self.selected_systems()
+        expanded = self.binding_toggle_btn.isChecked()
+        arrow = '▾' if expanded else '▸'
+        if names:
+            filled = 0
+            for name in names:
+                widgets = self._binding_rows.get(name)
+                if widgets and (widgets['svn'].text().strip() or widgets['dev'].text().strip()):
+                    filled += 1
+            self.binding_toggle_btn.setText(f'{arrow} 开发分支 / 本地目录绑定（已选 {len(names)} 个系统 · 选填）')
+            self.binding_summary_hint.setText(
+                f'已配置 {filled}/{len(names)} · {"点击收起" if expanded else "点击展开"}'
+            )
+        else:
+            has_any = bool(self.svn_url_edit.text().strip() or self.dev_local_path_edit.text().strip())
+            self.binding_toggle_btn.setText(f'{arrow} 开发分支 / 本地目录绑定（选填）')
+            self.binding_summary_hint.setText(
+                ('已填写 · ' if has_any else '默认留空 · ') + ('点击收起' if expanded else '点击展开')
+            )
+
     def _rebuild_system_bindings(self):
         self._cache_binding_rows()
         while self.system_bindings_layout.count():
             item = self.system_bindings_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
-                widget.hide()  # 先隐藏：deleteLater 前不再以默认尺寸闪现
-                widget.deleteLater()
+                if widget is self._standalone_binding_host:
+                    widget.hide()
+                else:
+                    widget.hide()  # 先隐藏：deleteLater 前不再以默认尺寸闪现
+                    widget.deleteLater()
         self._binding_rows = {}
         names = self.selected_systems()
         has_systems = bool(names)
-        if names and not self._binding_rows:
+        if names:
             first = names[0]
             seeded = self._binding_cache.get(first) or {}
             if not str(seeded.get('svn_url') or '').strip():
@@ -1028,51 +1245,72 @@ class RequirementDialog(QDialog):
             if not str(seeded.get('dev_local_path') or '').strip():
                 seeded['dev_local_path'] = self.dev_local_path_edit.text().strip()
             self._binding_cache[first] = seeded
-        self.svn_label.setVisible(not has_systems)
-        self.svn_url_edit.setVisible(not has_systems)
-        self.dev_label.setVisible(not has_systems)
-        self.dev_local_path_edit.setVisible(not has_systems)
-        self._standalone_dev_btn.setVisible(not has_systems)
-        if hasattr(self, '_standalone_dev_clear'):
-            self._standalone_dev_clear.setVisible(not has_systems)
+        if not has_systems:
+            self.system_bindings_layout.addWidget(self._standalone_binding_host)
+            self._standalone_binding_host.show()
+        any_filled = False
         for name in names:
             cached = self._binding_cache.get(name) or {'svn_url': '', 'dev_local_path': ''}
+            if str(cached.get('svn_url') or '').strip() or str(cached.get('dev_local_path') or '').strip():
+                any_filled = True
             row = QWidget()
-            box = QVBoxLayout(row)
-            box.setContentsMargins(0, 0, 0, 4)
-            box.setSpacing(4)
-            title = QLabel(f'{name} 的开发绑定')
-            title.setObjectName('field-hint')
-            box.addWidget(title)
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setSpacing(6)
+            row.setMinimumWidth(0)
+            row.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+            title = QLabel(name)
+            title.setToolTip(f'{name} 的开发绑定')
+            title.setFixedWidth(132)
+            title.setStyleSheet('color: #262438; font-weight: 600; font-size: 12px; background: transparent;')
+            row_layout.addWidget(title)
+
             svn_edit = QLineEdit(cached.get('svn_url', ''))
             svn_edit.setProperty('editableField', True)
             size_line(svn_edit, 'path')
-            svn_edit.setPlaceholderText('未配置则留空')
-            box.addWidget(svn_edit)
-            dev_row = QHBoxLayout()
+            svn_edit.setMinimumWidth(0)
+            svn_edit.setPlaceholderText('开发分支 SVN 地址（可留空）')
+            svn_edit.textChanged.connect(lambda *_: self._update_binding_header())
+            row_layout.addWidget(svn_edit, 1)
+
             dev_edit = QLineEdit(cached.get('dev_local_path', ''))
             dev_edit.setProperty('editableField', True)
             size_line(dev_edit, 'path')
-            dev_edit.setPlaceholderText('本机开发工程目录')
-            pick_btn = QPushButton('选择目录')
+            dev_edit.setMinimumWidth(0)
+            dev_edit.setPlaceholderText('本机开发工程目录（可留空）')
+            dev_edit.textChanged.connect(lambda *_: self._update_binding_header())
+            row_layout.addWidget(dev_edit, 1)
+
+            pick_btn = QPushButton('选目录')
             size_compact_button(pick_btn)
             pick_btn.clicked.connect(lambda _=False, editor=dev_edit: self._pick_path_into(editor))
-            clear_btn = QPushButton('清除')
+            clear_btn = QPushButton('清空')
             size_compact_button(clear_btn)
-            clear_btn.clicked.connect(dev_edit.clear)
-            dev_row.addWidget(dev_edit, 1)
-            dev_row.addWidget(pick_btn)
-            dev_row.addWidget(clear_btn)
-            box.addLayout(dev_row)
+            clear_btn.clicked.connect(lambda _=False, s=svn_edit, d=dev_edit: (s.clear(), d.clear()))
+            row_layout.addWidget(pick_btn)
+            row_layout.addWidget(clear_btn)
+
             self.system_bindings_layout.addWidget(row)
             self._binding_rows[name] = {'svn': svn_edit, 'dev': dev_edit}
+
+        if not self._binding_user_toggled:
+            should_expand = any_filled or (not has_systems and bool(self.svn_url_edit.text().strip() or self.dev_local_path_edit.text().strip()))
+            self.binding_toggle_btn.blockSignals(True)
+            self.binding_toggle_btn.setChecked(should_expand)
+            self.binding_toggle_btn.blockSignals(False)
+            self.system_bindings_body.setVisible(should_expand)
+        self._update_binding_header()
         if hasattr(self, 'sql_system_combo'):
             self._refresh_sql_system_combo()
 
     def _pick_path_into(self, editor):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('requirement_project_dir', editor.text().strip() or self.local_path_edit.text().strip())
-        path = QFileDialog.getExistingDirectory(self, '选择本地开发项目目录', start)
+        path = QFileDialog.getExistingDirectory(
+            self, '选择本地开发项目目录', start,
+            options=QFileDialog.Option.DontUseNativeDialog,
+        )
         if path:
             remember_dialog_path('requirement_project_dir', path, is_directory=True)
             editor.setText(path)
@@ -1476,10 +1714,20 @@ class RequirementPanel(QWidget):
         from ui.requirement_workflow_editor import workflow_events
         workflow_events.changed.connect(self._reload_workflow)
 
+    def _start_guided_tour(self):
+        from ui.guided_tour import start_guided_tour
+        steps = [
+            (self.add_btn, '新增或导入需求', '点击「新建需求」手工登记；点旁边「更多 ▾」可批量从 SVN 路径或本地目录导入。'),
+            (self.search_edit, '中文与拼音秒搜', '输入中文按原文精准匹配，输入字母或首字母走拼音检索，右侧可按月份、系统和类型组合筛选。'),
+            (self.stage_bar, '点击节点推进阶段', '选中左侧需求后，直接点击进度条节点即可推进阶段；下方集中查看文件库、测试点与关联 SQL。'),
+            (self.daily_btn, '一键写日报与提签', '点击「写日报」把当前进展自动带入日报；完成后在顶栏「更多 ▾」里可一键提签。'),
+        ]
+        start_guided_tour(self, steps, module_title='需求管理', language='zh')
+
     def _sync_toolbar_more_menu(self):
         """同步更多菜单中的各项操作状态。"""
         has_active_worker = self._active_worker is not None
-        for name in ('_action_bug', '_action_scan', '_action_checkout', '_action_manual'):
+        for name in ('_action_update_all', '_action_ticket', '_action_bug', '_action_scan', '_action_checkout', '_action_manual'):
             action = getattr(self, name, None)
             if action is not None:
                 action.setEnabled(not has_active_worker)
@@ -1528,12 +1776,12 @@ class RequirementPanel(QWidget):
         self.status_filter = QComboBox(self); self.status_filter.addItems(('全部状态',) + configured_statuses()); self.status_filter.currentIndexChanged.connect(self._on_filter_changed)
         self.status_filter.hide()
         size_combo(self.month_filter, 'sm'); size_combo(self.system_filter, 'md'); size_combo(self.kind_filter, 'sm'); size_combo(self.status_filter, 'sm')
-        # 筛选只占必要宽度，把空间留给搜索框
-        for combo, width in ((self.month_filter, 144), (self.system_filter, 156), (self.kind_filter, 134)):
+        # 筛选只占必要宽度，并留足文本空间避免「全部月份 / 全部系统 / 全部类型」被裁切
+        for combo, width in ((self.month_filter, 152), (self.system_filter, 156), (self.kind_filter, 120)):
             size_pick_combo(combo, width)
-        toolbar_layout.addWidget(self.month_filter)
-        toolbar_layout.addWidget(self.system_filter)
-        toolbar_layout.addWidget(self.kind_filter)
+        toolbar_layout.addWidget(self.month_filter, 0, Qt.AlignmentFlag.AlignVCenter)
+        toolbar_layout.addWidget(self.system_filter, 0, Qt.AlignmentFlag.AlignVCenter)
+        toolbar_layout.addWidget(self.kind_filter, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.update_all_btn = QPushButton('拉取最新', toolbar_card)
         self.update_all_btn.setToolTip('依次 SVN update 台账里全部已绑定的需求目录，并刷新文件数')
@@ -1542,8 +1790,11 @@ class RequirementPanel(QWidget):
         self.add_btn.setObjectName('primary-btn')
         self.add_btn.clicked.connect(self._add_requirement)
         self.toolbar_more_btn = QPushButton('更多', toolbar_card)
-        self.toolbar_more_btn.setToolTip('登记缺陷、通过 SVN 路径导入、通过需求目录导入、手动登记导入、系统配置')
+        self.toolbar_more_btn.setToolTip('拉取最新、一键提签、导入需求、登记缺陷与配置项')
         self.toolbar_more_menu = QMenu(self.toolbar_more_btn)
+        self._action_update_all = self.toolbar_more_menu.addAction('拉取最新（全部 SVN update）', self._update_all)
+        self._action_ticket = self.toolbar_more_menu.addAction('一键提签…', self._open_ticket_submit)
+        self.toolbar_more_menu.addSeparator()
         self._action_bug = self.toolbar_more_menu.addAction('登记缺陷（粘贴 BUG）', self._paste_bug)
         self._action_checkout = self.toolbar_more_menu.addAction('通过 SVN 路径导入…', self._checkout_svn)
         self._action_scan = self.toolbar_more_menu.addAction('通过需求目录导入…', self._scan_folder)
@@ -1557,19 +1808,26 @@ class RequirementPanel(QWidget):
         self.ticket_btn = QPushButton('一键提签', toolbar_card)
         self.ticket_btn.setToolTip('把选中的需求写进环境签文档，并提交到签库 SVN')
         self.ticket_btn.clicked.connect(self._open_ticket_submit)
-        for button in (self.update_all_btn, self.toolbar_more_btn, self.ticket_btn, self.add_btn):
+        for button in (self.update_all_btn, self.ticket_btn, self.add_btn, self.toolbar_more_btn):
             size_compact_button(button)
-            toolbar_layout.addWidget(button)
+        self.toolbar_more_btn.setObjectName('btn-secondary')
+        self.toolbar_more_btn.setStyleSheet('QPushButton { padding-right: 22px; }')
+        # 顶栏仅保留高频主操作「新建需求」、「更多 ▾」与轻量「引导」，「拉取最新」「一键提签」收纳进「更多」且保留原按钮属性兼容
+        from ui.guided_tour import make_guide_button
+        self.guide_btn = make_guide_button(self._start_guided_tour, 'zh', toolbar_card)
+        size_compact_button(self.guide_btn)
+        toolbar_layout.addWidget(self.add_btn)
+        toolbar_layout.addWidget(self.toolbar_more_btn)
+        toolbar_layout.addWidget(self.guide_btn)
+        self.update_all_btn.hide()
+        self.ticket_btn.hide()
         try:
             from ui.icons import apply_icon
             apply_icon(self.update_all_btn, 'refresh', 16)
         except Exception:
             pass
         root.addWidget(toolbar_card)
-        # Local sizing rule: QSS form padding otherwise overrides the fixed height.
         self._req_toolbar_fields = (self.search_edit, self.month_filter, self.system_filter, self.kind_filter)
-        for field in self._req_toolbar_fields:
-            field.setStyleSheet('QComboBox, QLineEdit { min-height: 28px; max-height: 28px; padding-top: 3px; padding-bottom: 3px; }')
         self.loading = AuroraProgress(self)
 
         # 进度统计：既是概览，也是状态筛选入口
@@ -1630,6 +1888,9 @@ class RequirementPanel(QWidget):
         self.tree_count_label.hide()
 
         self.requirement_list = RequirementTree(); self.requirement_list.setObjectName('requirement-tree')
+        self.requirement_list.setMouseTracking(True)
+        self._req_tree_delegate = _RequirementTreeDelegate(self.requirement_list)
+        self.requirement_list.setItemDelegate(self._req_tree_delegate)
         self.requirement_list.setHeaderHidden(True)
         self._tree_expand_state = {}
         self._search_expand_snapshot = None
@@ -1685,15 +1946,14 @@ class RequirementPanel(QWidget):
         self.status_combo.addItems(configured_statuses())
         self.status_combo.setToolTip('直接修改进度状态，立即保存')
         self.status_combo.currentTextChanged.connect(self._on_status_combo_changed)
-        size_pick_combo(self.status_combo, 132)
-        self.status_combo.setStyleSheet('QComboBox { min-height: 28px; max-height: 28px; padding-top: 3px; padding-bottom: 3px; }')
-        head.addWidget(self.status_combo)
+        size_pick_combo(self.status_combo, 138)
+        head.addWidget(self.status_combo, 0, Qt.AlignmentFlag.AlignVCenter)
         self.edit_btn = QPushButton('编辑')
         self.edit_btn.setProperty('compactAction', True)
         self.edit_btn.setToolTip('编辑完整信息：系统、日期、SVN、附件、SQL')
         self.edit_btn.clicked.connect(self._edit_requirement)
         size_compact_button(self.edit_btn)
-        head.addWidget(self.edit_btn)
+        head.addWidget(self.edit_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         card.addLayout(head)
         self.detail_title = QLabel('请选择左侧需求')
         self.detail_title.setObjectName('section-title')
@@ -1723,9 +1983,8 @@ class RequirementPanel(QWidget):
         card.addWidget(self.stage_caption)
         self.stage_caption.hide()  # 步骤条已显示阶段名与细状态
 
-        # 快捷动作：日常最常用的四个，复用既有处理函数
-        quick = QHBoxLayout(); quick.setSpacing(6)
-        self.quick_actions_layout = quick
+        # 快捷动作并入顶栏 head，消除阶段条下方与文件库工具栏的双排重复按钮
+        self.quick_actions_layout = head
         self.open_dev_btn = QPushButton('开发目录')
         self.open_dev_btn.setToolTip('打开本地开发工程目录')
         self.open_dev_btn.clicked.connect(lambda: self._open_dev_project_folder(self._current))
@@ -1750,10 +2009,17 @@ class RequirementPanel(QWidget):
             pass
         for button in self.quick_buttons.values():
             size_compact_button(button)
-            quick.addWidget(button)
+        self.quick_update_btn.setParent(self.detail_card)
+        self.quick_update_btn.hide()
+        self.quick_commit_btn.setParent(self.detail_card)
+        self.quick_commit_btn.hide()
         self.detail_more_btn = QPushButton('更多')
         size_compact_button(self.detail_more_btn)
+        self.detail_more_btn.setStyleSheet('QPushButton { padding-right: 22px; }')
         self.detail_more_menu = QMenu(self.detail_more_btn)
+        self._action_quick_update = self.detail_more_menu.addAction('SVN 更新当前需求', self._update_current)
+        self._action_quick_commit = self.detail_more_menu.addAction('提交需求改动', self._commit_current_changes)
+        self.detail_more_menu.addSeparator()
         self._action_open_folder = self.detail_more_menu.addAction('打开需求资料目录', self._open_folder)
         self._action_open_dev = self.detail_more_menu.addAction('打开本地开发目录', lambda: self._open_dev_project_folder(self._current))
         self._action_daily = self.detail_more_menu.addAction('写入日报', self._send_daily)
@@ -1762,9 +2028,15 @@ class RequirementPanel(QWidget):
         self._action_rename = self.detail_more_menu.addAction('修改标题', self._rename_requirement_title)
         self._action_delete = self.detail_more_menu.addAction('删除需求', self._delete_requirement)
         self.detail_more_btn.setMenu(self.detail_more_menu)
-        quick.addWidget(self.detail_more_btn)
-        quick.addStretch(1)
-        card.addLayout(quick)
+        # 插入到 status_combo 之前：eyebrow | 开发目录 | 写日报 | 状态 | 编辑 | 更多 ▾
+        status_idx = head.indexOf(self.status_combo)
+        if status_idx >= 0:
+            head.insertWidget(status_idx, self.open_dev_btn)
+            head.insertWidget(status_idx + 1, self.daily_btn)
+        else:
+            head.addWidget(self.open_dev_btn)
+            head.addWidget(self.daily_btn)
+        head.addWidget(self.detail_more_btn)
 
         # 兼容旧引用
         self._detail_fields = {}
@@ -1797,14 +2069,14 @@ class RequirementPanel(QWidget):
             btn = QPushButton(short)
             btn.setObjectName('flag-chip')
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setMinimumHeight(30)
-            btn.setMaximumHeight(34)
-            btn.setMinimumWidth(72)
+            btn.setMinimumHeight(22)
+            btn.setMaximumHeight(24)
+            btn.setMinimumWidth(56)
             btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
             btn.setToolTip(f'{full} · 点击切换完成状态')
             btn.clicked.connect(lambda _checked=False, flag_key=key: self._on_flag_chip_clicked(flag_key))
             self._flag_buttons[key] = btn
-            self.flag_chips_layout.addWidget(btn, 0)
+            self.flag_chips_layout.addWidget(btn, 0, Qt.AlignmentFlag.AlignVCenter)
             btn.hide()
         self.flag_chips_layout.addStretch(1)
         flag_section_layout.addWidget(self.flag_chips, 1)
@@ -1870,9 +2142,10 @@ class RequirementPanel(QWidget):
         )
         for button in self.file_library_action_buttons:
             size_compact_button(button)
-            file_head.addWidget(button)
+            file_head.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
         self.file_more_btn = QPushButton('更多')
         size_compact_button(self.file_more_btn)
+        self.file_more_btn.setStyleSheet('QPushButton { padding-right: 22px; }')
         self.file_more_menu = QMenu(self.file_more_btn)
         self._action_import = self.file_more_menu.addAction('从单份文档登记需求…', self._import_requirement)
         self._action_add_file = self.file_more_menu.addAction('添加文件…', self._add_existing_files)
@@ -1883,18 +2156,7 @@ class RequirementPanel(QWidget):
         self._action_revert = self.file_more_menu.addAction('回滚选中改动', self._revert_svn_paths)
         self.file_more_menu.aboutToShow.connect(self._sync_file_more_menu)
         self.file_more_btn.setMenu(self.file_more_menu)
-        file_head.addWidget(self.file_more_btn)
-        file_head.addStretch(1)
-        self.svn_meta = QLabel()
-        self.svn_meta.setObjectName('svn-workspace-meta')
-        self.svn_meta.setWordWrap(False)
-        self.svn_meta.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.svn_meta.hide()
-        file_head.addWidget(self.svn_meta)
-        file_layout.addLayout(file_head)
-
-        file_tools = QHBoxLayout()
-        file_tools.setSpacing(8)
+        file_head.addWidget(self.file_more_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         self.file_search_edit = QLineEdit()
         self.file_search_edit.setProperty('editableField', True)
         self.file_search_edit.setClearButtonEnabled(True)
@@ -1905,11 +2167,17 @@ class RequirementPanel(QWidget):
         self._file_search_timer.setInterval(150)
         self._file_search_timer.timeout.connect(self._filter_file_tree_local)
         self.file_search_edit.textChanged.connect(lambda *_: self._file_search_timer.start())
-        file_tools.addWidget(self.file_search_edit, 1)
+        file_head.addWidget(self.file_search_edit, 1, Qt.AlignmentFlag.AlignVCenter)
         self.file_count_label = QLabel('')
         self.file_count_label.setObjectName('small-label')
-        file_tools.addWidget(self.file_count_label)
-        file_layout.addLayout(file_tools)
+        file_head.addWidget(self.file_count_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.svn_meta = QLabel()
+        self.svn_meta.setObjectName('svn-workspace-meta')
+        self.svn_meta.setWordWrap(False)
+        self.svn_meta.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.svn_meta.hide()
+        file_head.addWidget(self.svn_meta, 0, Qt.AlignmentFlag.AlignVCenter)
+        file_layout.addLayout(file_head)
 
         self.file_tree = QTreeWidget(); self.file_tree.setObjectName('requirement-file-tree')
         self.file_tree.setHeaderLabels(('名称', '类型', '修改时间', '大小', '路径'))
@@ -2011,18 +2279,19 @@ class RequirementPanel(QWidget):
         self._arrange_detail_tabs()
 
         from ui.layout_metrics import REQ_LEFT_DEFAULT, REQ_LEFT_MIN, REQ_RIGHT_MIN
+        wide_left_default = max(520, REQ_LEFT_DEFAULT)
         requirement_ui = load_requirement_ui()
-        sizes = requirement_ui.get('splitter_sizes') or [REQ_LEFT_DEFAULT, 820]
-        if len(sizes) >= 2 and sizes[0] < REQ_LEFT_MIN:
-            sizes = [REQ_LEFT_DEFAULT, max(REQ_RIGHT_MIN, sizes[1])]
+        sizes = requirement_ui.get('splitter_sizes') or [wide_left_default, 760]
+        if len(sizes) >= 2 and sizes[0] < 420:
+            sizes = [wide_left_default, max(REQ_RIGHT_MIN, sizes[1])]
         try:
             from ui.splitter_prefs import install_splitter_prefs, layout_bucket
             install_splitter_prefs(
                 self.detail_splitter,
-                defaults=[REQ_LEFT_DEFAULT, 820],
+                defaults=[wide_left_default, 760],
                 saved=sizes,
                 page_id='requirement',
-                tab_id='tree-detail',
+                tab_id='tree-detail-v2',
                 bucket=layout_bucket('standard'),
                 min_sizes=[REQ_LEFT_MIN, REQ_RIGHT_MIN],
                 accessible_name='需求管理列表/详情分隔',
@@ -2249,24 +2518,24 @@ class RequirementPanel(QWidget):
         left_pane = self.detail_splitter.widget(0)
         right_pane = self.detail_splitter.widget(1)
         if mode == 'wide':
-            left_min, right_min, left_def = REQ_LEFT_MIN, REQ_RIGHT_MIN, 460
+            left_min, right_min, left_def = REQ_LEFT_MIN, REQ_RIGHT_MIN, 540
         elif mode == 'compact':
-            left_min, right_min, left_def = 280, 460, 340
+            left_min, right_min, left_def = 300, 440, 400
         elif mode == 'narrow':
-            left_min, right_min, left_def = 250, 360, 300
+            left_min, right_min, left_def = 260, 360, 340
         else:  # standard
-            left_min, right_min, left_def = 320, REQ_RIGHT_MIN, 420
+            left_min, right_min, left_def = 340, REQ_RIGHT_MIN, 480
         if left_pane is not None:
             left_pane.setMinimumWidth(left_min)
-            left_pane.setMaximumWidth(REQ_LEFT_MAX if mode in ('wide', 'standard') else 16777215)
+            left_pane.setMaximumWidth(max(720, REQ_LEFT_MAX) if mode in ('wide', 'standard') else 16777215)
         if right_pane is not None:
             right_pane.setMinimumWidth(right_min)
         from ui.splitter_prefs import install_splitter_prefs, layout_bucket
         install_splitter_prefs(
             self.detail_splitter,
-            defaults=[left_def, 820],
+            defaults=[left_def, 740],
             page_id='requirement',
-            tab_id='tree-detail',
+            tab_id='tree-detail-v2',
             bucket=layout_bucket(mode),
             min_sizes=[left_min, right_min],
             accessible_name='需求管理列表/详情分隔',
@@ -3280,6 +3549,10 @@ class RequirementPanel(QWidget):
         self.refresh_svn_btn.setEnabled(has_path)
         for button in (self.update_current_btn, self.quick_update_btn, self.quick_commit_btn, self.add_file_btn, self.new_text_btn):
             button.setEnabled(is_svn)
+        for action_name in ('_action_quick_update', '_action_quick_commit'):
+            action = getattr(self, action_name, None)
+            if action is not None:
+                action.setEnabled(is_svn)
         self._action_open_folder.setEnabled(has_path)
         self._update_vcs_action_state()
         if not self._current:
@@ -3407,7 +3680,7 @@ class RequirementPanel(QWidget):
         )
         for widget in widgets:
             widget.setEnabled(not busy)
-        for action_name in ('_action_bug', '_action_scan', '_action_checkout', '_action_import', '_action_syscfg'):
+        for action_name in ('_action_update_all', '_action_ticket', '_action_bug', '_action_scan', '_action_checkout', '_action_import', '_action_syscfg'):
             action = getattr(self, action_name, None)
             if action is not None:
                 action.setEnabled(not busy)

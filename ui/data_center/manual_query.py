@@ -18,7 +18,7 @@ from typing import Any, Callable
 
 from PyQt6.QtCore import QObject, QTimer, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QKeySequence, QShortcut
-from PyQt6.QtWidgets import QComboBox, QDialog, QHBoxLayout, QLabel, QMenu, QPushButton, QSizePolicy, QTableView, QToolButton, QWidget
+from PyQt6.QtWidgets import QAbstractItemView, QApplication, QComboBox, QDialog, QHBoxLayout, QLabel, QMenu, QPushButton, QSizePolicy, QTableView, QToolButton, QWidget
 
 from tools.data_center.manual_driver import (
     ManualDriverError,
@@ -278,16 +278,51 @@ class ManualQueryHost(QObject):
         for state in self._states_by_tab.values():
             self._bind_completion(state.tab, state)
 
+    def _merged_completion_snapshot(self, state: _TabState) -> dict:
+        """Combine tree completion catalog with any scanned panel snapshot so SQL completion works immediately."""
+        snap = self._completion_catalog.snapshot(state.target, state.choice.provider)
+        objects = list(snap.get("objects") or [])
+        seen = {
+            (str(obj.get("owner") or "").upper(), str(obj.get("name") or "").upper()): idx
+            for idx, obj in enumerate(objects)
+            if isinstance(obj, dict) and obj.get("name")
+        }
+        panel_snap = getattr(self.panel, "_snapshot", None)
+        if isinstance(panel_snap, dict):
+            for obj in panel_snap.get("objects") or ():
+                if not isinstance(obj, dict) or not isinstance(obj.get("name"), str) or not obj.get("name"):
+                    continue
+                owner = str(obj.get("owner") or obj.get("schema") or "")
+                key = (owner.upper(), obj["name"].upper())
+                if key in seen:
+                    existing = objects[seen[key]]
+                    if not existing.get("columns") and obj.get("columns"):
+                        objects[seen[key]] = {**existing, "columns": obj["columns"]}
+                    continue
+                seen[key] = len(objects)
+                objects.append({
+                    "name": obj["name"],
+                    "owner": owner,
+                    "kind": obj.get("kind") or obj.get("type") or "table",
+                    "comment": obj.get("comment") or "",
+                    "columns": obj.get("columns") or [],
+                })
+        return {"dialect": state.choice.provider, "objects": objects}
+
     def _bind_completion(self, tab: Any, state: _TabState | None) -> None:
         editor = getattr(tab, "editor", None)
         bind = getattr(editor, "bind_schema", None)
         if callable(bind):
-            bind(self._completion_catalog.snapshot(state.target, state.choice.provider)
+            bind(self._merged_completion_snapshot(state)
                  if state and not getattr(tab, "_history_target_locked", False) else None)
         signal = getattr(editor, "completion_wanted", None)
         if signal is not None and not getattr(editor, "_catalog_prime_hooked", False):
             editor._catalog_prime_hooked = True
             signal.connect(self._prime_completion_catalog)
+        run_sig = getattr(editor, "run_statement_requested", None)
+        if run_sig is not None and not getattr(editor, "_run_stmt_hooked", False):
+            editor._run_stmt_hooked = True
+            run_sig.connect(self.run_current)
 
     def _prime_completion_catalog(self) -> None:
         """Pull the directory once when the editor has no table metadata yet."""
@@ -440,10 +475,11 @@ class ManualQueryHost(QObject):
                 all_button.clicked.disconnect()
             except (TypeError, RuntimeError):
                 pass
+            all_button.clicked.connect(self.fetch_all_pages)
             all_button.setEnabled(False)
             all_button.setToolTip(
-                "手动事务模式暂不支持获取全部" if panel.language == "zh" else
-                "Fetch all is unavailable in manual transaction mode"
+                "拉取剩余结果（受保护上限 10,000 行，随时可点「停止」中断）" if panel.language == "zh" else
+                "Fetch remaining rows (capped at 10,000 rows; stoppable anytime)"
             )
 
     def _install_typed_result_view(self) -> None:
@@ -522,6 +558,52 @@ class ManualQueryHost(QObject):
         self.table_edit_hint.setWordWrap(True)
         self.table_edit_hint.hide()
         layout.addWidget(self.table_edit_hint)
+
+        # DBX 风格结果工具栏：筛选 / 跳转列 / 刷新 / 保存结果 / 直接编辑与提交
+        from ui.design_system import apply_button
+        self.result_find_btn = QPushButton(self._message("筛选查找", "Filter"), parent)
+        apply_button(self.result_find_btn, "ghost", compact=True)
+        self.result_find_btn.setToolTip(self._message("在已加载结果中查找/筛选 (Ctrl+F)", "Find in loaded results (Ctrl+F)"))
+        self.result_find_btn.clicked.connect(self.find_current_result)
+        layout.addWidget(self.result_find_btn)
+
+        self.jump_col_btn = QPushButton(self._message("跳转列 ▾", "Columns ▾"), parent)
+        apply_button(self.jump_col_btn, "ghost", compact=True)
+        self.jump_col_btn.setToolTip(self._message("快速定位并滚动到指定列", "Jump directly to a column"))
+        self.jump_col_btn.clicked.connect(self._open_jump_column_menu)
+        layout.addWidget(self.jump_col_btn)
+
+        self.refresh_result_btn = QPushButton(self._message("刷新", "Refresh"), parent)
+        apply_button(self.refresh_result_btn, "ghost", compact=True)
+        self.refresh_result_btn.setToolTip(self._message("重新执行当前 SQL 刷新结果", "Re-run current SQL"))
+        self.refresh_result_btn.clicked.connect(self.run_current)
+        layout.addWidget(self.refresh_result_btn)
+
+        self.export_result_btn = QPushButton(self._message("保存结果", "Export"), parent)
+        apply_button(self.export_result_btn, "ghost", compact=True)
+        self.export_result_btn.setToolTip(self._message("导出当前查询结果为 CSV / Excel / JSON", "Export results"))
+        self.export_result_btn.clicked.connect(self.export_current)
+        layout.addWidget(self.export_result_btn)
+
+        self.inline_edit_btn = QPushButton(self._message("编辑结果", "Edit cells"), parent)
+        self.inline_edit_btn.setCheckable(True)
+        apply_button(self.inline_edit_btn, "secondary", compact=True)
+        self.inline_edit_btn.setToolTip(self._message("开启后可直接双击修改单元格，再点击「提交修改」生成 UPDATE 执行", "Toggle inline cell editing"))
+        self.inline_edit_btn.toggled.connect(self._toggle_inline_result_edit)
+        layout.addWidget(self.inline_edit_btn)
+
+        self.commit_inline_btn = QPushButton(self._message("提交修改", "Apply edits"), parent)
+        apply_button(self.commit_inline_btn, "primary", compact=True)
+        self.commit_inline_btn.hide()
+        self.commit_inline_btn.clicked.connect(self._apply_inline_result_edits)
+        layout.addWidget(self.commit_inline_btn)
+
+        self.discard_inline_btn = QPushButton(self._message("放弃修改", "Discard"), parent)
+        apply_button(self.discard_inline_btn, "ghost", compact=True)
+        self.discard_inline_btn.hide()
+        self.discard_inline_btn.clicked.connect(lambda: self.result_model.discard_staged_edits())
+        layout.addWidget(self.discard_inline_btn)
+        self.result_model.staged_edits_changed.connect(self._on_inline_edits_changed)
 
     def _table_metadata_for(self, state: _TabState | None):
         if state is None or state.table_result is None:
@@ -936,13 +1018,216 @@ class ManualQueryHost(QObject):
         finder.raise_()
         finder.activateWindow()
 
+    @staticmethod
+    def _sql_literal(val: Any) -> str:
+        if val is None:
+            return "NULL"
+        if isinstance(val, bool):
+            return "1" if val else "0"
+        if isinstance(val, (int, float)):
+            return str(val)
+        escaped = str(val).replace("'", "''")
+        return f"'{escaped}'"
+
+    def _active_result_table_name(self) -> str:
+        editor = self.panel._current_editor()
+        if editor is not None and hasattr(editor, "_detect_table_at_cursor"):
+            found = str(editor._detect_table_at_cursor() or "").strip()
+            if found:
+                return found
+        return "TARGET_TABLE"
+
+    def _result_column_name(self, col: int) -> str:
+        if self.result_model.pages and 0 <= col < len(self.result_model.pages[0].columns):
+            return str(self.result_model.pages[0].columns[col].name)
+        return f"COL_{col + 1}"
+
+    def _open_jump_column_menu(self) -> None:
+        count = self.result_model.columnCount()
+        if count <= 0:
+            self._set_status(self._message("当前没有结果列可跳转", "No result columns"))
+            return
+        menu = QMenu(self.result_view)
+        for col in range(count):
+            name = self._result_column_name(col)
+            act = menu.addAction(f"{col + 1} · {name}")
+            act.triggered.connect(lambda _c=False, c=col: self._jump_to_result_column(c))
+        btn = getattr(self, "jump_col_btn", self.result_view)
+        menu.exec(btn.mapToGlobal(btn.rect().bottomLeft()))
+
+    def _jump_to_result_column(self, col: int) -> None:
+        if not (0 <= col < self.result_model.columnCount()):
+            return
+        self.result_view.showColumn(col)
+        row = max(0, self.result_view.currentIndex().row()) if self.result_model.rowCount() > 0 else 0
+        if self.result_model.rowCount() > 0:
+            idx = self.result_model.index(row, col)
+            self.result_view.setCurrentIndex(idx)
+            self.result_view.scrollTo(idx, QAbstractItemView.ScrollHint.PositionAtCenter)
+
+    def _toggle_inline_result_edit(self, enabled: bool) -> None:
+        self.result_model.set_inline_editable(enabled)
+        if enabled:
+            self.result_view.setEditTriggers(
+                QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed
+            )
+            self._set_status(self._message(
+                "已开启结果编辑：双击单元格修改，改完点击「提交修改」执行 UPDATE。",
+                "Inline editing enabled: double-click a cell to edit, then click Apply edits.",
+            ))
+        else:
+            self.result_view.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+            self._on_inline_edits_changed(0)
+
+    def _on_inline_edits_changed(self, count: int) -> None:
+        has_edits = count > 0
+        if hasattr(self, "commit_inline_btn"):
+            self.commit_inline_btn.setText(self._message(f"提交修改 ({count})", f"Apply ({count})"))
+            self.commit_inline_btn.setVisible(has_edits)
+        if hasattr(self, "discard_inline_btn"):
+            self.discard_inline_btn.setVisible(has_edits)
+
+    def _apply_inline_result_edits(self) -> None:
+        edits = self.result_model.staged_edits()
+        if not edits:
+            return
+        table = self._active_result_table_name()
+        by_row: dict[int, list[tuple[int, Any]]] = {}
+        for (r, c), new_val in edits.items():
+            by_row.setdefault(r, []).append((c, new_val))
+        col_count = self.result_model.columnCount()
+        stmts: list[str] = []
+        for r, changes in sorted(by_row.items()):
+            set_clauses = [f"{self._result_column_name(c)} = {self._sql_literal(v)}" for c, v in changes]
+            where_clauses: list[str] = []
+            for c in range(min(col_count, 6)):
+                orig = self.result_model.original_value_at(r, c)
+                cname = self._result_column_name(c)
+                if orig is None:
+                    where_clauses.append(f"{cname} IS NULL")
+                else:
+                    where_clauses.append(f"{cname} = {self._sql_literal(orig)}")
+            stmts.append(f"UPDATE {table}\nSET {', '.join(set_clauses)}\nWHERE {' AND '.join(where_clauses)};")
+        preview = "\n\n".join(stmts)
+        from ui.confirm_dialog import confirm_action
+        if not confirm_action(
+            self.panel,
+            self._message("确认提交表格修改", "Confirm result edits"),
+            self._message(
+                f"将向编辑器写入以下 {len(stmts)} 条 UPDATE 语句并准备执行，请核对 WHERE 条件：\n\n{preview}",
+                f"Review {len(stmts)} generated UPDATE statement(s):\n\n{preview}",
+            ),
+            confirm_text=self._message("写入并执行", "Insert & Run"),
+            danger=True,
+        ):
+            return
+        self.result_model.discard_staged_edits()
+        if hasattr(self, "inline_edit_btn"):
+            self.inline_edit_btn.setChecked(False)
+        tab = self.panel._new_sql_tab(preview, title=f"修改 · {table.rsplit('.', 1)[-1]}")
+        if tab is not None and len(stmts) == 1:
+            self.run_current()
+
+    def _copy_selected_rows_tsv(self, index) -> None:
+        rows = sorted({idx.row() for idx in self.result_view.selectionModel().selectedIndexes()}) or [index.row()]
+        cols = self.result_model.columnCount()
+        lines = []
+        for r in rows:
+            vals = [str(self.result_model.data(self.result_model.index(r, c), Qt.ItemDataRole.DisplayRole) or "") for c in range(cols)]
+            lines.append("\t".join(vals))
+        QApplication.clipboard().setText("\n".join(lines))
+
+    def _copy_selected_rows_json(self, index) -> None:
+        import json
+        rows = sorted({idx.row() for idx in self.result_view.selectionModel().selectedIndexes()}) or [index.row()]
+        cols = self.result_model.columnCount()
+        payload = []
+        for r in rows:
+            payload.append({
+                self._result_column_name(c): self.result_model.data(self.result_model.index(r, c), Qt.ItemDataRole.UserRole)
+                for c in range(cols)
+            })
+        QApplication.clipboard().setText(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+
+    def _copy_column_in_clause(self, index) -> None:
+        col = index.column()
+        rows = sorted({idx.row() for idx in self.result_view.selectionModel().selectedIndexes()}) or [index.row()]
+        seen: list[str] = []
+        for r in rows:
+            lit = self._sql_literal(self.result_model.data(self.result_model.index(r, col), Qt.ItemDataRole.UserRole))
+            if lit not in seen:
+                seen.append(lit)
+        QApplication.clipboard().setText(f"{self._result_column_name(col)} IN ({', '.join(seen)})")
+
+    def _copy_selected_rows_insert(self, index) -> None:
+        table = self._active_result_table_name()
+        rows = sorted({idx.row() for idx in self.result_view.selectionModel().selectedIndexes()}) or [index.row()]
+        cols = self.result_model.columnCount()
+        col_names = ", ".join(self._result_column_name(c) for c in range(cols))
+        stmts = []
+        for r in rows:
+            vals = ", ".join(
+                self._sql_literal(self.result_model.data(self.result_model.index(r, c), Qt.ItemDataRole.UserRole))
+                for c in range(cols)
+            )
+            stmts.append(f"INSERT INTO {table} ({col_names}) VALUES ({vals});")
+        QApplication.clipboard().setText("\n".join(stmts))
+
+    def _copy_cell_update(self, index) -> None:
+        table = self._active_result_table_name()
+        r, col = index.row(), index.column()
+        cname = self._result_column_name(col)
+        val = self._sql_literal(self.result_model.data(index, Qt.ItemDataRole.UserRole))
+        pk_col = self._result_column_name(0)
+        pk_val = self._sql_literal(self.result_model.data(self.result_model.index(r, 0), Qt.ItemDataRole.UserRole))
+        QApplication.clipboard().setText(f"UPDATE {table} SET {cname} = {val} WHERE {pk_col} = {pk_val};")
+
     def _result_value_menu(self, point) -> None:
         index = self.result_view.indexAt(point)
         if not index.isValid():
             return
         menu = QMenu(self.result_view)
-        action = menu.addAction(self._message("查看字段值详情…", "Inspect cell value…"))
-        action.triggered.connect(lambda: self._inspect_result_value(index))
+        cell_text = str(self.result_model.data(index, Qt.ItemDataRole.DisplayRole) or "")
+        menu.addAction(self._message("复制单元格值", "Copy cell")).triggered.connect(
+            lambda _c=False, t=cell_text: QApplication.clipboard().setText(t)
+        )
+        menu.addAction(self._message("复制整行 (TSV)", "Copy row(s) as TSV")).triggered.connect(
+            lambda _c=False, idx=index: self._copy_selected_rows_tsv(idx)
+        )
+        menu.addAction(self._message("复制整行 (JSON)", "Copy row(s) as JSON")).triggered.connect(
+            lambda _c=False, idx=index: self._copy_selected_rows_json(idx)
+        )
+        menu.addSeparator()
+        menu.addAction(self._message("复制为 IN (...) 条件", "Copy as IN (...) clause")).triggered.connect(
+            lambda _c=False, idx=index: self._copy_column_in_clause(idx)
+        )
+        menu.addAction(self._message("复制为 INSERT 语句", "Copy as INSERT")).triggered.connect(
+            lambda _c=False, idx=index: self._copy_selected_rows_insert(idx)
+        )
+        menu.addAction(self._message("复制为 UPDATE 语句", "Copy as UPDATE")).triggered.connect(
+            lambda _c=False, idx=index: self._copy_cell_update(idx)
+        )
+        menu.addSeparator()
+        def _edit_cell(_c=False, idx=index):
+            if hasattr(self, "inline_edit_btn") and not self.inline_edit_btn.isChecked():
+                self.inline_edit_btn.setChecked(True)
+            self.result_view.edit(idx)
+        menu.addAction(self._message("修改此单元格", "Edit cell")).triggered.connect(_edit_cell)
+        def _set_null(_c=False, idx=index):
+            if hasattr(self, "inline_edit_btn") and not self.inline_edit_btn.isChecked():
+                self.inline_edit_btn.setChecked(True)
+            self.result_model.setData(idx, None, Qt.ItemDataRole.EditRole)
+        menu.addAction(self._message("设为 NULL", "Set NULL")).triggered.connect(_set_null)
+        menu.addSeparator()
+        menu.addAction(self._message("查看字段值详情…", "Inspect cell value…")).triggered.connect(
+            lambda _c=False, idx=index: self._inspect_result_value(idx)
+        )
+        menu.addAction(self._message("跳转到列…", "Jump to column…")).triggered.connect(
+            lambda _c=False: self._open_jump_column_menu()
+        )
+        menu.addAction(self._message("导出结果…", "Export results…")).triggered.connect(
+            lambda _c=False: self.export_current()
+        )
         try:
             menu.exec(self.result_view.viewport().mapToGlobal(point))
         finally:
@@ -1772,7 +2057,7 @@ class ManualQueryHost(QObject):
         self._set_status(state.export_status or self._state_text(state.session.state), state=state)
         self._sync_paging(state)
 
-    def run_current(self, *_args: Any) -> None:
+    def run_current(self, *_args: Any, skip_readonly_confirm: bool = False) -> None:
         if self._shutdown_gated:
             return
         tab = self.panel._current_tab()
@@ -1831,7 +2116,7 @@ class ManualQueryHost(QObject):
                 if zh else
                 f"Kind: {risk.get('label') or 'Unknown'}\n\n{sql}"
             )
-            skip = self._intranet_open and intranet_may_skip_sql_confirm(sql)
+            skip = (self._intranet_open or bool(skip_readonly_confirm)) and intranet_may_skip_sql_confirm(sql)
             note = self._message(
                 f"内网模式：已跳过「{risk.get('label') or '查询'}」确认。",
                 "Intranet mode: confirmation skipped for this read-only statement.",
@@ -2048,6 +2333,7 @@ class ManualQueryHost(QObject):
             full_exports = self._active_full_export_states()
             stop_state = full_exports[0] if full_exports else None
         if stop_state is not None:
+            setattr(stop_state, "_fetch_all_active", False)
             stop_state.session.cancel_current()
             stopping_full_export_in_other_tab = (
                 stop_state is not state and stop_state.active_operation == "export_full"
@@ -2082,6 +2368,68 @@ class ManualQueryHost(QObject):
         state.busy = True
         self._set_status(self._message("正在提交事务…", "Committing transaction…") if operation == "commit" else self._message("正在回滚事务…", "Rolling back transaction…"))
         self._watch_future(state, operation, future, state.request_id)
+        self._update_actions(state)
+
+    def fetch_all_pages(self, *_args: Any) -> None:
+        """PL/SQL 风格受限获取全部：分批拉取剩余行，上限 10,000 行防卡死，可随时停止。"""
+        if self._shutdown_gated:
+            return
+        state = self._current_state()
+        if state is None or state.busy or state.last_page is None or not state.last_page.has_more:
+            return
+        if not self._selected_result_can_continue(state):
+            self._set_status(self._message("此结果游标已被后续语句替换；仅保留已加载结果。", "Later statements replaced this cursor; only loaded rows remain."), state=state)
+            return
+        if state.table_model is not None and state.table_model.has_staged_changes:
+            self._set_status(self._message(
+                "请先应用或放弃本地变更，再获取全部。",
+                "Apply or discard local changes before fetching all rows.",
+            ), state=state)
+            return
+        loaded = sum(len(getattr(p, "rows", ()) or ()) for p in (state.pages or ()))
+        if loaded >= 10_000:
+            self._set_status(self._message(
+                f"已加载 {loaded} 行（达到单次获取上限 10,000 行，如需更多请使用导出）。",
+                f"Loaded {loaded} rows (10,000-row safety cap reached; use export for full data).",
+            ), state=state)
+            return
+        setattr(state, "_fetch_all_active", True)
+        self._continue_fetch_all(state)
+
+    def _continue_fetch_all(self, state: _TabState) -> None:
+        if self._shutdown_gated or not getattr(state, "_fetch_all_active", False):
+            setattr(state, "_fetch_all_active", False)
+            return
+        if state.last_page is None or not state.last_page.has_more:
+            setattr(state, "_fetch_all_active", False)
+            return
+        loaded = sum(len(getattr(p, "rows", ()) or ()) for p in (state.pages or ()))
+        if loaded >= 10_000:
+            setattr(state, "_fetch_all_active", False)
+            state.export_status = self._message(
+                f"已达单次获取上限 10,000 行（当前已加载 {loaded} 行；如需完整数据请使用导出）。",
+                f"Reached 10,000-row fetch cap ({loaded} rows loaded; use Export for full dataset).",
+            )
+            self._set_status(state.export_status, state=state)
+            self._update_actions(state)
+            return
+        chunk = min(500, 10_000 - loaded)
+        state.request_id = uuid.uuid4().hex
+        state.busy = True
+        state.export_status = ""
+        self._set_status(self._message(
+            f"正在获取剩余结果…（已加载 {loaded} / 上限 10,000 行，可点「停止」中断）",
+            f"Fetching remaining rows… ({loaded} / 10,000 cap; click Stop to cancel)",
+        ), state=state)
+        expected_query_id = state.history_query_id or state.last_page.query_id
+        self._watch_future(
+            state,
+            "page",
+            state.session.fetch_next_page(chunk),
+            state.request_id,
+            None if state.script is not None else state.history_capture,
+            expected_query_id=expected_query_id,
+        )
         self._update_actions(state)
 
     def fetch_next_page(self, *_args: Any) -> None:
@@ -2302,6 +2650,22 @@ class ManualQueryHost(QObject):
                     self.table_editor.hide()
                     self.result_view.show()
                     self._sync_table_focus_layout(state)
+            if delivery.operation == "page" and getattr(state, "_fetch_all_active", False):
+                total_loaded = sum(len(getattr(p, "rows", ()) or ()) for p in (state.pages or ()))
+                if delivery.result.has_more and total_loaded < 10_000:
+                    QTimer.singleShot(0, lambda s=state: self._continue_fetch_all(s))
+                else:
+                    setattr(state, "_fetch_all_active", False)
+                    if delivery.result.has_more:
+                        state.export_status = self._message(
+                            f"已达单次获取上限 10,000 行（当前已加载 {total_loaded} 行；如需完整数据请导出）。",
+                            f"Reached 10,000-row cap ({total_loaded} rows loaded; use Export for full dataset).",
+                        )
+                    else:
+                        state.export_status = self._message(
+                            f"已获取全部 {total_loaded} 行。",
+                            f"Fetched all {total_loaded} rows.",
+                        )
         elif isinstance(delivery.result, ManualStatementResult):
             state.pages = ()
             state.last_page = None
@@ -2800,16 +3164,18 @@ class ManualQueryHost(QObject):
         if state is None or self._current_tab_is(state):
             self._sync_query_page_size(state)
         page = state.last_page if state is not None else None
+        can_page = bool(
+            page and page.has_more and not state.busy and not self._shutdown_gated
+            and self._selected_result_can_continue(state)
+            and not (state.table_model is not None and state.table_model.has_staged_changes)
+        )
         next_button = getattr(self.panel, "next_btn", None)
         if next_button is not None:
-            next_button.setEnabled(bool(
-                page and page.has_more and not state.busy and not self._shutdown_gated
-                and self._selected_result_can_continue(state)
-                and not (state.table_model is not None and state.table_model.has_staged_changes)
-            ))
+            next_button.setEnabled(can_page)
         all_button = getattr(self.panel, "all_btn", None)
         if all_button is not None:
-            all_button.setEnabled(False)
+            loaded = sum(len(getattr(p, "rows", ()) or ()) for p in (state.pages or ())) if state is not None else 0
+            all_button.setEnabled(bool(can_page and loaded < 10_000))
         if state is not None and state.table_mode_active and state.table_model is not None and self._current_tab_is(state):
             self.table_editor.set_operation_state(
                 has_more=bool(page and page.has_more),
@@ -2861,17 +3227,37 @@ class ManualQueryHost(QObject):
             and not self._shutdown_gated
             and current.session.state in {ManualSessionState.DIRTY, ManualSessionState.UNKNOWN}
         ))
-        self.stop_btn.setEnabled(bool(
+        stop_active = bool(
             (current is not None and current.busy)
             or self._export_jobs
             or self._active_full_export_states()
-        ))
+        )
+        self.stop_btn.setEnabled(stop_active)
+        if bool(self.stop_btn.property("danger")) != stop_active:
+            self.stop_btn.setProperty("danger", stop_active)
+            self.stop_btn.setProperty("actionRole", "danger" if stop_active else "secondary")
+            self.stop_btn.setObjectName("danger-btn" if stop_active else "btn-secondary")
+            st = self.stop_btn.style()
+            if st is not None:
+                st.unpolish(self.stop_btn)
+                st.polish(self.stop_btn)
         # V1.1 起三钮始终可见；不可用时灰显并靠 tooltip 说明时机，避免功能被藏起来。
         self.commit_btn.setVisible(True)
         self.rollback_btn.setVisible(True)
         self.stop_btn.setVisible(True)
         run_button = getattr(self.panel, "run_btn", None)
         if run_button is not None:
+            is_busy = bool(current is not None and current.busy)
+            zh = getattr(self.panel, "language", "zh") == "zh"
+            want_text = ("执行中…" if zh else "Running…") if is_busy else ("执行 SQL" if zh else "Run SQL")
+            if run_button.text() != want_text:
+                run_button.setText(want_text)
+            if bool(run_button.property("running")) != is_busy:
+                run_button.setProperty("running", is_busy)
+                st = run_button.style()
+                if st is not None:
+                    st.unpolish(run_button)
+                    st.polish(run_button)
             tab = self.panel._current_tab()
             if tab is not None and getattr(tab, "_history_target_locked", False):
                 run_button.setEnabled(
@@ -3226,6 +3612,11 @@ class ManualQueryHost(QObject):
         if selected:
             scan_sql(selected, dialect)
             return selected.strip()
+        active_fn = getattr(editor, "active_statement_text", None)
+        if callable(active_fn):
+            active = str(active_fn() or "").strip()
+            if active:
+                return active
         return statement_at(editor.toPlainText(), cursor_position, dialect)
 
 

@@ -15,18 +15,24 @@ import re
 from typing import Any, Collection
 
 
-_TOOL_CALL_BLOCK = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.I | re.S)
+_TOOL_CALL_BLOCK = re.compile(r"<(?:tool_call|function_call)>\s*(.*?)\s*</(?:tool_call|function_call)>", re.I | re.S)
 _FUNCTION_BLOCK = re.compile(
-    r"<function=([A-Za-z_][A-Za-z0-9_]*)>\s*(.*?)\s*</function>",
+    r"<(?:function|invoke)(?:=|\s+name=)\s*[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?\s*>\s*(.*?)\s*</(?:function|invoke)>",
     re.I | re.S,
 )
 _PARAM_BLOCK = re.compile(
-    r"<parameter=([A-Za-z_][A-Za-z0-9_]*)>\s*(.*?)\s*</parameter>",
+    r"<parameter(?:=|\s+name=)\s*[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?\s*>\s*(.*?)\s*</parameter>",
     re.I | re.S,
 )
-_FUNCTION_OPEN = re.compile(r"<function=([A-Za-z_][A-Za-z0-9_]*)>", re.I)
-_PARAM_OPEN = re.compile(r"<parameter=([A-Za-z_][A-Za-z0-9_]*)>", re.I)
-_TRAILING_CLOSE = re.compile(r"\s*</(?:parameter|function|tool_call)>\s*$", re.I)
+_FUNCTION_OPEN = re.compile(
+    r"<(?:function|invoke)(?:=|\s+name=)\s*[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?\s*>",
+    re.I,
+)
+_PARAM_OPEN = re.compile(
+    r"<parameter(?:=|\s+name=)\s*[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?\s*>",
+    re.I,
+)
+_TRAILING_CLOSE = re.compile(r"\s*</(?:parameter|function|invoke|tool_call|function_call)>\s*$", re.I)
 
 TEXT_PROTOCOL_INSTRUCTION = (
     "需要查数据或调用工具时，输出完整标记，应用会执行并把结果发回。"
@@ -43,10 +49,45 @@ EVIDENCE_CONTINUATION_INSTRUCTION = (
 TOOL_NAME_ALIASES = {
     "describe_table": "describe_object",
     "get_columns": "describe_object",
+    "list_columns": "describe_object",
     "get_table_schema": "describe_object",
+    "get_table_info": "describe_object",
     "search_tables": "search_objects",
     "list_tables": "search_objects",
+    "find_tables": "search_objects",
+    "execute_sql": "query_readonly",
+    "run_sql": "query_readonly",
+    "query_sql": "query_readonly",
+    "select_query": "query_readonly",
+    "execute_query": "query_readonly",
+    "sql_query": "query_readonly",
+    "find_file": "find_files",
+    "glob": "find_files",
+    "glob_files": "find_files",
+    "locate_files": "find_files",
 }
+
+
+def build_text_tool_instruction(tools: Any) -> str:
+    """Build a compact text-protocol tool declaration when native `tools` is rejected at runtime."""
+    items: list[str] = []
+    if isinstance(tools, (list, tuple)):
+        for entry in tools:
+            if not isinstance(entry, dict):
+                continue
+            fn = entry.get("function") if isinstance(entry.get("function"), dict) else entry
+            name = str(fn.get("name") or "").strip()
+            if not name:
+                continue
+            desc = str(fn.get("description") or "").strip()
+            params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
+            props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+            req = set(params.get("required") or ())
+            sig = ", ".join(f"{k}{'*' if k in req else ''}" for k in props)
+            items.append(f"- {name}({sig}): {desc[:120]}")
+    if not items:
+        return TEXT_PROTOCOL_INSTRUCTION
+    return TEXT_PROTOCOL_INSTRUCTION + "\n可用工具：\n" + "\n".join(items)
 
 _INVALID = object()
 
@@ -124,7 +165,7 @@ def _coerce_arguments(raw: Any) -> Any:
         if text[:1] not in "{[":
             return _INVALID
         try:
-            value = json.loads(text)
+            value = json.loads(text, strict=False)
         except json.JSONDecodeError:
             return _INVALID
         if isinstance(value, dict):
@@ -184,12 +225,12 @@ def _calls_from_json_payload(body: str) -> Any:
         if trailing and trailing != "```":
             return _INVALID
         try:
-            value = json.loads(blob)
+            value = json.loads(blob, strict=False)
         except json.JSONDecodeError:
             return _INVALID
     else:
         try:
-            value = json.loads(candidate)
+            value = json.loads(candidate, strict=False)
         except json.JSONDecodeError:
             return _INVALID
     if isinstance(value, dict) and isinstance(value.get("tool_calls"), list) and "name" not in value and "tool" not in value:
@@ -214,7 +255,7 @@ def _calls_from_json_payload(body: str) -> Any:
 def _arguments_from_function_body(body: str) -> dict[str, Any] | None:
     """Parameter tags, a JSON object, or None when a JSON body is unusable."""
 
-    if "<parameter=" in str(body or "").lower():
+    if "<parameter=" in str(body or "").lower() or "<parameter " in str(body or "").lower():
         return _arguments_from_body(body)
     stripped = _strip_embedded_fence(body)
     if not stripped:
@@ -230,7 +271,8 @@ def _arguments_from_function_body(body: str) -> dict[str, Any] | None:
 def _calls_from_fragment(fragment: str) -> list[dict[str, Any]] | None:
     """Parse function tags. None means this fragment has no usable function tag."""
 
-    if "<function=" not in fragment.lower():
+    lowered = fragment.lower()
+    if "<function=" not in lowered and "<function " not in lowered and "<invoke " not in lowered:
         return None
     calls: list[dict[str, Any]] = []
     closed = list(_FUNCTION_BLOCK.finditer(fragment))
@@ -265,7 +307,8 @@ def _calls_from_fragment(fragment: str) -> list[dict[str, Any]] | None:
 def _calls_from_tool_block(body: str) -> list[dict[str, Any]] | None:
     """Calls inside one ``<tool_call>`` body. None means the body is unusable."""
 
-    if "<function=" in str(body or "").lower():
+    lowered_body = str(body or "").lower()
+    if "<function=" in lowered_body or "<function " in lowered_body or "<invoke " in lowered_body:
         return _calls_from_fragment(body)
     payload = _calls_from_json_payload(body)
     if payload is None or payload is _INVALID or not payload:
@@ -283,7 +326,13 @@ def parse_qwen_tool_calls(text: str) -> list[dict[str, Any]] | None:
 
     raw = str(text or "")
     lowered = raw.lower()
-    if "<tool_call" not in lowered and "<function=" not in lowered:
+    if (
+        "<tool_call" not in lowered
+        and "<function_call" not in lowered
+        and "<function=" not in lowered
+        and "<function " not in lowered
+        and "<invoke " not in lowered
+    ):
         return None
     calls: list[dict[str, Any]] = []
     blocks = list(_TOOL_CALL_BLOCK.finditer(raw))
@@ -495,3 +544,118 @@ def _balanced_json_object(text: str, start: int) -> str:
             if depth == 0:
                 return text[start:index + 1]
     return ""
+
+
+class UnifiedTextProtocolAdapter:
+    """Shared adapter wrapping a streaming model adapter with text tool-call recovery.
+
+    Handles:
+    1. Streaming suppression of ``<tool_call>`` / ``<function=...>`` / JSON tool
+       envelopes so markup never flashes in visible UI text deltas.
+    2. Post-turn recovery of explicit ``<tool_call>`` / ``<function=...>`` tags
+       and strict ``{"tool_calls": [...], "final_answer": "..."}`` JSON envelopes,
+       strictly gated against ``allowed_names`` (plus safe ``TOOL_NAME_ALIASES``).
+    3. Leaving broken markup untouched on ``turn.text`` when ``tool_calls`` is
+       empty so ``AgentRunner`` can run its bounded format-repair retry loop.
+    """
+
+    def __init__(
+        self,
+        inner: Any,
+        allowed_names: Collection[str],
+        *,
+        fallback_recovery: Any = None,
+    ) -> None:
+        self._inner = inner
+        self._allowed = frozenset(str(item) for item in allowed_names if str(item))
+        self._fallback_recovery = fallback_recovery
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def complete_turn(self, request: Any, *, cancellation: Any, on_delta: Any) -> Any:
+        from .contracts import AgentTurn, ModelDelta, ToolCall
+        import uuid
+
+        raw_text = ""
+        visible_text = ""
+
+        def display_delta(delta: Any) -> None:
+            nonlocal raw_text, visible_text
+            kind = str(getattr(delta, "kind", "") or "")
+            if kind not in {"text", "text_delta", "model_text_delta"}:
+                if on_delta is not None:
+                    on_delta(delta)
+                return
+            raw_text += str(getattr(delta, "text", "") or "")
+            shown = visible_model_text(raw_text, streaming=True)
+            if shown.startswith(visible_text) and len(shown) > len(visible_text):
+                if on_delta is not None:
+                    on_delta(ModelDelta(kind="text_delta", text=shown[len(visible_text):]))
+                visible_text = shown
+
+        turn = self._inner.complete_turn(
+            request,
+            cancellation=cancellation,
+            on_delta=display_delta if on_delta is not None else None,
+        )
+        if getattr(turn, "tool_calls", None) or not str(getattr(turn, "text", "") or "").strip():
+            return turn
+
+        text = str(turn.text or "")
+        prepared, failure = prepare_text_tool_calls(text, self._allowed)
+        if prepared is None and not failure:
+            stripped = _strip_embedded_fence(text.strip())
+            if stripped.startswith("{") and stripped.endswith("}"):
+                try:
+                    envelope = json.loads(stripped)
+                except (ValueError, TypeError):
+                    envelope = None
+                if isinstance(envelope, dict) and not (set(envelope) - {"tool_calls", "final_answer"}):
+                    calls = envelope.get("tool_calls")
+                    if calls == [] and isinstance(envelope.get("final_answer"), str):
+                        return AgentTurn(
+                            text=envelope["final_answer"],
+                            finish_reason=getattr(turn, "finish_reason", "stop") or "stop",
+                            usage=getattr(turn, "usage", None) or {},
+                            model_id=str(getattr(turn, "model_id", "") or ""),
+                        )
+                    if isinstance(calls, list) and calls and all(
+                        isinstance(c, dict)
+                        and isinstance(c.get("name"), str)
+                        and isinstance(c.get("arguments"), dict)
+                        for c in calls
+                    ):
+                        resolved = []
+                        for item in calls:
+                            name = resolve_tool_alias(str(item.get("name") or ""), self._allowed)
+                            if not name:
+                                failure = "tool_rejected"
+                                resolved = []
+                                break
+                            resolved.append({"name": name, "arguments": dict(item.get("arguments") or {})})
+                        if not failure:
+                            prepared = resolved
+
+        if prepared is None and not failure and callable(self._fallback_recovery):
+            extra = self._fallback_recovery(text)
+            if extra:
+                prepared = [
+                    {"name": str(item.get("tool") or item.get("name") or ""), "arguments": dict(item.get("args") or item.get("arguments") or {})}
+                    for item in extra
+                ]
+
+        if failure or (prepared is not None and len(prepared) > 8):
+            return turn
+        if not prepared:
+            return turn
+        return AgentTurn(
+            text=visible_model_text(text),
+            tool_calls=tuple(
+                ToolCall(f"text-call-{uuid.uuid4().hex[:12]}", item["name"], dict(item.get("arguments") or {}))
+                for item in prepared
+            ),
+            finish_reason="tool_calls",
+            usage=getattr(turn, "usage", None) or {},
+            model_id=str(getattr(turn, "model_id", "") or ""),
+        )

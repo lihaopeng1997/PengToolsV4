@@ -8,7 +8,7 @@ import os
 import uuid
 
 from config import CONFIG_DIR, ensure_config_dir
-from tools.interface_session_view import COLUMN_DEFS, COLUMN_KEYS
+from tools.interface_session_view import COLUMN_DEFS, COLUMN_KEYS, build_bug_repro_card
 
 INTERFACE_DEBUG_FILE = os.path.join(CONFIG_DIR, 'interface_debug.json')
 

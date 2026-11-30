@@ -62,9 +62,9 @@ from tools.interface_drafts import (
 )
 from tools.interface_session_view import (
     COLUMN_DEFS, COLUMN_KEYS, FILTER_ALL, FILTER_FAILED, FILTER_JSON_XML, FILTER_SLOW,
-    FILTER_STATIC, FILTER_XHR, content_kind, duration_severity, filter_and_sort,
-    format_size, host_of, host_path_display, is_failed, name_of, pretty_body, protocol_of,
-    query_pairs, response_size_bytes, split_cookies, url_path_display,
+    FILTER_STATIC, FILTER_XHR, build_bug_repro_card, content_kind, duration_severity,
+    filter_and_sort, format_size, host_of, host_path_display, is_failed, name_of,
+    pretty_body, protocol_of, query_pairs, response_size_bytes, split_cookies, url_path_display,
 )
 from ui.aurora_progress import AuroraProgress
 from ui.confirm_dialog import (
@@ -73,6 +73,7 @@ from ui.confirm_dialog import (
 from ui.design_system import apply_button, apply_surface
 from ui.field_metrics import apply_caption, size_combo, size_enum_combo, size_pick_combo
 from ui.key_value_editor import KeyValueEditor
+from ui.guided_tour import make_guide_button, start_guided_tour
 from ui.page_chrome import make_page_header, make_page_toolbar
 from ui.splitter_prefs import install_splitter_prefs, layout_bucket
 from ui.table_utils import autofit_columns
@@ -191,6 +192,7 @@ class InterfaceDebugPanel(QWidget):
     open_gateway = pyqtSignal(object)  # str 或 {cipher, key}
     open_format_json = pyqtSignal(str)
     open_format_xml = pyqtSignal(str)
+    record_issue_requested = pyqtSignal(str)
     # 抓包后台线程 → 主线程（必须用信号，不能用 QTimer.singleShot）
     _sig_capture_record = pyqtSignal(int, dict)
     _sig_capture_error = pyqtSignal(int, str)
@@ -328,22 +330,25 @@ class InterfaceDebugPanel(QWidget):
         session_layout.setSpacing(SPACING_PAGE)
         self.workspace_tabs.addTab(session_page, '会话')
 
-        # L2：测试监听 / 显示敏感 / 更多 + 脱敏提示
+        # L2：显示敏感 / 更多（收纳测试监听、恢复系统代理与 HTTPS 证书）+ 状态提示
         page_toolbar, page_tool_l = make_page_toolbar(divided=True)
         self.page_toolbar = page_toolbar
-        self.test_listen_btn = QPushButton()
+        self.test_listen_btn = QPushButton(page_toolbar)
         apply_button(self.test_listen_btn, 'secondary', compact=True, icon='terminal', icon_size=16)
         self.test_listen_btn.clicked.connect(self._test_listen_loopback)
-        page_tool_l.addWidget(self.test_listen_btn)
+        self.test_listen_btn.hide()
         self.reveal_cb = QCheckBox()
         self.reveal_cb.toggled.connect(self._on_reveal)
         page_tool_l.addWidget(self.reveal_cb)
-        self.restore_proxy_btn = QPushButton()
+        self.restore_proxy_btn = QPushButton(page_toolbar)
         apply_button(self.restore_proxy_btn, 'ghost', compact=True, icon='refresh', icon_size=16)
         self.restore_proxy_btn.setToolTip('若抓包异常退出导致网页/接口不通，点此恢复系统代理')
         self.restore_proxy_btn.clicked.connect(self._manual_restore_proxy)
-        page_tool_l.addWidget(self.restore_proxy_btn)
+        self.restore_proxy_btn.hide()
         self.capture_actions_more_btn, self._capture_actions_menu = self._make_overflow_button(page_tool_l)
+        self.capture_actions_more_btn.show()
+        self.guide_btn = make_guide_button(self._start_guided_tour, self.language, page_toolbar)
+        page_tool_l.addWidget(self.guide_btn)
         self.toolbar_hint = QLabel()
         self.toolbar_hint.setObjectName('field-hint')
         self.toolbar_hint.setWordWrap(True)
@@ -408,22 +413,21 @@ class InterfaceDebugPanel(QWidget):
         self.capture_zone.setParent(self)
         self.capture_zone.hide()
 
-        # 会话筛选条（搜索/chip，不含主监听按钮）；保留 iface-session-toolbar，避免 chip 计入 page-filter-bar 基线
+        # 会话筛选条（扁平无套娃卡，搜索与筛选芯片紧凑排列）
         tools = QFrame()
         self.session_toolbar = tools
-        apply_surface(tools, 'zone')
         tools.setObjectName('iface-session-toolbar')
         tv = QVBoxLayout(tools)
-        tv.setContentsMargins(12, 8, 12, 8)
-        tv.setSpacing(8)
+        tv.setContentsMargins(0, 2, 0, 4)
+        tv.setSpacing(6)
         tl = QHBoxLayout()
-        tl.setSpacing(8)
+        tl.setSpacing(6)
         self.filter_edit = QLineEdit()
         self.filter_edit.setObjectName('iface-session-search')
         self.filter_edit.setPlaceholderText('搜索 URL / host / path / method / 状态…')
         self.filter_edit.textChanged.connect(lambda *_: self._search_timer.start())
-        self.filter_edit.setMinimumHeight(36)
-        self.filter_edit.setMaximumHeight(40)
+        self.filter_edit.setMinimumHeight(28)
+        self.filter_edit.setMaximumHeight(32)
 
         self._filter_chips: dict[str, _FilterChip] = {}
         chip_defs = [
@@ -521,7 +525,7 @@ class InterfaceDebugPanel(QWidget):
         self.session_toolbar_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.session_toolbar.setMinimumWidth(0)
         self.session_toolbar_scroll.setWidget(self.session_toolbar)
-        self.session_toolbar_scroll.setMinimumHeight(78)
+        self.session_toolbar_scroll.setMinimumHeight(68)
         ll.addWidget(self.session_toolbar_scroll)
         ll.addWidget(self.status_label)
         ll.addWidget(self.live_status)
@@ -607,6 +611,14 @@ class InterfaceDebugPanel(QWidget):
         apply_button(self.copy_safe_url_btn, 'secondary', compact=True, icon='copy', icon_size=16)
         self.copy_safe_url_btn.clicked.connect(self._copy_safe_url)
         ov_tools.addWidget(self.copy_safe_url_btn)
+        self.copy_bug_card_btn = QPushButton()
+        apply_button(self.copy_bug_card_btn, 'primary', compact=True, icon='copy', icon_size=16)
+        self.copy_bug_card_btn.clicked.connect(self._copy_bug_repro_card)
+        ov_tools.addWidget(self.copy_bug_card_btn)
+        self.jot_issue_btn = QPushButton()
+        apply_button(self.jot_issue_btn, 'secondary', compact=True, icon='edit', icon_size=16)
+        self.jot_issue_btn.clicked.connect(self._record_issue_to_jot)
+        ov_tools.addWidget(self.jot_issue_btn)
         ov_tools.addStretch(1)
         ov.addLayout(ov_tools)
         self.overview_edit = QPlainTextEdit()
@@ -630,10 +642,10 @@ class InterfaceDebugPanel(QWidget):
         apply_button(self.format_req_btn, 'secondary', compact=True, icon='json', icon_size=16)
         self.format_req_btn.clicked.connect(lambda: self._send_body_side('request', 'format'))
         req_tools.addWidget(self.format_req_btn)
-        self.gateway_req_btn = QPushButton()
+        self.gateway_req_btn = QPushButton(self.req_page)
         apply_button(self.gateway_req_btn, 'secondary', compact=True, icon='shield-key', icon_size=16)
         self.gateway_req_btn.clicked.connect(lambda: self._send_body_side('request', 'gateway'))
-        req_tools.addWidget(self.gateway_req_btn)
+        self.gateway_req_btn.hide()  # 加解密模块已下线隐藏，保留兼容属性
         self.req_actions_more_btn, self._req_actions_menu = self._make_overflow_button(req_tools)
         req_tools.addStretch(1)
         rq.addLayout(req_tools)
@@ -658,10 +670,10 @@ class InterfaceDebugPanel(QWidget):
         apply_button(self.format_resp_btn, 'secondary', compact=True, icon='json', icon_size=16)
         self.format_resp_btn.clicked.connect(lambda: self._send_body_side('response', 'format'))
         resp_tools.addWidget(self.format_resp_btn)
-        self.gateway_resp_btn = QPushButton()
+        self.gateway_resp_btn = QPushButton(self.resp_page)
         apply_button(self.gateway_resp_btn, 'secondary', compact=True, icon='shield-key', icon_size=16)
         self.gateway_resp_btn.clicked.connect(lambda: self._send_body_side('response', 'gateway'))
-        resp_tools.addWidget(self.gateway_resp_btn)
+        self.gateway_resp_btn.hide()  # 加解密模块已下线隐藏，保留兼容属性
         self.resp_actions_more_btn, self._resp_actions_menu = self._make_overflow_button(resp_tools)
         resp_tools.addStretch(1)
         rs.addLayout(resp_tools)
@@ -972,11 +984,6 @@ class InterfaceDebugPanel(QWidget):
         ):
             control.setFixedHeight(control_height)
 
-        # 键盘路径：采集 → 定位 → 会话 → 详情 → 请求测试。
-        QWidget.setTabOrder(self.capture_toggle_btn, self.filter_edit)
-        QWidget.setTabOrder(self.filter_edit, self.table)
-        QWidget.setTabOrder(self.table, self.detail_tabs)
-
         rl.addWidget(self.detail_tabs, 1)
         self.mid_splitter.addWidget(right)
         self.session_list_reveal_btn = QPushButton()
@@ -1014,6 +1021,11 @@ class InterfaceDebugPanel(QWidget):
         self.workspace_scroll.setWidgetResizable(True)
         self.workspace_scroll.setWidget(self.mid_splitter)
         session_layout.addWidget(self.workspace_scroll, 1)
+
+        # 待全部控件挂载到同一顶层窗口后再设置 Tab 顺序，消除 Qt 跨窗口警告
+        QWidget.setTabOrder(self.capture_toggle_btn, self.filter_edit)
+        QWidget.setTabOrder(self.filter_edit, self.table)
+        QWidget.setTabOrder(self.table, self.detail_tabs)
 
         self.loading = AuroraProgress(self)
         self._refresh_browsers()
@@ -1060,21 +1072,19 @@ class InterfaceDebugPanel(QWidget):
         from tools.ie_proxy import is_recorded_root_cert_installed
         cert_installed = is_recorded_root_cert_installed()
 
+        test_act = menu.addAction('测试监听（本机探测）' if zh else 'Test listen (loopback)')
+        test_act.triggered.connect(self._test_listen_loopback)
+
+        restore_act = menu.addAction('恢复系统代理' if zh else 'Restore system proxy')
+        restore_act.triggered.connect(self._manual_restore_proxy)
+
+        menu.addSeparator()
         if cert_installed:
             remove_act = menu.addAction('移除 HTTPS 抓包证书' if zh else 'Remove HTTPS CA certificate')
             remove_act.triggered.connect(self._remove_ie_cert)
         else:
             install_act = menu.addAction('安装 HTTPS 抓包证书' if zh else 'Install HTTPS CA certificate')
             install_act.triggered.connect(self._install_ie_cert)
-
-        menu.addSeparator()
-        restore_act = menu.addAction('恢复系统代理' if zh else 'Restore system proxy')
-        restore_act.triggered.connect(self._manual_restore_proxy)
-
-        widths = getattr(self, '_last_responsive_widths', None) or (1000, 1000, 1000)
-        if widths[0] < 500:
-            test_act = menu.addAction('测试连接' if zh else 'Test connection')
-            test_act.triggered.connect(self._test_listen_loopback)
 
     def _refresh_capture_status_text(self):
         zh = self.language == 'zh'
@@ -1112,26 +1122,26 @@ class InterfaceDebugPanel(QWidget):
         self._last_responsive_widths = (left_width, right_width, table_width)
         self._update_session_toolbar_overflow(left_width)
 
-        capture_compact = left_width < 500
-        self._set_widgets_visible((self.test_listen_btn, self.restore_proxy_btn), not capture_compact)
-        self.capture_actions_more_btn.setVisible(capture_compact)
+        # 低频诊断项统一收纳进顶栏「更多 ▾」，任何宽度都保持 L2 工具栏清爽且证书入口常驻可达
+        self._set_widgets_visible((self.test_listen_btn, self.restore_proxy_btn), False)
+        self.capture_actions_more_btn.setVisible(True)
         self._rebuild_capture_actions_menu()
         self._refresh_capture_status_text()
 
         detail_compact = right_width < 500
-        self._set_widgets_visible((self.format_req_btn, self.gateway_req_btn), not detail_compact)
+        self._set_widgets_visible((self.format_req_btn,), not detail_compact)
+        self.gateway_req_btn.hide()
         self.req_actions_more_btn.setVisible(detail_compact)
         if detail_compact:
             self._rebuild_overflow_menu(self._req_actions_menu, [
                 ('送格式工具' if self.language == 'zh' else 'Format tools', lambda: self._send_body_side('request', 'format')),
-                ('送入加解密' if self.language == 'zh' else 'Crypto', lambda: self._send_body_side('request', 'gateway')),
             ])
-        self._set_widgets_visible((self.format_resp_btn, self.gateway_resp_btn), not detail_compact)
+        self._set_widgets_visible((self.format_resp_btn,), not detail_compact)
+        self.gateway_resp_btn.hide()
         self.resp_actions_more_btn.setVisible(detail_compact)
         if detail_compact:
             self._rebuild_overflow_menu(self._resp_actions_menu, [
                 ('送格式工具' if self.language == 'zh' else 'Format tools', lambda: self._send_body_side('response', 'format')),
-                ('送入加解密' if self.language == 'zh' else 'Crypto', lambda: self._send_body_side('response', 'gateway')),
             ])
 
         self._adaptive_table_width = table_width
@@ -1141,17 +1151,18 @@ class InterfaceDebugPanel(QWidget):
         """构建窄左栏的收纳菜单；复用原按钮行为，保证所有操作仍可访问。"""
         menu = self._session_actions_menu
         menu.clear()
-        if self.test_listen_btn.isHidden():
+        capture_more_hidden = bool(getattr(self, 'capture_actions_more_btn', None) is None or self.capture_actions_more_btn.isHidden())
+        if capture_more_hidden and self.test_listen_btn.isHidden():
             menu.addAction(
                 '测试连接' if self.language == 'zh' else 'Test connection',
                 self._test_listen_loopback,
             )
-        if self.restore_proxy_btn.isHidden():
+        if capture_more_hidden and self.restore_proxy_btn.isHidden():
             menu.addAction(
                 '恢复系统代理' if self.language == 'zh' else 'Restore proxy',
                 self._manual_restore_proxy,
             )
-        if self.test_listen_btn.isHidden() or self.restore_proxy_btn.isHidden():
+        if capture_more_hidden and (self.test_listen_btn.isHidden() or self.restore_proxy_btn.isHidden()):
             menu.addSeparator()
         for chip in self._filter_chips.values():
             action = menu.addAction(chip.text())
@@ -2495,21 +2506,67 @@ class InterfaceDebugPanel(QWidget):
         if not active and hasattr(self, 'recheck_btn'):
             self.recheck_btn.hide()
 
+    def _start_guided_tour(self):
+        zh = self.language == 'zh'
+        steps = [
+            (
+                self.capture_toggle_btn,
+                '开启抓包监听' if zh else 'Start capture listening',
+                '点击右上角「开始监听」自动启动本机抓包代理；停止监听时会自动恢复系统代理。'
+                if zh else
+                'Click Start listen to launch the local proxy; stopping restores the system proxy automatically.',
+            ),
+            (
+                self.capture_actions_more_btn,
+                'HTTPS 证书与代理恢复' if zh else 'HTTPS cert & proxy recovery',
+                '首次抓取 HTTPS 明文需在此菜单安装本机根证书（随时可移除）；异常断网也可一键恢复代理。'
+                if zh else
+                'Install/remove the local HTTPS CA certificate or restore the Windows system proxy here.',
+            ),
+            (
+                self._session_list_widget,
+                '重开浏览器查看请求列表' if zh else 'Restart browser to capture requests',
+                '完全退出并重开 Chrome / Edge 访问业务页，请求会实时显示在这里，支持关键词与状态筛选。'
+                if zh else
+                'Restart Chrome/Edge and use your app; captured requests stream here with instant filtering.',
+            ),
+            (
+                self.detail_workspace,
+                '查看报文与一键联动' if zh else 'Inspect payload & send to tools',
+                '选中左侧任意请求可在右侧查看概览、请求体和响应体，还能一键送入「格式工具」排版或带入「请求验证」重放。'
+                if zh else
+                'Inspect headers and bodies here, send payloads to Format Tools, or replay in Request Verify.',
+            ),
+        ]
+        start_guided_tour(self, steps, module_title='接口排查' if zh else 'API Debug', language=self.language)
+
     def _update_empty_hint(self):
         zh = self.language == 'zh'
-        if self._listening and self._channel_ready and not self._records:
+        has_records = bool(self._records)
+        shown = len(getattr(self, '_filtered', ()) or ())
+        if self._listening and self._channel_ready and not has_records:
             self.empty_hint.setText(
-                '抓包中，等待请求…\n请用浏览器打开业务页面并操作，列表会显示 method / URL / 状态。'
+                '抓包中，等待请求… 用浏览器打开业务页面并操作即可实时捕获。'
                 if zh else
                 'Capturing — open your browser and use the app; URL list will fill in.'
             )
-        else:
+            self.empty_hint.setVisible(True)
+        elif has_records and shown == 0:
             self.empty_hint.setText(
-                '点「开始监听」→ 完全退出并重新打开 Chrome/Edge → 再访问业务页。\n'
-                '列表会显示 # / 结果 / 协议 / 方法 / 主机 / URL。'
+                '当前筛选条件下没有匹配的请求，可清空关键词或切回「全部」。'
                 if zh else
-                'Start listen → fully restart Chrome/Edge → open your app pages.'
+                'No requests match the current filter.'
             )
+            self.empty_hint.setVisible(True)
+        elif not has_records:
+            self.empty_hint.setText(
+                '尚未捕获请求 · 点击右上角「开始监听」，不熟悉流程可点上方「引导」。'
+                if zh else
+                'No captures yet — click Start listen, or open Guide above.'
+            )
+            self.empty_hint.setVisible(True)
+        else:
+            self.empty_hint.setVisible(False)
 
     def _confirm_clear_session(self):
         zh = self.language == 'zh'
@@ -2553,7 +2610,7 @@ class InterfaceDebugPanel(QWidget):
         self.resp_detail.clear()
         self.draft_preview.clear()
         self.session_count.setText('0 / 0')
-        self.empty_hint.setVisible(True)
+        self._update_empty_hint()
 
     # ── HTTPS 抓包证书 ──────────────────────────────────
     def _install_ie_cert(self):
@@ -2722,7 +2779,7 @@ class InterfaceDebugPanel(QWidget):
         shown = len(self._filtered)
         self.session_count.setText(f'{shown} / {total}')
         self._refresh_listen_status_pill()
-        self.empty_hint.setVisible(shown == 0)
+        self._update_empty_hint()
         self.table.setRowCount(shown)
         labels = self.COL_LABELS_ZH if self.language == 'zh' else self.COL_LABELS_EN
         self.table.setHorizontalHeaderLabels([labels[k] for k in COLUMN_KEYS])
@@ -2865,24 +2922,44 @@ class InterfaceDebugPanel(QWidget):
             return None
         return self._records_by_id.get(self._selected_id)
 
+    def _delete_session_record(self, record_id: str):
+        rid = str(record_id or '')
+        if not rid or rid not in self._records_by_id:
+            return
+        self._records_by_id.pop(rid, None)
+        self._records = [r for r in self._records if str(r.get('id') or '') != rid]
+        if self._selected_id == rid:
+            self._selected_id = None
+        self._rebuild_table()
+        self._refresh_detail()
+
     def _table_context_menu(self, pos):
         rec = self._selected_record()
         if not rec:
             return
+        zh = self.language == 'zh'
         menu = QMenu(self)
-        act_copy_url = menu.addAction('复制 URL')
-        act_copy_path = menu.addAction('复制路径')
-        act_format = menu.addAction('送格式工具')
-        act_gw = menu.addAction('送入加解密')
+        act_bug_card = menu.addAction('复制 Bug 复现证据卡（已脱敏）' if zh else 'Copy Redacted Bug Card')
+        act_jot_issue = menu.addAction('记入今日问题（随手记）' if zh else 'Log to Today\'s Issues')
+        menu.addSeparator()
+        act_copy_url = menu.addAction('复制 URL' if zh else 'Copy URL')
+        act_copy_path = menu.addAction('复制路径' if zh else 'Copy path')
+        act_format = menu.addAction('送格式工具' if zh else 'Send to Format')
+        menu.addSeparator()
+        act_delete = menu.addAction('删除此条会话' if zh else 'Delete session item')
         chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
-        if chosen == act_copy_url:
+        if chosen == act_bug_card:
+            self._copy_bug_repro_card(rec)
+        elif chosen == act_jot_issue:
+            self._record_issue_to_jot(rec)
+        elif chosen == act_copy_url:
             self._copy_text(mask_url_query(rec.get('url') or '', True), sensitive=True)
         elif chosen == act_copy_path:
             self._copy_text(host_path_display(rec), sensitive=False)
         elif chosen == act_format:
             self._send_body_side('response', 'format')
-        elif chosen == act_gw:
-            self._send_body_side('response', 'gateway')
+        elif chosen == act_delete:
+            self._delete_session_record(str(rec.get('id') or ''))
 
     # ── 详情 ─────────────────────────────────────────
     def _format_headers(self, headers: dict) -> str:
@@ -3043,6 +3120,37 @@ class InterfaceDebugPanel(QWidget):
         if not rec:
             return
         self._copy_text(mask_url_query(rec.get('url') or '', False), sensitive=False)
+
+    def _copy_bug_repro_card(self, rec: dict | None = None):
+        target = rec if isinstance(rec, dict) else self._selected_record()
+        zh = self.language == 'zh'
+        if not target:
+            show_warning(self, '接口排查' if zh else 'API Debug', '请先选择一条会话记录' if zh else 'Select a session first')
+            return
+        card = build_bug_repro_card(target)
+        QApplication.clipboard().setText(card['card_markdown'])
+        show_success(
+            self,
+            'Bug 复现证据卡' if zh else 'Bug Repro Card',
+            '已生成并复制脱敏复现证据卡（敏感 Header / Token 已遮蔽，可直接贴给开发排查）。'
+            if zh else 'Copied redacted bug reproduction card to clipboard.',
+        )
+
+    def _record_issue_to_jot(self, rec: dict | None = None):
+        target = rec if isinstance(rec, dict) else self._selected_record()
+        zh = self.language == 'zh'
+        if not target:
+            show_warning(self, '接口排查' if zh else 'API Debug', '请先选择一条会话记录' if zh else 'Select a session first')
+            return
+        card = build_bug_repro_card(target)
+        jot_line = card.get('jot_line') or ''
+        if jot_line:
+            self.record_issue_requested.emit(jot_line)
+            show_success(
+                self,
+                '随手记' if zh else 'Quick Jot',
+                f'已记入今日「问题与风险」：\n{jot_line}' if zh else f'Logged issue:\n{jot_line}',
+            )
 
     def _copy_text(self, text: str, *, sensitive: bool = False):
         if not text:
@@ -4554,7 +4662,9 @@ class InterfaceDebugPanel(QWidget):
         self.capture_toggle_btn.show()
         self.connect_btn.hide()
         self.stop_btn.hide()
-        self.test_listen_btn.show()
+        self.test_listen_btn.hide()
+        self.restore_proxy_btn.hide()
+        self.capture_actions_more_btn.show()
         for edit in (self.overview_edit, self.req_detail, self.resp_detail):
             edit.setMinimumHeight(240 if mode in ('compact', 'narrow') else editor_min_height())
         # The stacked workspace must scroll instead of squeezing its child
@@ -4651,6 +4761,18 @@ class InterfaceDebugPanel(QWidget):
         ])
         self.reveal_cb.setText('显示敏感内容' if zh else 'Reveal secrets')
         self.copy_safe_url_btn.setText('复制安全 URL' if zh else 'Copy safe URL')
+        if hasattr(self, 'copy_bug_card_btn'):
+            self.copy_bug_card_btn.setText('复制 Bug 复现证据卡' if zh else 'Copy Bug Card')
+            self.copy_bug_card_btn.setToolTip(
+                '提取 URL、状态耗时、脱敏请求头、入参与响应报错，排版为可直接贴给开发的复现卡片'
+                if zh else 'Copy redacted Markdown bug reproduction card'
+            )
+        if hasattr(self, 'jot_issue_btn'):
+            self.jot_issue_btn.setText('记入今日问题' if zh else 'Log Issue')
+            self.jot_issue_btn.setToolTip(
+                '将该接口异常摘要一键记入随手记/日报的「问题与风险」'
+                if zh else 'Append interface error summary to today\'s Issues in Daily Report'
+            )
         self.copy_req_btn.setText('复制请求' if zh else 'Copy request')
         self.format_req_btn.setText('送格式工具' if zh else 'Format tools')
         self.gateway_req_btn.setText('送入加解密' if zh else 'Crypto')

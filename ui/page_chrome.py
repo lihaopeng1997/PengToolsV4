@@ -286,7 +286,7 @@ def make_page_toolbar(*, divided: bool = False) -> tuple[QFrame, QHBoxLayout]:
     if divided:
         frame.setProperty('divided', True)
     layout = QHBoxLayout(frame)
-    layout.setContentsMargins(0, 4, 0, 8)
+    layout.setContentsMargins(0, 6, 0, 6)
     layout.setSpacing(8)
     return frame, layout
 
@@ -365,3 +365,202 @@ def make_empty_state(
 
     layout.addStretch(1)
     return frame
+
+
+class OnboardingGuideCard(QFrame):
+    """3 步新手引导卡：用于复杂模块空态，一旦用户拥有数据自动隐藏，零业务逻辑耦合。"""
+
+    def __init__(
+        self,
+        title: str,
+        steps: list[tuple[str, str]],
+        *,
+        action_button: QPushButton | None = None,
+        compact: bool = False,
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self.setObjectName('onboarding-guide-card')
+        self._compact = bool(compact)
+        self._step_title_labels: list[QLabel] = []
+        self._step_desc_labels: list[QLabel] = []
+
+        try:
+            from ui.theme_manager import ThemeManager
+            tm = ThemeManager.instance()
+            primary = tm.token('PRIMARY') or '#6C58D9'
+            primary_soft = tm.token('PRIMARY_SOFT') or '#EEE9FF'
+            border = tm.token('BORDER') or '#DFD9F0'
+            surface_soft = tm.token('SURFACE_SOFT') or '#F2EEFB'
+            text_strong = tm.token('TEXT_STRONG') or '#262438'
+            text_muted = tm.token('TEXT_MUTED') or '#615D73'
+        except Exception:
+            primary = '#6C58D9'
+            primary_soft = '#EEE9FF'
+            border = '#DFD9F0'
+            surface_soft = '#F2EEFB'
+            text_strong = '#262438'
+            text_muted = '#615D73'
+
+        # 避免未知 token 回退到纯黑，显式兜底为浅色 Prism calm 卡片色
+        if border.lower() == '#000000':
+            border = '#DFD9F0'
+        if surface_soft.lower() == '#000000':
+            surface_soft = '#F2EEFB'
+        if text_strong.lower() == '#000000':
+            text_strong = '#262438'
+
+        self.setStyleSheet(
+            f'QFrame#onboarding-guide-card {{'
+            f' background-color: {surface_soft};'
+            f' border: 1px solid {border};'
+            f' border-radius: 12px;'
+            f'}}'
+            f'QLabel#onboarding-guide-title {{'
+            f' color: {text_strong};'
+            f' font-size: {"12px" if compact else "13px"};'
+            f' font-weight: 700;'
+            f' background: transparent;'
+            f'}}'
+            f'QLabel#onboarding-step-num {{'
+            f' color: {primary};'
+            f' background-color: {primary_soft};'
+            f' border: 1px solid {border};'
+            f' border-radius: 10px;'
+            f' padding: 0px;'
+            f' margin: 0px;'
+            f' font-size: 11px;'
+            f' font-weight: 700;'
+            f'}}'
+            f'QLabel#onboarding-step-title {{'
+            f' color: {text_strong};'
+            f' font-size: {"12px" if compact else "13px"};'
+            f' font-weight: 600;'
+            f' background: transparent;'
+            f'}}'
+            f'QLabel#onboarding-step-desc {{'
+            f' color: {text_muted};'
+            f' font-size: {"11px" if compact else "12px"};'
+            f' background: transparent;'
+            f'}}'
+        )
+
+        root = QVBoxLayout(self)
+        pad = 10 if compact else 14
+        root.setContentsMargins(pad, pad, pad, pad)
+        root.setSpacing(6 if compact else 8)
+
+        self.title_label = QLabel(title, self)
+        self.title_label.setObjectName('onboarding-guide-title')
+        self.title_label.setWordWrap(True)
+        root.addWidget(self.title_label)
+
+        for idx, (step_title, step_desc) in enumerate(steps, start=1):
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(8)
+            badge = QLabel(str(idx), self)
+            badge.setObjectName('onboarding-step-num')
+            badge.setFixedSize(20, 20)
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            row.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
+
+            col = QVBoxLayout()
+            col.setContentsMargins(0, 0, 0, 0)
+            col.setSpacing(1)
+            t_lbl = QLabel(step_title, self)
+            t_lbl.setObjectName('onboarding-step-title')
+            t_lbl.setWordWrap(True)
+            d_lbl = QLabel(step_desc, self)
+            d_lbl.setObjectName('onboarding-step-desc')
+            d_lbl.setWordWrap(True)
+            col.addWidget(t_lbl)
+            col.addWidget(d_lbl)
+            row.addLayout(col, 1)
+            root.addLayout(row)
+            self._step_title_labels.append(t_lbl)
+            self._step_desc_labels.append(d_lbl)
+
+        if action_button is not None:
+            root.addSpacing(2)
+            root.addWidget(action_button, 0, Qt.AlignmentFlag.AlignLeft)
+
+    def set_content(self, title: str, steps: list[tuple[str, str]]) -> None:
+        self.title_label.setText(title)
+        for idx, (step_title, step_desc) in enumerate(steps):
+            if idx < len(self._step_title_labels):
+                self._step_title_labels[idx].setText(step_title)
+                self._step_desc_labels[idx].setText(step_desc)
+
+
+def make_onboarding_guide(
+    title: str,
+    steps: list[tuple[str, str]],
+    *,
+    action_button: QPushButton | None = None,
+    compact: bool = False,
+    parent: QWidget | None = None,
+) -> OnboardingGuideCard:
+    """构建统一的 3 步新手引导卡片。"""
+    return OnboardingGuideCard(
+        title,
+        steps,
+        action_button=action_button,
+        compact=compact,
+        parent=parent,
+    )
+
+
+class FloatingSurfaceHost(QFrame):
+    """在父画布上直接绘制柔和多层悬浮投影的轻量容器（零 QGraphicsEffect，兼容 WebEngine）。"""
+
+    def __init__(
+        self,
+        card: QWidget,
+        *,
+        radius: int = 18,
+        margins: tuple[int, int, int, int] = (2, 12, 12, 12),
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._card = card
+        self._radius = int(radius)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(*margins)
+        lay.setSpacing(0)
+        lay.addWidget(card, 1)
+        self._host_layout = lay
+
+    def set_card_margins(self, left: int, top: int, right: int, bottom: int) -> None:
+        self._host_layout.setContentsMargins(int(left), int(top), int(right), int(bottom))
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        card = self._card
+        if card is None or not card.isVisible():
+            return
+        rect = card.geometry()
+        if rect.width() <= 0 or rect.height() <= 0:
+            return
+        from PyQt6.QtCore import QRectF
+        from PyQt6.QtGui import QColor, QPainter, QPainterPath
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        # 与左侧悬浮菜单 CSS box-shadow 同源的多层淡紫阴影，无离屏缓存开销
+        layers = (
+            (-4, 2, 4, 8, 4),
+            (-3, 2, 3, 6, 7),
+            (-2, 1, 2, 4, 10),
+            (-1, 1, 1, 3, 14),
+            (0, 1, 0, 1, 18),
+        )
+        for dl, dt, dr, db, alpha in layers:
+            r = QRectF(rect.adjusted(dl, dt, dr, db))
+            path = QPainterPath()
+            path.addRoundedRect(r, self._radius + 2, self._radius + 2)
+            painter.fillPath(path, QColor(66, 50, 134, alpha))
+        painter.end()

@@ -11,10 +11,13 @@ API：confirm_action / show_* / offer_next_steps；
 ask_close_action → (action, dont_ask) 或 None。
 """
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QColor, QDesktopServices
 from PyQt6.QtWidgets import (
-    QCheckBox, QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QScrollArea,
+    QApplication, QCheckBox, QDialog, QFrame, QGraphicsDropShadowEffect,
+    QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QScrollArea,
 )
+import os
 import random
 
 from ui.design_system import apply_button
@@ -22,23 +25,28 @@ from ui.dialog_buttons import clamp_dialog_geometry, size_dialog_button
 from ui.icons import make_badge_label, apply_icon
 
 
-def _add_scrollable_message(root, message):
-    """Keep long notices readable without pushing modal actions off screen."""
+def _add_scrollable_message(root, message, *, max_width=336, max_scroll_height=240):
+    """Keep long notices readable without blowing up short 1-line notices."""
     label = QLabel(message)
     label.setObjectName('confirm-message')
     label.setWordWrap(True)
+    label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
     label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
     scroll = QScrollArea()
     scroll.setWidgetResizable(True)
     scroll.setFrameShape(QFrame.Shape.NoFrame)
     scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     scroll.setWidget(label)
+    scroll.setStyleSheet('QScrollArea { background: transparent; border: none; }')
     root.addWidget(scroll, 1)
     label.ensurePolished()
-    text_height = max(label.fontMetrics().height(), label.heightForWidth(388))
+    line_h = max(20, label.fontMetrics().height() + 2)
+    text_height = max(line_h, label.heightForWidth(max_width) + 2)
     label.setMinimumHeight(text_height)
-    scroll.setMinimumHeight(min(80, text_height))
-    return scroll, text_height
+    visible_h = min(max_scroll_height, text_height + 2)
+    scroll.setMinimumHeight(visible_h)
+    scroll.setMaximumHeight(max_scroll_height)
+    return scroll, visible_h
 
 
 def _dialog_is_zh(parent):
@@ -50,7 +58,95 @@ def _dialog_is_zh(parent):
     return True
 
 
-class ConfirmActionDialog(QDialog):
+class _GlassPrismDialog(QDialog):
+    """玻璃质感圆角弹窗基类：无系统硬边标题栏，带柔和阴影与可拖拽顶栏。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._drag_origin = None
+        self.setObjectName('confirm-dialog')
+        self.setWindowFlags(
+            Qt.WindowType.Dialog
+            | Qt.WindowType.FramelessWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setModal(True)
+
+    def _init_glass_shell(
+        self,
+        title: str,
+        *,
+        margins: tuple[int, int, int, int] = (18, 14, 18, 14),
+        spacing: int = 10,
+    ) -> QVBoxLayout:
+        self.setWindowTitle(title)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(12, 12, 12, 14)
+        outer.setSpacing(0)
+
+        shell = QFrame(self)
+        shell.setObjectName('glass-dialog-shell')
+        shadow = QGraphicsDropShadowEffect(shell)
+        shadow.setBlurRadius(26)
+        shadow.setOffset(0, 6)
+        shadow.setColor(QColor(52, 42, 108, 42))
+        shell.setGraphicsEffect(shadow)
+        outer.addWidget(shell)
+
+        shell_layout = QVBoxLayout(shell)
+        shell_layout.setContentsMargins(0, 0, 0, 0)
+        shell_layout.setSpacing(0)
+
+        titlebar = QFrame(shell)
+        titlebar.setObjectName('glass-dialog-titlebar')
+        titlebar.setFixedHeight(36)
+        tb_layout = QHBoxLayout(titlebar)
+        tb_layout.setContentsMargins(16, 0, 10, 0)
+        tb_layout.setSpacing(8)
+        tb_title = QLabel(title, titlebar)
+        tb_title.setObjectName('glass-dialog-title')
+        tb_layout.addWidget(tb_title, 1)
+        close_btn = QPushButton('×', titlebar)
+        close_btn.setObjectName('glass-dialog-close')
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        close_btn.clicked.connect(self.reject)
+        tb_layout.addWidget(close_btn, 0)
+        shell_layout.addWidget(titlebar)
+        self._glass_titlebar = titlebar
+
+        body = QFrame(shell)
+        body.setStyleSheet('QFrame { background: transparent; border: none; }')
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(*margins)
+        body_layout.setSpacing(spacing)
+        shell_layout.addWidget(body, 1)
+        return body_layout
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            tb = getattr(self, '_glass_titlebar', None)
+            if tb is not None and tb.geometry().contains(
+                tb.parentWidget().mapFrom(self, event.position().toPoint())
+            ):
+                self._drag_origin = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_origin is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            self.move(event.globalPosition().toPoint() - self._drag_origin)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_origin = None
+        super().mouseReleaseEvent(event)
+
+
+class ConfirmActionDialog(_GlassPrismDialog):
     """危险/确认操作：取消在左、确认在右，默认焦点永远在取消。"""
 
     def __init__(self, title, message, confirm_text=None, parent=None, danger=True,
@@ -58,24 +154,18 @@ class ConfirmActionDialog(QDialog):
         super().__init__(parent)
         self.scope_all = False
         zh = _dialog_is_zh(parent)
-        self.setObjectName('confirm-dialog')
-        self.setWindowTitle(title)
-        self.setModal(True)
-        clamp_dialog_geometry(self, 440, min_width=440, min_height=180)
-        root = QVBoxLayout(self)
-        root.setContentsMargins(24, 24, 24, 24)
-        root.setSpacing(0)
+        clamp_dialog_geometry(self, 424, min_width=384, min_height=188)
+        root = self._init_glass_shell(title, margins=(18, 14, 18, 14), spacing=10)
 
         header_band = QFrame(self)
         header_band.setObjectName('dialog-header')
-        header_band.setMinimumHeight(56)
         header = QHBoxLayout(header_band)
         header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(12)
-        badge = make_badge_label('danger' if danger else 'info', size=40, icon_size=22)
-        header.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        header.setSpacing(10)
+        badge = make_badge_label('danger' if danger else 'info', size=32, icon_size=17)
+        header.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
         title_wrap = QVBoxLayout()
-        title_wrap.setSpacing(4)
+        title_wrap.setSpacing(2)
         title_label = QLabel(title)
         title_label.setObjectName('confirm-title')
         title_label.setWordWrap(True)
@@ -90,7 +180,7 @@ class ConfirmActionDialog(QDialog):
         card = QFrame()
         card.setObjectName('confirm-card')
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(16, 14, 16, 14)
+        card_layout.setContentsMargins(12, 10, 12, 10)
         message_label = QLabel(message)
         message_label.setObjectName('confirm-message')
         message_label.setWordWrap(True)
@@ -100,14 +190,14 @@ class ConfirmActionDialog(QDialog):
         self.message_scroll.setWidgetResizable(True)
         self.message_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.message_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.message_scroll.setStyleSheet('QScrollArea { background: transparent; border: none; }')
         self.message_scroll.setWidget(card)
         root.addWidget(self.message_scroll, 1)
 
         footer = QFrame(self)
         footer.setObjectName('dialog-footer')
-        footer.setFixedHeight(60)
         buttons = QHBoxLayout(footer)
-        buttons.setContentsMargins(0, 0, 0, 0)
+        buttons.setContentsMargins(0, 4, 0, 0)
         buttons.setSpacing(8)
         buttons.addStretch()
         self.cancel_button = QPushButton('取消' if zh else 'Cancel')
@@ -146,16 +236,18 @@ class ConfirmActionDialog(QDialog):
         buttons.addWidget(self.confirm_button)
         root.addWidget(footer)
         self.cancel_button.setFocus()
-        # Measure the actual styled text after layout exists. The earlier empty
-        # dialog sizeHint cannot size a wrapped confirmation message correctly.
         self.ensurePolished()
-        text_width = max(80, self.width() - 48 - 32 - 4)
-        text_height = max(message_label.fontMetrics().height(), message_label.heightForWidth(text_width))
+        target_w = 420 if (len(str(message or '')) > 90 or scope_text) else 390
+        text_width = max(120, target_w - 36 - 26)
+        text_height = max(message_label.fontMetrics().height() + 2, message_label.heightForWidth(text_width) + 2)
         message_label.setMinimumHeight(text_height)
-        card.setMinimumHeight(text_height + 30)
-        self.message_scroll.setMinimumHeight(min(80, text_height + 30))
-        natural_height = 48 + max(56, header_band.sizeHint().height()) + text_height + 30 + 60
-        clamp_dialog_geometry(self, 440, natural_height, min_width=440, min_height=180)
+        card_h = text_height + 22
+        card.setMinimumHeight(card_h)
+        visible_scroll = min(240, card_h)
+        self.message_scroll.setMinimumHeight(visible_scroll)
+        self.message_scroll.setMaximumHeight(260)
+        natural_height = 30 + max(34, header_band.sizeHint().height()) + 10 + visible_scroll + 10 + 38
+        clamp_dialog_geometry(self, target_w, natural_height, min_width=360, min_height=140)
 
     def _accept_scope_all(self):
         self.scope_all = True
@@ -338,45 +430,45 @@ class CloseActionDialog(QDialog):
         return bool(self.dont_ask_check.isChecked())
 
 
-class AppNoticeDialog(QDialog):
-    """统一成功 / 提示 / 警告弹窗，替代原生 QMessageBox 的生硬外观。"""
+class AppNoticeDialog(_GlassPrismDialog):
+    """统一成功 / 提示 / 警告弹窗：紧凑对齐，短提示小巧利落、长错误自动滚动。"""
 
     def __init__(self, title, message, kind='info', parent=None, button_text=None):
         super().__init__(parent)
-        self.setObjectName('confirm-dialog')
-        self.setWindowTitle(title)
-        self.setModal(True)
-        clamp_dialog_geometry(self, 440, min_width=440, min_height=180)
-        root = QVBoxLayout(self)
-        root.setContentsMargins(24, 24, 24, 24)
-        root.setSpacing(0)
+        msg_str = str(message or '').strip()
+        is_long = len(msg_str) > 85 or '\n' in msg_str
+        target_w = 444 if is_long else 380
+        clamp_dialog_geometry(self, target_w, min_width=344, min_height=168)
+        root = self._init_glass_shell(title, margins=(16, 14, 16, 14), spacing=10)
 
-        header_band = QFrame(self)
-        header_band.setObjectName('dialog-header')
-        header_band.setMinimumHeight(56)
-        header = QHBoxLayout(header_band)
-        header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(12)
-        badge = make_badge_label(kind if kind in ('info', 'success', 'warning', 'error') else 'info', size=40, icon_size=22)
-        header.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        body_row = QHBoxLayout()
+        body_row.setContentsMargins(0, 0, 0, 0)
+        body_row.setSpacing(10)
+        badge = make_badge_label(kind if kind in ('info', 'success', 'warning', 'error') else 'info', size=30, icon_size=16)
+        body_row.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
 
-        title_wrap = QVBoxLayout()
-        title_wrap.setSpacing(4)
+        content_col = QVBoxLayout()
+        content_col.setContentsMargins(0, 1, 0, 0)
+        content_col.setSpacing(4)
         title_label = QLabel(title)
         title_label.setObjectName('confirm-title')
         title_label.setWordWrap(True)
-        title_wrap.addWidget(title_label)
-        header.addLayout(title_wrap, 1)
-        root.addWidget(header_band)
+        content_col.addWidget(title_label)
         text_height = 0
-        if message:
-            self.message_scroll, text_height = _add_scrollable_message(root, message)
+        if msg_str:
+            self.message_scroll, text_height = _add_scrollable_message(
+                content_col,
+                msg_str,
+                max_width=target_w - 32 - 42,
+                max_scroll_height=240,
+            )
+        body_row.addLayout(content_col, 1)
+        root.addLayout(body_row, 1)
 
         footer = QFrame(self)
         footer.setObjectName('dialog-footer')
-        footer.setFixedHeight(60)
         buttons = QHBoxLayout(footer)
-        buttons.setContentsMargins(0, 0, 0, 0)
+        buttons.setContentsMargins(0, 2, 0, 0)
         buttons.setSpacing(8)
         buttons.addStretch()
         self.ok_button = QPushButton(button_text if button_text is not None else ('知道了' if _dialog_is_zh(parent) else 'OK'))
@@ -388,8 +480,10 @@ class AppNoticeDialog(QDialog):
         root.addWidget(footer)
         self.ok_button.setFocus()
         self.ensurePolished()
-        clamp_dialog_geometry(self, 440, 48 + max(56, header_band.sizeHint().height()) + text_height + 60,
-                              min_width=440, min_height=180)
+        title_h = max(22, title_label.sizeHint().height())
+        content_h = max(32, title_h + (4 + text_height if msg_str else 0))
+        natural_h = 88 + content_h + 10 + 38
+        clamp_dialog_geometry(self, target_w, natural_h, min_width=344, min_height=168)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -444,23 +538,180 @@ def show_error(parent, title, message, button_text=None):
     return show_info(parent, title, message, kind='error', button_text=button_text)
 
 
-class NextStepDialog(QDialog):
+class UnexpectedErrorDialog(_GlassPrismDialog):
+    """全局兜底意外错误弹窗：统一 Prism 风格，展示脱敏摘要与一键打开日志目录。"""
+
+    def __init__(self, log_dir='', summary='', parent=None):
+        super().__init__(parent)
+        self._log_dir = str(log_dir or '').strip()
+        self._summary = str(summary or '').strip()
+
+        target_w = 484
+        clamp_dialog_geometry(self, target_w, min_width=404, min_height=228)
+
+        root = self._init_glass_shell('发生意外错误', margins=(18, 14, 18, 14), spacing=12)
+
+        # 头部：Prism 错误圆标 + 温和标题 + 说明
+        header_band = QFrame(self)
+        header_band.setObjectName('dialog-header')
+        header = QHBoxLayout(header_band)
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(10)
+        badge = make_badge_label('error', size=32, icon_size=17)
+        header.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
+
+        title_wrap = QVBoxLayout()
+        title_wrap.setSpacing(3)
+        title_label = QLabel('程序刚才遇到一点小状况')
+        title_label.setObjectName('confirm-title')
+        title_label.setWordWrap(True)
+        title_wrap.addWidget(title_label)
+
+        subtitle = QLabel('详细堆栈已自动写入本地日志，通常不会影响已保存的数据。')
+        subtitle.setObjectName('field-hint')
+        subtitle.setWordWrap(True)
+        title_wrap.addWidget(subtitle)
+        header.addLayout(title_wrap, 1)
+        root.addWidget(header_band)
+
+        # 详情卡片：异常摘要 + 日志目录（可鼠标选中复制）
+        if self._summary or self._log_dir:
+            from ui.theme_manager import ThemeManager
+            tm = ThemeManager.instance()
+            muted = tm.token('TEXT_MUTED')
+            border = tm.token('BORDER')
+
+            card = QFrame(self)
+            card.setObjectName('confirm-card')
+            card_layout = QVBoxLayout(card)
+            card_layout.setContentsMargins(12, 10, 12, 10)
+            card_layout.setSpacing(6)
+
+            if self._summary:
+                sum_cap = QLabel('异常摘要')
+                sum_cap.setStyleSheet(
+                    f'color: {muted}; font-size: 11px; font-weight: 600; background: transparent;'
+                )
+                card_layout.addWidget(sum_cap)
+                sum_val = QLabel(self._summary)
+                sum_val.setObjectName('confirm-message')
+                sum_val.setWordWrap(True)
+                sum_val.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                card_layout.addWidget(sum_val)
+
+            if self._summary and self._log_dir:
+                divider = QFrame(card)
+                divider.setFixedHeight(1)
+                divider.setStyleSheet(f'background: {border}; border: none;')
+                card_layout.addWidget(divider)
+
+            if self._log_dir:
+                dir_cap = QLabel('日志目录')
+                dir_cap.setStyleSheet(
+                    f'color: {muted}; font-size: 11px; font-weight: 600; background: transparent;'
+                )
+                card_layout.addWidget(dir_cap)
+                dir_val = QLabel(self._log_dir)
+                dir_val.setObjectName('confirm-message')
+                dir_val.setWordWrap(True)
+                dir_val.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                card_layout.addWidget(dir_val)
+
+            root.addWidget(card)
+
+        # 底部操作区：左侧辅助动作（打开日志目录 / 复制摘要），右侧主动作（知道了）
+        footer = QFrame(self)
+        footer.setObjectName('dialog-footer')
+        buttons = QHBoxLayout(footer)
+        buttons.setContentsMargins(0, 2, 0, 0)
+        buttons.setSpacing(8)
+
+        self.open_log_button = None
+        if self._log_dir:
+            self.open_log_button = QPushButton('打开日志目录')
+            size_dialog_button(self.open_log_button, 'secondary')
+            self.open_log_button.setObjectName('confirm-cancel')
+            self.open_log_button.setAutoDefault(False)
+            self.open_log_button.clicked.connect(self._open_log_dir)
+            buttons.addWidget(self.open_log_button)
+
+        self.copy_button = None
+        if self._summary:
+            self.copy_button = QPushButton('复制摘要')
+            size_dialog_button(self.copy_button, 'secondary')
+            self.copy_button.setObjectName('confirm-cancel')
+            self.copy_button.setAutoDefault(False)
+            self.copy_button.clicked.connect(self._copy_summary)
+            buttons.addWidget(self.copy_button)
+
+        buttons.addStretch()
+
+        self.ok_button = QPushButton('知道了')
+        size_dialog_button(self.ok_button, 'primary')
+        self.ok_button.setObjectName('primary-btn')
+        self.ok_button.setDefault(True)
+        self.ok_button.setAutoDefault(True)
+        self.ok_button.clicked.connect(self.accept)
+        buttons.addWidget(self.ok_button)
+        root.addWidget(footer)
+
+        self.ok_button.setFocus()
+        self.ensurePolished()
+        root.activate()
+        natural_h = max(168, root.totalHeightForWidth(target_w))
+        clamp_dialog_geometry(self, target_w, natural_h, min_width=380, min_height=168)
+
+    def _open_log_dir(self):
+        if self._log_dir and os.path.isdir(self._log_dir):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self._log_dir))
+
+    def _copy_summary(self):
+        cb = QApplication.clipboard()
+        if cb is None:
+            return
+        lines = []
+        if self._summary:
+            lines.append(self._summary)
+        if self._log_dir:
+            lines.append(f'日志目录：{self._log_dir}')
+        cb.setText('\n'.join(lines))
+        if self.copy_button is not None:
+            self.copy_button.setText('已复制')
+            timer = getattr(self, '_copy_reset_timer', None)
+            if timer is None:
+                timer = QTimer(self)
+                timer.setSingleShot(True)
+                timer.timeout.connect(self._reset_copy_button_text)
+                self._copy_reset_timer = timer
+            timer.start(1800)
+
+    def _reset_copy_button_text(self):
+        if self.copy_button is not None:
+            self.copy_button.setText('复制摘要')
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        from ui.motion import play_dialog_enter
+        play_dialog_enter(self)
+
+
+def show_unexpected_error_dialog(parent=None, log_dir='', summary=''):
+    dialog = UnexpectedErrorDialog(log_dir=log_dir, summary=summary, parent=parent)
+    return dialog.exec()
+
+
+class NextStepDialog(_GlassPrismDialog):
     """懒人下一步：单次弹窗提供推荐操作，避免连环确认。"""
 
     def __init__(self, title, message, actions, parent=None, recommended=None):
         super().__init__(parent)
         self._result = None
-        self.setObjectName('confirm-dialog')
-        self.setWindowTitle(title)
-        self.setModal(True)
-        clamp_dialog_geometry(self, 440, min_width=440, min_height=180)
-        root = QVBoxLayout(self)
-        root.setContentsMargins(24, 24, 24, 24)
-        root.setSpacing(0)
+        target_w = 424
+        clamp_dialog_geometry(self, target_w, min_width=384, min_height=188)
+        root = self._init_glass_shell(title, margins=(18, 14, 18, 14), spacing=8)
 
         header_band = QFrame(self)
         header_band.setObjectName('dialog-header')
-        header_band.setMinimumHeight(56)
         header_layout = QVBoxLayout(header_band)
         header_layout.setContentsMargins(0, 0, 0, 0)
         title_label = QLabel(title)
@@ -471,13 +722,12 @@ class NextStepDialog(QDialog):
 
         text_height = 0
         if message:
-            self.message_scroll, text_height = _add_scrollable_message(root, message)
+            self.message_scroll, text_height = _add_scrollable_message(root, message, max_width=target_w - 38)
 
         footer = QFrame(self)
         footer.setObjectName('dialog-footer')
-        footer.setFixedHeight(60)
         button_row = QHBoxLayout(footer)
-        button_row.setContentsMargins(0, 0, 0, 0)
+        button_row.setContentsMargins(0, 4, 0, 0)
         button_row.setSpacing(8)
         button_row.addStretch()
         later = QPushButton('稍后')
@@ -508,8 +758,8 @@ class NextStepDialog(QDialog):
             later.setDefault(True)
             later.setFocus()
         self.ensurePolished()
-        clamp_dialog_geometry(self, 440, 48 + max(56, header_band.sizeHint().height()) + text_height + 60,
-                              min_width=440, min_height=180)
+        natural_h = 92 + max(24, header_band.sizeHint().height()) + (8 + text_height if message else 0) + 8 + 38
+        clamp_dialog_geometry(self, target_w, natural_h, min_width=384, min_height=188)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -535,20 +785,15 @@ def offer_next_steps(parent, title, message, actions, recommended=None):
     return dialog.selected_action()
 
 
-class HttpsCertConsentDialog(QDialog):
+class HttpsCertConsentDialog(_GlassPrismDialog):
     """首次启用 HTTPS 抓包或手动安装根证书前的明确授权弹窗。"""
 
     def __init__(self, parent=None, language: str = 'zh', for_listen: bool = True):
         super().__init__(parent)
-        self.setObjectName('confirm-dialog')
         zh = language == 'zh'
         title = '启用 HTTPS 抓包' if zh else 'Enable HTTPS Capture'
-        self.setWindowTitle(title)
-        self.setModal(True)
-        clamp_dialog_geometry(self, max(560, self.sizeHint().width()), min_width=560)
-        root = QVBoxLayout(self)
-        root.setContentsMargins(24, 24, 24, 24)
-        root.setSpacing(14)
+        clamp_dialog_geometry(self, max(584, self.sizeHint().width()), min_width=584)
+        root = self._init_glass_shell(title, margins=(22, 18, 22, 18), spacing=14)
 
         header = QHBoxLayout()
         header.setSpacing(12)

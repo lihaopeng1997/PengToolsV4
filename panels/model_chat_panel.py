@@ -10,12 +10,12 @@ import base64
 import mimetypes
 import os
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
-from PyQt6.QtGui import QCursor
+from PyQt6.QtCore import QRect, QRectF, QSize, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QCursor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import (
     QApplication, QComboBox, QDialog, QFileDialog, QFrame,
     QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QMenu, QPushButton, QSplitter, QToolTip, QVBoxLayout, QWidget,
+    QMenu, QPushButton, QSplitter, QStyle, QStyledItemDelegate, QToolTip, QVBoxLayout, QWidget,
 )
 
 from config import load_settings, save_settings
@@ -48,6 +48,112 @@ def chat_bubble_max_width(viewport_width: int, *, ratio: float = CHAT_BUBBLE_RAT
     vw = max(1, int(viewport_width or 0))
     capped = min(CHAT_BUBBLE_RATIO_CAP, max(0.45, float(ratio)))
     return max(120, min(int(vw * capped), vw - 24))
+
+
+class _SessionCardDelegate(QStyledItemDelegate):
+    """为模型聊天会话列表绘制清晰的圆角卡片分隔、标题层级与模型/消息数徽章。"""
+
+    def sizeHint(self, option, index):  # noqa: N802
+        return QSize(max(120, option.rect.width()), 58)
+
+    def paint(self, painter: QPainter, option, index):  # noqa: N802
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = option.rect.adjusted(2, 2, -2, -2)
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+
+        meta = index.data(Qt.ItemDataRole.UserRole + 1)
+        if isinstance(meta, dict):
+            title = str(meta.get('title') or '未命名会话')
+            model = str(meta.get('model') or '')
+            count = int(meta.get('count') or 0)
+        else:
+            raw = str(index.data(Qt.ItemDataRole.DisplayRole) or '')
+            lines = raw.splitlines()
+            title = lines[0] if lines else '未命名会话'
+            model = lines[1] if len(lines) > 1 else ''
+            count = 0
+
+        if selected:
+            bg = QColor('#EEE9FF')
+            border = QColor('#7C66E8')
+            title_color = QColor('#3E2CA8')
+            sub_bg = QColor('#E2DAFF')
+            sub_fg = QColor('#503DBE')
+        elif hovered:
+            bg = QColor('#F4F1FC')
+            border = QColor('#D6CDF2')
+            title_color = QColor('#262438')
+            sub_bg = QColor('#EAE5F8')
+            sub_fg = QColor('#5F5978')
+        else:
+            bg = QColor('#FAF9FD')
+            border = QColor('#E8E4F2')
+            title_color = QColor('#262438')
+            sub_bg = QColor('#EFEBF8')
+            sub_fg = QColor('#6B6682')
+
+        card_path = QPainterPath()
+        card_path.addRoundedRect(QRectF(rect), 10.0, 10.0)
+        painter.fillPath(card_path, bg)
+        painter.setPen(QPen(border, 1.2 if selected else 1.0))
+        painter.drawPath(card_path)
+
+        if selected:
+            accent = QPainterPath()
+            accent.addRoundedRect(QRectF(rect.left() + 1, rect.top() + 9, 3.0, max(12.0, rect.height() - 18.0)), 1.5, 1.5)
+            painter.fillPath(accent, QColor('#6C58D9'))
+
+        left_pad = 12 if selected else 10
+        right_pad = 10
+        inner_w = max(40, rect.width() - left_pad - right_pad)
+
+        # 右上角消息数胶囊
+        count_text = f'{count} 条' if count > 0 else '新会话'
+        badge_font = QFont(option.font)
+        badge_font.setPixelSize(10)
+        badge_font.setWeight(QFont.Weight.DemiBold)
+        bfm = QFontMetrics(badge_font)
+        badge_w = bfm.horizontalAdvance(count_text) + 12
+        badge_rect = QRect(rect.right() - right_pad - badge_w, rect.top() + 8, badge_w, 18)
+
+        title_font = QFont(option.font)
+        title_font.setPixelSize(12)
+        title_font.setWeight(QFont.Weight.DemiBold if selected else QFont.Weight.Medium)
+        tfm = QFontMetrics(title_font)
+        title_max_w = max(24, inner_w - badge_w - 8)
+        elided_title = tfm.elidedText(title, Qt.TextElideMode.ElideRight, title_max_w)
+        painter.setFont(title_font)
+        painter.setPen(title_color)
+        painter.drawText(
+            QRect(rect.left() + left_pad, rect.top() + 7, title_max_w, 20),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            elided_title,
+        )
+
+        # 绘制消息数胶囊
+        badge_path = QPainterPath()
+        badge_path.addRoundedRect(QRectF(badge_rect), 6.0, 6.0)
+        painter.fillPath(badge_path, sub_bg)
+        painter.setFont(badge_font)
+        painter.setPen(sub_fg)
+        painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, count_text)
+
+        # 第二行：模型名胶囊
+        if model:
+            model_font = QFont(option.font)
+            model_font.setPixelSize(11)
+            mfm = QFontMetrics(model_font)
+            elided_model = mfm.elidedText(model, Qt.TextElideMode.ElideRight, inner_w - 4)
+            painter.setFont(model_font)
+            painter.setPen(sub_fg)
+            painter.drawText(
+                QRect(rect.left() + left_pad, rect.top() + 30, inner_w, 18),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                elided_model,
+            )
+        painter.restore()
 
 
 class _ChatWorker(QThread):
@@ -157,29 +263,35 @@ class ModelChatPanel(QWidget):
         # 风险提示不再单独占一行：并入输入框下方的提示文字
         self.banner.setProperty('mergedIntoComposer', True)
 
-        toolbar, top = make_page_toolbar(divided=True)
+        # 去掉冗余顶部整行：模型选择与连通性状态点移入输入框底栏，Skill 管理收进 + 菜单
         self.model_combo = QComboBox()
         size_pick_combo(self.model_combo)
+        self.model_combo.setMinimumWidth(136)
+        self.model_combo.setMaximumWidth(230)
         self.model_combo.currentIndexChanged.connect(self._on_model_changed)
         self.ping_btn = QPushButton()
-        apply_button(self.ping_btn, 'secondary', compact=True)
+        apply_button(self.ping_btn, 'ghost', compact=True)
+        self.ping_btn.setObjectName('model-ping-btn')
+        self.ping_btn.setProperty('pingState', 'idle')
+        self.ping_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.ping_btn.clicked.connect(self._ping_current)
-        self.skill_btn = QPushButton()
+        # 保留兼容引用（隐藏）
+        self.skill_btn = QPushButton(self)
         apply_button(self.skill_btn, 'ghost', compact=True)
+        self.skill_btn.setObjectName('model-skill-btn')
         self.skill_btn.clicked.connect(self._open_skill_manager)
-        self.ping_status = QLabel()
+        self.skill_btn.hide()
+        self.ping_status = QLabel(self)
         self.ping_status.setObjectName('field-hint')
         self.ping_status.setWordWrap(True)
-        top.addWidget(self.ping_btn)
-        top.addWidget(self.skill_btn)
-        top.addWidget(self.ping_status, 1)
-        top.addWidget(self.model_combo)
-        root.addWidget(toolbar)
+        self.ping_status.hide()
 
         # 聊天主内容区（左右 split）
         split = QSplitter(Qt.Orientation.Horizontal)
         left = QFrame()
         left.setObjectName('chat-session-card')
+        left.setMinimumWidth(210)
+        left.setMaximumWidth(340)
         split.setHandleWidth(16)
         split.setProperty('prismGutter', True)
         self.session_card = left
@@ -188,7 +300,11 @@ class ModelChatPanel(QWidget):
         search_row = QHBoxLayout()
         self.search = QLineEdit()
         size_line(self.search, 'std')
-        self.search.textChanged.connect(self._reload_sessions)
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(180)
+        self._search_timer.timeout.connect(self._reload_sessions)
+        self.search.textChanged.connect(lambda *_: self._search_timer.start())
         self.new_btn = QPushButton()
         apply_button(self.new_btn, 'secondary', compact=True)
         self.new_btn.clicked.connect(self._new_session)
@@ -197,6 +313,10 @@ class ModelChatPanel(QWidget):
         left_l.addLayout(search_row)
         self.session_list = QListWidget()
         self.session_list.setObjectName('chat-session-list')
+        self.session_list.setSpacing(4)
+        self.session_list.setUniformItemSizes(True)
+        self.session_list.setMouseTracking(True)
+        self.session_list.setItemDelegate(_SessionCardDelegate(self.session_list))
         self.session_list.currentItemChanged.connect(self._on_session_changed)
         # 重命名/删除收进右键菜单，列表下方不再常驻两个按钮
         self.session_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -219,14 +339,10 @@ class ModelChatPanel(QWidget):
         right = QWidget()
         right_l = QVBoxLayout(right)
         right_l.setContentsMargins(0, 0, 0, 0)
-        right_l.setSpacing(0)
-
-        self.chat_vsplit = QSplitter(Qt.Orientation.Vertical)
-        self.chat_vsplit.setChildrenCollapsible(False)
-        self.chat_vsplit.setHandleWidth(16)
-        self.chat_vsplit.setProperty('prismGutter', True)
+        right_l.setSpacing(10)
 
         top_chat_widget = QWidget()
+        self._top_chat_widget = top_chat_widget
         top_chat_l = QVBoxLayout(top_chat_widget)
         top_chat_l.setContentsMargins(0, 0, 0, 0)
         top_chat_l.setSpacing(4)
@@ -244,8 +360,9 @@ class ModelChatPanel(QWidget):
         self.trim_hint.hide()
         top_chat_l.addWidget(self.trim_hint)
 
-        self.chat_vsplit.addWidget(top_chat_widget)
+        right_l.addWidget(top_chat_widget, 1)
 
+        from ui.chat_kit.composer import ModelPillButton
         self.composer = Composer()
         self.composer_card = self.composer
         self.input = self.composer.input
@@ -260,44 +377,54 @@ class ModelChatPanel(QWidget):
         self.add_file_action.triggered.connect(self._pick_text_file)
         self.add_img_action.triggered.connect(self._pick_image_file)
         self.clear_attach_action.triggered.connect(self._clear_attachments)
+        self.composer.menu.addSeparator()
+        self.skill_action = self.composer.menu.addAction('Skill 管理…', self._open_skill_manager)
+        self.ping_btn.hide()
+        self.model_pill = ModelPillButton(
+            self.model_combo,
+            self.composer,
+            extra_menu_builder=self._populate_model_popup_extras,
+        )
+        self.composer.insert_footer_widget(1, self.model_pill, 0)
         self.composer.send_requested.connect(self._on_action_clicked)
         self.composer.stop_requested.connect(self._stop)
         self.composer.regenerate_requested.connect(self._regenerate)
         self.input.textChanged.connect(self._sync_send_enabled)
-        self.chat_vsplit.addWidget(self.composer)
-
-        install_splitter_prefs(
-            self.chat_vsplit,
-            defaults=[520, 180],
-            page_id='model-chat',
-            tab_id='composer_v3',
-            min_sizes=[200, 120],
-            accessible_name='模型对话与输入区分隔',
-        )
-
-        right_l.addWidget(self.chat_vsplit, 1)
+        right_l.addWidget(self.composer, 0)
+        self.chat_vsplit = None
         split.addWidget(right)
         split.setStretchFactor(0, 0)
         split.setStretchFactor(1, 1)
         self.chat_splitter = split
         install_splitter_prefs(
             split,
-            defaults=[240, 900],
-            defaults_for_extent=lambda extent: [240, max(360, extent - 240)],
+            defaults=[268, 900],
+            defaults_for_extent=lambda extent: [268, max(420, extent - 268)],
             page_id='model-chat',
-            tab_id='main',
-            min_sizes=[180, 360],
+            tab_id='main-v2',
+            min_sizes=[210, 420],
             accessible_name='模型对话左右分隔',
         )
         root.addWidget(split, 1)
+
+    def _populate_model_popup_extras(self, menu: QMenu):
+        menu.addSeparator()
+        zh = self.language == 'zh'
+        ping_act = menu.addAction('⚡ 测试当前模型连通性' if zh else '⚡ Test model connectivity')
+        ping_act.setEnabled(self.model_combo.count() > 0)
+        ping_act.triggered.connect(self._ping_current)
 
     def set_language(self, language):
         self.language = language
         zh = language == 'zh'
         self.page_title.setText('模型对话' if zh else 'Model Chat')
         self.page_subtitle.setText('连续对话并验证内网模型配置' if zh else 'Multi-turn chat & intranet model verification')
-        self.ping_btn.setText('连通性测试' if zh else 'Ping')
+        self.ping_btn.setText('○ 测连通' if zh else '○ Ping')
+        self.ping_btn.setToolTip('点击测试当前模型连通性' if zh else 'Click to test selected model connectivity')
         self.skill_btn.setText('skill 管理' if zh else 'Skills')
+        if hasattr(self, 'skill_action'):
+            self.skill_action.setText('Skill 管理…' if zh else 'Manage skills…')
+        self.model_combo.setPlaceholderText('未配置模型' if zh else 'No model')
         self.new_btn.setText('新建会话' if zh else 'New session')
         self.rename_btn.setText('重命名' if zh else 'Rename')
         self.delete_btn.setText('删除' if zh else 'Delete')
@@ -340,6 +467,7 @@ class ModelChatPanel(QWidget):
         paths, _ = QFileDialog.getOpenFileNames(
             self, '选择文本文件' if zh else 'Pick text files',
             start, 'Text Files (*.txt *.sql *.py *.json *.md *.csv *.log *.yaml *.yml *.xml *.sh *.conf *.env);;All Files (*)',
+            options=QFileDialog.Option.DontUseNativeDialog,
         )
         if not paths:
             return
@@ -386,6 +514,7 @@ class ModelChatPanel(QWidget):
         paths, _ = QFileDialog.getOpenFileNames(
             self, '选择图片' if zh else 'Pick images',
             start, 'Image Files (*.png *.jpg *.jpeg *.webp *.gif)',
+            options=QFileDialog.Option.DontUseNativeDialog,
         )
         if not paths:
             return
@@ -494,8 +623,15 @@ class ModelChatPanel(QWidget):
             title = item.get('title') or '未命名会话'
             model = item.get('model') or ''
             count = item.get('message_count', 0)
+            updated = str(item.get('updated_at') or '')
             lw = QListWidgetItem(f"{title} ({count})\n{model}")
             lw.setData(Qt.ItemDataRole.UserRole, item.get('id'))
+            lw.setData(Qt.ItemDataRole.UserRole + 1, {
+                'title': title,
+                'model': model,
+                'count': count,
+                'updated': updated,
+            })
             self.session_list.addItem(lw)
         self.session_list.blockSignals(False)
         self._highlight_active_session()
@@ -571,8 +707,8 @@ class ModelChatPanel(QWidget):
     def apply_layout_mode(self, mode, low_height=False):
         from ui.responsive import set_subtitle_visible
         set_subtitle_visible(self.page_subtitle, low_height)
-        # Preserve the 120px composer; let the scrollable transcript shrink in low windows.
-        self.chat_vsplit.widget(0).setMinimumHeight(100 if low_height else 200)
+        if getattr(self, '_top_chat_widget', None) is not None:
+            self._top_chat_widget.setMinimumHeight(120 if low_height else 200)
 
     def _show_chat(self) -> None:
         self.empty.hide()
@@ -875,6 +1011,15 @@ class ModelChatPanel(QWidget):
         self.controller.attach(bubble)
         self._start_worker(payload, model)
 
+    def _set_ping_state(self, state: str, label: str, tooltip: str = ''):
+        self.ping_btn.setProperty('pingState', state)
+        self.ping_btn.setText(label)
+        if tooltip:
+            self.ping_btn.setToolTip(tooltip)
+        self.ping_btn.style().unpolish(self.ping_btn)
+        self.ping_btn.style().polish(self.ping_btn)
+        self.ping_btn.update()
+
     def _ping_current(self):
         model = self._current_model()
         zh = self.language == 'zh'
@@ -885,6 +1030,7 @@ class ModelChatPanel(QWidget):
         cfg['enabled'] = True
         self.ping_btn.setEnabled(False)
         self.ping_status.setText('正在测试…' if zh else 'Testing…')
+        self._set_ping_state('testing', '◌ 测试中…' if zh else '◌ Testing…', '正在测试连通性…' if zh else 'Testing connectivity…')
         self._ping_worker = _PingWorker(cfg)
         self._ping_worker.completed.connect(self._on_ping)
         self._ping_worker.finished.connect(lambda: self.ping_btn.setEnabled(True))
@@ -901,15 +1047,19 @@ class ModelChatPanel(QWidget):
         model = data.get('model') or ''
         elapsed = data.get('elapsed_ms')
         if data.get('ok'):
-            self.ping_status.setText(
+            detail = (
                 f'成功 · {name} · {model} · {elapsed} ms' if zh else
                 f'OK · {name} · {model} · {elapsed} ms'
             )
+            self.ping_status.setText(detail)
+            self._set_ping_state('ok', f'● {elapsed}ms' if elapsed is not None else ('● 已连通' if zh else '● OK'), detail)
         else:
-            self.ping_status.setText(
+            detail = (
                 f'失败 · {elapsed} ms · {data.get("error") or ""}' if zh else
                 f'Failed · {elapsed} ms · {data.get("error") or ""}'
             )
+            self.ping_status.setText(detail)
+            self._set_ping_state('fail', '● 失败' if zh else '● Failed', detail)
 
 
 class _SkillManagerDialog(QDialog):
@@ -1015,6 +1165,7 @@ class _SkillManagerDialog(QDialog):
         path, _filter = QFileDialog.getOpenFileName(
             self, '选择 .md skill 文件' if zh else 'Pick .md skill file',
             start, 'Markdown (*.md)',
+            options=QFileDialog.Option.DontUseNativeDialog,
         )
         if not path:
             return
@@ -1081,6 +1232,7 @@ class _SkillManagerDialog(QDialog):
         task = self._current_task()
         if task is None:
             return
+        zh = self.zh
         enabled = not bool(task.get('enabled', True))
         try:
             harness_project.update_task(task.get('task'), enabled=enabled)

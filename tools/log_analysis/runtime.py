@@ -11,7 +11,13 @@ from tools.agent_core.runner import AgentRunner
 from tools.agent_core.budget import BudgetLimits
 from tools.agent_core.auto_context import AutoCompactingContextPlanner
 from tools.agent_core.context import ContextLimits
-from tools.agent_core.text_protocol import parse_qwen_tool_calls, TEXT_PROTOCOL_INSTRUCTION
+from tools.agent_core.text_protocol import (
+    TEXT_PROTOCOL_INSTRUCTION,
+    parse_qwen_tool_calls,
+    prepare_text_tool_calls,
+    resolve_tool_alias,
+    visible_model_text,
+)
 from tools.data_center.host_model_adapter import AgentModelHostAdapter
 from tools.app_logging import mask_private_ipv4
 from .events import Redactor
@@ -194,9 +200,21 @@ def log_answer_gap(text):
     return ''
 
 
+_LOG_TOOL_NAMES = frozenset({
+    'get_coverage', 'get_host_snapshot', 'get_metric_window', 'read_service_journal',
+    'list_events', 'read_event', 'search_log', 'read_recent', 'read_log_range',
+})
+
+
 def _is_tool_envelope(text):
-    head = text[:200]
-    return '<tool_call>' in head or '"tool_calls"' in head or head.startswith('```json')
+    head = text[:200].lower()
+    return (
+        '<tool_call' in head
+        or '<function=' in head
+        or '<function ' in head
+        or '"tool_calls"' in head
+        or head.startswith('```json')
+    )
 
 
 def _protocol_failure(text):
@@ -315,25 +333,42 @@ class TextCalls:
         if turn.tool_calls:
             return turn
         text = turn.text.strip()
-        calls = None
-        if text.startswith('<tool_call>') and text.endswith('</tool_call>'):
-            calls = parse_qwen_tool_calls(text)
-        elif text.startswith('{') and text.endswith('}'):
+        calls, failure = prepare_text_tool_calls(text, _LOG_TOOL_NAMES)
+        if calls is None and not failure and text.startswith('{') and text.endswith('}'):
             try:
                 obj = json.loads(text)
-                if set(obj) <= {'tool_calls', 'final_answer'}:
+                if isinstance(obj, dict) and set(obj) <= {'tool_calls', 'final_answer'}:
                     if obj.get('final_answer') and not obj.get('tool_calls'):
                         return replace(turn, text=str(obj['final_answer']))
-                    calls = obj.get('tool_calls')
+                    raw_calls = obj.get('tool_calls')
+                    if isinstance(raw_calls, list) and raw_calls:
+                        resolved = []
+                        for item in raw_calls:
+                            if not isinstance(item, dict):
+                                failure = 'parse_failed'
+                                break
+                            name = resolve_tool_alias(str(item.get('name') or ''), _LOG_TOOL_NAMES)
+                            if not name:
+                                failure = 'tool_rejected'
+                                break
+                            resolved.append({'name': name, 'arguments': item.get('arguments') or {}})
+                        if not failure:
+                            calls = resolved
             except (ValueError, TypeError):
                 pass
-        if calls and len(calls) <= 8:
+        if calls and not failure and len(calls) <= 8:
             try:
                 normalized = tuple(ToolCall(uuid.uuid4().hex, c['name'], c.get('arguments', {})) for c in calls)
-                return AgentTurn(tool_calls=normalized, finish_reason='tool_calls')
+                return AgentTurn(
+                    text=visible_model_text(text),
+                    tool_calls=normalized,
+                    finish_reason='tool_calls',
+                    usage=getattr(turn, 'usage', None) or {},
+                    model_id=str(getattr(turn, 'model_id', '') or ''),
+                )
             except (TypeError, KeyError):
                 pass
-        if _is_tool_envelope(text):
+        if failure or _is_tool_envelope(text):
             # Never let unparsed tool markup pass as a final answer.
             return replace(turn, text=_protocol_failure(text))
         return turn
@@ -370,7 +405,7 @@ def analyze(snapshot, question, model_id, cancellation, *, history=(), progress=
     runner = AgentRunner(TextCalls(adapter, delta_sink=delta_sink), tools, system_prompt=prompt, cancellation=cancellation,
                          context_planner=planner, on_event=event_sink,
                          answer_validator=log_answer_gap,
-                         budget_limits=BudgetLimits(max_model_turns=8, max_tool_calls=16,
+                         budget_limits=BudgetLimits(max_model_turns=12, max_tool_calls=32,
                             max_duration_s=600, max_input_chars=2 * 1024 * 1024, max_output_tokens=32768))
     # Always obtain evidence first, even when the model chooses a plain-text answer.
     initial = tools.execute(ToolCall('initial', 'get_host_snapshot' if snapshot.get('mode') == 'system' else 'list_events'), context=context, cancellation=cancellation)

@@ -445,13 +445,13 @@ class QueryExecutor:
             return _failure_result("CAPABILITY_UNAVAILABLE", spec.query_id)
         except (KeyboardInterrupt, SystemExit):
             raise
-        except Exception:
+        except Exception as exc:
             if task.timed_out or _deadline_expired(spec.deadline, self._clock()):
                 task.timed_out = True
                 return _terminal(task, "TIMEOUT")
             if _is_cancelled(task.token):
                 return _terminal(task, "CANCELLED")
-            return _failure_result("QUERY_FAILED", spec.query_id)
+            return _failure_result("QUERY_FAILED", spec.query_id, _sanitize_sql_diagnostic(exc))
         finally:
             if timer is not None:
                 timer.cancel()
@@ -734,14 +734,24 @@ def _normalize_result(value: Any, *, query_id: str, row_limit: int) -> QueryResu
             ok=value.ok, code=value.code, query_id=query_id, columns=value.columns,
             rows=value.rows[:row_limit], truncated=bool(value.truncated or len(value.rows) > row_limit),
             elapsed_ms=value.elapsed_ms, evidence_id=value.evidence_id,
+            error_message=value.error_message,
         )
     if isinstance(value, ToolResult):
         if not value.ok:
-            return QueryResult(ok=False, code=value.code, query_id=query_id, elapsed_ms=value.elapsed_ms, evidence_id=value.evidence_id)
+            raw_msg = value.data.get("message", "") if isinstance(value.data, Mapping) else ""
+            return QueryResult(
+                ok=False, code=value.code, query_id=query_id,
+                elapsed_ms=value.elapsed_ms, evidence_id=value.evidence_id,
+                error_message=_sanitize_sql_diagnostic(raw_msg) if raw_msg else "",
+            )
         result = _tabular(value.data, query_id, row_limit, value.truncated)
         return QueryResult(ok=result.ok, code=result.code, query_id=query_id, columns=result.columns, rows=result.rows, truncated=result.truncated, elapsed_ms=value.elapsed_ms, evidence_id=value.evidence_id)
     if isinstance(value, Mapping) and value.get("ok") is False:
-        return QueryResult(ok=False, code=str(value.get("code", "QUERY_FAILED")), query_id=query_id)
+        raw_msg = value.get("message") or (value.get("data", {}).get("message") if isinstance(value.get("data"), Mapping) else "")
+        return QueryResult(
+            ok=False, code=str(value.get("code", "QUERY_FAILED")), query_id=query_id,
+            error_message=_sanitize_sql_diagnostic(raw_msg) if raw_msg else "",
+        )
     if isinstance(value, Mapping) and "data" in value and ("ok" in value or "code" in value):
         result = _tabular(value.get("data"), query_id, row_limit, bool(value.get("truncated", False)))
         return QueryResult(ok=result.ok, code=result.code, query_id=query_id, columns=result.columns, rows=result.rows, truncated=result.truncated, elapsed_ms=value.get("elapsed_ms", value.get("elapsedMs")), evidence_id=value.get("evidence_id", value.get("evidenceId")))
@@ -827,8 +837,34 @@ def _is_columns_rows(value: Any) -> bool:
     return isinstance(first, Sequence) and not isinstance(first, (str, bytes, bytearray)) and not isinstance(second, (str, bytes, bytearray))
 
 
-def _failure_result(code: str, query_id: str = "") -> QueryResult:
-    return QueryResult(ok=False, code=str(code), query_id=str(query_id or ""))
+def _sanitize_sql_diagnostic(raw: Any) -> str:
+    """Return a bounded, credential/address/path-free SQL diagnostic for model self-repair."""
+    from tools.app_logging import mask_private_ipv4, mask_private_ipv6
+    from tools.sql_guard import redact_error
+
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    text = redact_error(text)
+    text = mask_private_ipv4(mask_private_ipv6(text))
+    # Strip URLs, ODBC key=value pairs, Windows/Unix paths, and OB user@tenant#cluster
+    text = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://\S+", "[redacted]", text)
+    text = re.sub(r"(?i)\b(?:driver|server|host|uid|user|pwd|password|dsn)\s*=\s*(?:\{[^}]*\}|[^;\s]+)", "[redacted]", text)
+    text = re.sub(r"[A-Za-z]:\\[^\s\"']+", "[path]", text)
+    text = re.sub(r"(?<!\w)/(?:etc|var|usr|opt|home|root|tmp|proc|sys|dev|mnt|srv)/[^\s\"']*", "[path]", text)
+    text = re.sub(r"[A-Za-z0-9_.$]+@[A-Za-z0-9_.$]+(?:#[A-Za-z0-9_.$]+)?", "[account]", text)
+    text = text.replace("\\", " ").replace("/", " ")
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
+    text = _SQL_WHITESPACE.sub(" ", text).strip()
+    if not text:
+        return ""
+    prefix = "SQL 执行报错：" if not text.startswith("SQL 执行") else ""
+    combined = f"{prefix}{text}"
+    return combined[:200]
+
+
+def _failure_result(code: str, query_id: str = "", error_message: str = "") -> QueryResult:
+    return QueryResult(ok=False, code=str(code), query_id=str(query_id or ""), error_message=str(error_message or ""))
 
 
 def _completed(result: QueryResult) -> Future[QueryResult]:

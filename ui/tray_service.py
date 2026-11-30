@@ -30,11 +30,25 @@ class TrayService:
     def _create_menu(self):
         menu = QMenu()
         zh = self._language == 'zh'
+        menu.addAction(
+            QAction(
+                '随手记（记录今日工作）' if zh else 'Quick Jot (Log Today)',
+                menu,
+                triggered=self._open_quick_jot,
+            )
+        )
         menu.addAction(QAction('打开 PengTools' if zh else 'Open PengTools', menu, triggered=self.show_window))
         menu.addAction(QAction('展开悬浮工具栏' if zh else 'Expand floating toolbar', menu, triggered=self._main_window.toggle_quick_panel))
         menu.addSeparator()
         menu.addAction(QAction('退出' if zh else 'Quit', menu, triggered=self.quit_app))
         return menu
+
+    def _open_quick_jot(self):
+        opener = getattr(self._main_window, 'open_quick_jot', None)
+        if callable(opener):
+            opener()
+        else:
+            self.show_window()
 
     def set_language(self, language):
         self._language = language
