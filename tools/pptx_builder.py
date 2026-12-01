@@ -394,6 +394,7 @@ def build_pptx(
     slides: list[dict] | None = None,
     theme: str = 'prism',
     author: str = 'PengToolsHub',
+    publish=None,
 ) -> dict:
     """生成标准 .pptx 文件（原子替换写入），返回摘要字典。"""
     target = os.path.abspath(str(output_path or '').strip())
@@ -436,13 +437,13 @@ def build_pptx(
             for idx, sxml in enumerate(slide_xmls, start=1):
                 zf.writestr(f'ppt/slides/slide{idx}.xml', sxml)
                 zf.writestr(f'ppt/slides/_rels/slide{idx}.xml.rels', _SLIDE_REL_XML)
-        os.replace(tmp_path, target)
-    except Exception:
+        size = os.path.getsize(tmp_path)
+        (publish or os.replace)(tmp_path, target)
+    finally:
         try:
             os.unlink(tmp_path)
         except OSError:
             pass
-        raise
 
     return {
         'ok': True,
@@ -450,7 +451,7 @@ def build_pptx(
         'title': clean_title,
         'slide_count': total_slides,
         'theme': str(theme or 'prism').strip().lower() if str(theme or '').strip().lower() in PPT_THEMES else 'prism',
-        'size': os.path.getsize(target),
+        'size': size,
     }
 
 

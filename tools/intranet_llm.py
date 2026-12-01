@@ -7,14 +7,17 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import http.client
 import ipaddress
 import json
 import math
 import os
+import re
 import socket
 import ssl
 import tempfile
+import threading
 import time
 import uuid
 import urllib.error
@@ -25,7 +28,8 @@ from urllib.parse import urljoin, urlparse
 
 from config import AI_LOCAL_FILE, ensure_config_dir
 from tools import anthropic_compat
-from tools.agent_core.streaming import ModelStreamParser, StreamingError
+from tools.agent_core.contracts import CancellationToken
+from tools.agent_core.streaming import ModelStreamParser, SSEModelError, StreamingError
 
 INTRANET_DEFAULT_NAME = 'qianwen3.8'
 INTRANET_DEFAULT_BASE_URL = 'http://10.128.25.142:18002/v1'
@@ -123,6 +127,17 @@ _PUBLIC_HINTS = ('openai', 'deepseek', 'anthropic', 'googleapis', 'openrouter', 
 
 class IntranetLlmError(Exception):
     """配置或请求失败（给界面原文）。"""
+
+
+class ChatRequestCancelled(IntranetLlmError):
+    """The host stopped this chat request."""
+
+
+class _IntranetHttpError(IntranetLlmError):
+    def __init__(self, status_code: int, detail: str):
+        super().__init__(f'HTTP {status_code}：{detail}')
+        self.status_code = status_code
+        self.detail = detail
 
 
 def _now() -> str:
@@ -859,6 +874,14 @@ class StreamInterrupted(_StreamFallback):
 
 
 _INCOMPLETE_STREAM = '流式响应中断，回答不完整'
+_STREAM_REJECTED = re.compile(
+    r'\bstream(?:ing)?\b[\'"]?\s*(?:(?:parameter|mode|option|field)\s+)?(?:is\s+)?'
+    r'(?:unsupported|not (?:supported|allowed)|must (?:be )?false)'
+    r'|\b(?:unsupported|unrecognized|unknown|unexpected)\s+'
+    r'(?:(?:parameter|field|option)\s*[:=]?\s*)?[\'"]?stream(?:ing)?\b'
+    r'|(?:不支持|不允许)\s*(?:开启|使用)?\s*流式|流式(?:模式|输出|响应)?\s*(?:不支持|未启用|不可用)',
+    re.I,
+)
 
 
 class _ThinkSplitter:
@@ -978,6 +1001,8 @@ def consume_openai_sse(chunks, on_delta=None) -> str:
         # URLs and secrets cannot leak out of the failure.
         if ''.join(texts).strip():
             raise IntranetLlmError(_INCOMPLETE_STREAM) from None
+        if isinstance(exc, SSEModelError):
+            raise IntranetLlmError(redact_llm_error(str(exc))) from None
         if isinstance(exc, _StreamFallback):
             raise exc from None
         raise _StreamFallback('parse') from None
@@ -1022,17 +1047,69 @@ def iter_idle_chunks(read_chunk, *, idle_seconds: float, clock=None):
         yield chunk
 
 
+def _response_socket(resp):
+    fp = getattr(resp, 'fp', None)
+    raw = getattr(fp, 'raw', None)
+    return getattr(raw, '_sock', None) or getattr(fp, '_sock', None)
+
+
 def _arm_idle_timeout(resp, seconds: float) -> None:
     """Socket timeout is the idle gap between reads, not a cap on the whole answer."""
 
     try:
-        fp = getattr(resp, 'fp', None)
-        raw = getattr(fp, 'raw', None)
-        sock = getattr(raw, '_sock', None) or getattr(fp, '_sock', None)
+        sock = _response_socket(resp)
         if sock is not None and seconds:
             sock.settimeout(float(seconds))
     except Exception:
         return
+
+
+def _check_chat_cancelled(cancellation: CancellationToken | None) -> None:
+    if cancellation is not None and cancellation.is_cancelled():
+        raise ChatRequestCancelled('模型请求已停止')
+
+
+@contextmanager
+def _cancelable_chat_response(response, cancellation: CancellationToken | None):
+    if cancellation is None:
+        yield
+        return
+    _check_chat_cancelled(cancellation)
+    finished = threading.Event()
+
+    def close_on_cancel():
+        while not finished.wait(0.05):
+            if cancellation.is_cancelled():
+                # A blocked read holds the response's buffer lock. Closing
+                # the underlying handle also wakes a pending Winsock read.
+                sock = _response_socket(response)
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except (OSError, TypeError, ValueError, NotImplementedError):
+                        pass
+                    try:
+                        socket.close(sock.detach())
+                    except (OSError, TypeError, ValueError, NotImplementedError):
+                        pass
+                    else:
+                        return  # The reading thread closes the response wrapper on exit.
+                try:
+                    response.close()
+                except (OSError, ValueError):
+                    pass
+                return
+
+    watcher = threading.Thread(target=close_on_cancel, name='pengtools-chat-cancel', daemon=True)
+    watcher.start()
+    try:
+        yield
+    except Exception:
+        _check_chat_cancelled(cancellation)
+        raise
+    finally:
+        finished.set()
+    _check_chat_cancelled(cancellation)
 
 
 def _open_http(cfg: dict, method: str, suffix: str, body, timeout: int):
@@ -1063,7 +1140,7 @@ def _open_http(cfg: dict, method: str, suffix: str, body, timeout: int):
             detail = redact_llm_error(exc.read().decode('utf-8', errors='replace')[:400])
         except Exception:
             detail = str(exc)
-        raise IntranetLlmError(f'HTTP {exc.code}：{detail or exc.reason}') from exc
+        raise _IntranetHttpError(exc.code, detail or str(exc.reason or '')) from exc
     except urllib.error.URLError as exc:
         raise IntranetLlmError(f'无法连接内网模型：{exc.reason}') from exc
     except TimeoutError as exc:
@@ -1074,11 +1151,12 @@ def _open_http(cfg: dict, method: str, suffix: str, body, timeout: int):
         raise IntranetLlmError(redact_llm_error(str(exc))) from exc
 
 
-def _request(cfg: dict, method: str, suffix: str, body=None) -> dict:
+def _request(cfg: dict, method: str, suffix: str, body=None, *, cancellation: CancellationToken | None = None) -> dict:
     timeout = int(cfg.get('timeout_seconds') or 120)
     anthropic = anthropic_compat.protocol_for_config(cfg) == anthropic_compat.PROTOCOL_ANTHROPIC
     try:
-        with _open_http(cfg, method, suffix, body, timeout) as resp:
+        _check_chat_cancelled(cancellation)
+        with _open_http(cfg, method, suffix, body, timeout) as resp, _cancelable_chat_response(resp, cancellation):
             raw = resp.read().decode('utf-8', errors='replace')
             status = getattr(resp, 'status', 200)
     except IntranetLlmError:
@@ -1119,21 +1197,23 @@ def _completion_text(data: dict) -> str:
     return text
 
 
-def _completion_from_request(cfg: dict, body: dict) -> str:
+def _completion_from_request(cfg: dict, body: dict, cancellation: CancellationToken | None = None) -> str:
     payload = dict(body)
     payload['stream'] = False
-    return _completion_text(_request(cfg, 'POST', 'chat/completions', payload))
+    return _completion_text(_request(cfg, 'POST', 'chat/completions', payload, cancellation=cancellation))
 
 
-def _finish_stream(cfg: dict, body: dict, on_delta=None) -> str:
+def _finish_stream(cfg: dict, body: dict, on_delta=None, *, cancellation: CancellationToken | None = None) -> str:
     timeout = int(cfg.get('timeout_seconds') or 120)
     stream_body = dict(body)
     stream_body['stream'] = True
-    with _open_http(cfg, 'POST', 'chat/completions', stream_body, timeout) as resp:
+    _check_chat_cancelled(cancellation)
+    with _open_http(cfg, 'POST', 'chat/completions', stream_body, timeout) as resp, _cancelable_chat_response(resp, cancellation):
         _arm_idle_timeout(resp, timeout)
         reader = getattr(resp, 'read1', None) or resp.read
 
         def read_chunk():
+            _check_chat_cancelled(cancellation)
             try:
                 return reader(8192) or b''
             except (TimeoutError, socket.timeout):
@@ -1149,7 +1229,7 @@ def _finish_stream(cfg: dict, body: dict, on_delta=None) -> str:
                 for chunk in chunks:
                     raw.extend(chunk)
                     if len(raw) > 16 * 1024 * 1024:
-                        raise _StreamFallback('json-size')
+                        raise IntranetLlmError('模型响应超过本机读取上限')
                 text = _completion_text(_decode_body(raw.decode('utf-8'), getattr(resp, 'status', 200)))
             else:
                 text = consume_openai_sse(chain((first,), chunks), on_delta=on_delta)
@@ -1331,7 +1411,8 @@ def scrub_chat_messages(messages: list[dict]) -> list[dict]:
     return result
 
 
-def chat_completions(messages: list[dict], cfg=None, model_config_id: str | None = None, on_delta=None) -> str:
+def chat_completions(messages: list[dict], cfg=None, model_config_id: str | None = None, on_delta=None,
+                     *, cancellation: CancellationToken | None = None) -> str:
     """Return the full visible answer. ``on_delta(kind, text)`` receives live pieces.
 
     ``kind`` is ``reasoning`` or ``text``. Callers that omit ``on_delta`` still
@@ -1339,6 +1420,7 @@ def chat_completions(messages: list[dict], cfg=None, model_config_id: str | None
     the non-streaming request.
     """
 
+    _check_chat_cancelled(cancellation)
     cfg = _cfg_for_call(cfg, model_config_id)
     provider = provider_for_config(cfg)
     default_model = DEEPSEEK_DEFAULT_MODEL if provider == 'deepseek' else INTRANET_DEFAULT_MODEL
@@ -1353,15 +1435,16 @@ def chat_completions(messages: list[dict], cfg=None, model_config_id: str | None
     if provider == 'deepseek':
         body['thinking'] = {'type': 'enabled'}
     if anthropic_compat.protocol_for_config(cfg) == anthropic_compat.PROTOCOL_ANTHROPIC:
-        return _completion_from_request(cfg, body)
+        return _completion_from_request(cfg, body, cancellation)
     try:
-        return _finish_stream(cfg, body, on_delta=on_delta)
-    except IntranetLlmError as exc:
-        if _INCOMPLETE_STREAM in str(exc):
+        return _finish_stream(cfg, body, on_delta=on_delta, cancellation=cancellation)
+    except _IntranetHttpError as exc:
+        _check_chat_cancelled(cancellation)
+        if exc.status_code not in {400, 406, 415, 422, 501} or not _STREAM_REJECTED.search(exc.detail):
             raise
-        return _completion_from_request(cfg, body)
     except _StreamFallback:
-        return _completion_from_request(cfg, body)
+        pass  # No visible answer was delivered by the compatibility parser.
+    return _completion_from_request(cfg, body, cancellation)
 
 
 def probe_tool_capability(cfg=None, model_config_id: str | None = None) -> dict:

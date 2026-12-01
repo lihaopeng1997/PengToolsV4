@@ -256,6 +256,8 @@ class DataCenterAgentPanel(QWidget):
         self._tool_timings: dict[str, tuple[int, float, str, str]] = {}
         self._tool_step_seq = 0
         self._failure_reason = ""
+        self._first_query_failure: tuple[str, str, str] | None = None
+        self._count_results: dict[str, tuple[int, bool]] = {}
         self._input_composing = False
 
         self._build_ui(target=target, model=model)
@@ -518,6 +520,11 @@ class DataCenterAgentPanel(QWidget):
     def _apply_result_status_copy(self) -> None:
         text = self._result_status_texts[0 if self._display_language == "zh" else 1]
         self.result_status_label.setText(_bounded_label(text, 220))
+        first = self._first_query_failure
+        self.result_status_label.setToolTip(
+            (first[0 if self._display_language == "zh" else 1] + "\n" + first[2]) if first is not None else
+            self._copy("验证状态来自 Agent 事件", "Verification status comes from Agent events")
+        )
         self.result_status_label.setProperty("statusRole", self._result_status_role)
         style = self.result_status_label.style()
         if style is not None:
@@ -563,6 +570,10 @@ class DataCenterAgentPanel(QWidget):
             self._set_value_label(self.model_value_label, model, limit=180)
         if clear:
             self._reset_channels()
+        else:
+            self._first_query_failure = None
+            self._count_results.clear()
+            self._set_result_status("尚无最终结果", "neutral", "No final result yet")
         self._set_phase("等待 Agent 事件…", "Waiting for Agent events…")
         self._set_progress_value(None)
         self.stop_button.setEnabled(True)
@@ -1171,7 +1182,7 @@ class DataCenterAgentPanel(QWidget):
         self.details_button.setText(("收起详情 ▴" if expanded else "执行详情 ▾") if zh else ("Hide details ▴" if expanded else "Details ▾"))
         self.reasoning_view.setVisible(reasoning and expanded)
         self._conversation_card.setVisible(reasoning and expanded)
-        self.result_status_label.setVisible(bool(self._terminal_seen))
+        self.result_status_label.setVisible(bool(self._terminal_seen or self._first_query_failure))
         self._meta_bar.setVisible(bool(self._terminal_seen) or has_details)
         self._evidence_card.setVisible(expanded and (sql or preview or evidence))
         self.compact_hint.setVisible(not self.chat.has_items() and not running)
@@ -1368,14 +1379,37 @@ class DataCenterAgentPanel(QWidget):
             self._set_cancel_pending(False)
             self.stop_button.setEnabled(False)
             error = payload.get("error") or payload.get("message") or self._copy("执行失败", "Execution failed")
-            self._set_phase("执行失败", "Execution failed")
+            if error == "MODEL_RESPONSE_INTERRUPTED":
+                from tools.agent_core.text_protocol import visible_model_text
+
+                partial = visible_model_text(str(payload.get("text") or ""))
+                if partial:
+                    self._replace_answer(partial)
+                limited = payload.get("finish_reason") == "content_filter"
+                label = "回答受模型限制" if limited else "回答中断"
+                label_en = "Answer limited by the model" if limited else "Answer interrupted"
+                if payload.get("query_ids"):
+                    label += " · 查询证据已保留"
+                    label_en += " · query evidence kept"
+                self._set_phase(label, label_en)
+                self._set_result_status(label, "warning", label_en)
+                self._append_channel("evidence", f"{error}\n", self.evidence_view)
+                self._refresh_send_availability()
+                return
+            if error == "REPEATED_QUERY_FAILURE":
+                self._set_phase("已停止重复查询", "Stopped repeated query")
+                error = self._copy("相同查询继续失败，本轮已停止。", "The repeated query failed and this run was stopped.")
+            else:
+                self._set_phase("执行失败", "Execution failed")
             self._append_channel(
                 "evidence",
                 (f"失败：{_bounded_label(error, 240)}\n" if self._display_language == "zh" else
                  f"Failure: {_bounded_label(error, 240)}\n"),
                 self.evidence_view,
             )
-            self._set_result_status("失败项已标记", "danger", "Failure recorded")
+            if not self._show_query_failure():
+                self._set_result_status("失败项已标记", "danger", "Failure recorded")
+            self._refresh_send_availability()
             return
         if event_type == "budget_exhausted":
             self._terminal_seen = event_type
@@ -1393,7 +1427,8 @@ class DataCenterAgentPanel(QWidget):
                 phase += " · 本轮终止时无法确认查询 worker 已完成"
                 phase_en += " · worker completion was unverified at run termination"
             self._set_phase(phase, phase_en)
-            self._set_result_status(phase, "warning", phase_en)
+            if reason == "time" or not self._show_query_failure():
+                self._set_result_status(phase, "warning", phase_en)
 
     def _handle_final(self, payload: Mapping[str, Any]) -> None:
         # A stop request remains pending until the runner confirms cancellation;
@@ -1415,16 +1450,29 @@ class DataCenterAgentPanel(QWidget):
                 self._replace_answer(shown)
         elif self._failure_reason:
             self._replace_answer(empty_answer_text(self._failure_reason, self._display_language))
-        verified_now = payload.get("verified") is True or payload.get("verification_status") == "verified"
-        self._publish_unverified_sql(verified=verified_now)
+        raw_query_ids = payload.get("query_ids")
+        query_ids = {str(item) for item in raw_query_ids if item} if isinstance(raw_query_ids, (list, tuple)) else set()
+        status = payload.get("verification_status")
+        verified_now = len(query_ids) == 1 and status == "verified" and payload.get("answer_source") == "host_count"
+        if not query_ids:
+            self._publish_unverified_sql()
         self._active = False
         self._terminal_seen = "final"
         self.stop_button.setEnabled(False)
-        verified = payload.get("verified")
-        status = payload.get("verification_status")
-        if verified is True or status == "verified":
-            label = "已完成 · 已验证"
-            label_en = "Completed · verified"
+        if verified_now:
+            label = "已完成 · 已核对查询计数"
+            label_en = "Completed · query count verified"
+            count_result = self._count_results.get(next(iter(query_ids)))
+            if count_result is not None:
+                count_zh, count_en = self._count_labels(*count_result)
+                label += f" · {count_zh}"
+                label_en += f" · {count_en}"
+        elif status == "partial":
+            label = "已完成 · 部分查询有结果"
+            label_en = "Completed · partial query results"
+        elif query_ids:
+            label = "查询已执行，可查看结果"
+            label_en = "Query executed · results available"
         elif payload.get("inferred") is True or status == "inferred":
             label = "已完成 · 含推断"
             label_en = "Completed · includes inference"
@@ -1435,14 +1483,13 @@ class DataCenterAgentPanel(QWidget):
             label += " · 显示有截断"
             label_en += " · display truncated"
         self._set_phase("已完成", "Completed")
-        self._set_result_status(label, "success" if verified is True else "warning", label_en)
+        if query_ids or not self._show_query_failure():
+            self._set_result_status(label, "success" if verified_now else "warning", label_en)
         self._refresh_send_availability()
 
-    def _publish_unverified_sql(self, *, verified: bool) -> None:
+    def _publish_unverified_sql(self) -> None:
         """查询没有成功结果时，仍把 SQL 显示出来并允许放进编辑器。"""
 
-        if verified:
-            return
         answer = self._channels["answer"].value.strip()
         sql = self._channels["sql"].value.strip()
         if not sql:
@@ -1513,6 +1560,31 @@ class DataCenterAgentPanel(QWidget):
         return ", ".join(parts)
 
     @staticmethod
+    def _failure_labels(payload: Mapping[str, Any]) -> tuple[str, str]:
+        limits = payload.get("limits")
+        stage = payload.get("failure_stage") or (limits.get("failure_stage") if isinstance(limits, Mapping) else None)
+        return {
+            "arguments": ("参数校验", "Arguments"),
+            "sql_policy": ("SQL 校验", "SQL validation"),
+            "connection": ("连接", "Connection"),
+            "driver": ("驱动执行", "Driver"),
+            "projection": ("结果投影", "Projection"),
+        }.get(str(stage or ""), ("阶段未知", "Unknown stage"))
+
+    def _show_query_failure(self) -> bool:
+        if self._first_query_failure is None:
+            return False
+        zh, en, _ = self._first_query_failure
+        self._set_result_status(zh, "danger", en)
+        return True
+
+    @staticmethod
+    def _count_labels(count: int, counts_rows: bool) -> tuple[str, str]:
+        if counts_rows:
+            return f"匹配记录数 {count}", f"{count} matching records"
+        return f"聚合计数 {count}", f"Aggregate count {count}"
+
+    @staticmethod
     def _summarize_tool_outcome(payload: Mapping[str, Any], *, zh: bool) -> str:
         from tools.app_logging import redact_text
         ok = bool(payload.get("ok", True))
@@ -1520,6 +1592,9 @@ class DataCenterAgentPanel(QWidget):
         preview = payload.get("result_preview") if "result_preview" in payload else payload.get("data")
         if ok:
             if isinstance(preview, Mapping):
+                count = preview.get("count_value")
+                if type(count) is int and count >= 0:
+                    return DataCenterAgentPanel._count_labels(count, preview.get("count_kind") == "rows")[0 if zh else 1]
                 if "row_count" in preview:
                     return f"返回 {preview.get('row_count')} 行" if zh else f"{preview.get('row_count')} rows"
                 if isinstance(preview.get("rows"), list):
@@ -1537,13 +1612,15 @@ class DataCenterAgentPanel(QWidget):
         if not reason:
             reason = str(payload.get("message") or payload.get("error") or "").strip()
         tag = f"[{code}]" if code else ""
-        head = ("失败" if zh else "failed") + (f" {tag}" if tag else "")
+        stage = DataCenterAgentPanel._failure_labels(payload)[0 if zh else 1]
+        head = f"{'失败' if zh else 'failed'} · {stage}" + (f" {tag}" if tag else "")
         if reason:
             return f"{head}: {_bounded_label(redact_text(reason), 120)}"
         return head
 
     def _handle_tool_event(self, event_type: str, payload: Mapping[str, Any]) -> None:
         name = _bounded_label(payload.get("name") or self._copy("工具", "tool"), 100)
+        data_query = name in {"query_readonly", "redis_read", "mongo_read"}
         call_id = str(payload.get("call_id") or payload.get("id") or "")
         timing_key = call_id or f"anon:{name}:{self._tool_step_seq}"
         now = time.monotonic()
@@ -1569,6 +1646,7 @@ class DataCenterAgentPanel(QWidget):
                         self._summarize_tool_args(payload),
                     )
         elapsed_s: float | None = None
+        hide_failure_row = False
         if event_type == "tool_result":
             entry = self._tool_timings.pop(timing_key, None)
             if entry is not None:
@@ -1588,6 +1666,24 @@ class DataCenterAgentPanel(QWidget):
             time_part = f" · {elapsed_ms}ms" if elapsed_ms > 0 else ""
             timeline_line = f"[{step_no}] {tool_name}{arg_part} → {outcome_text}{time_part}"
             self._append_channel("evidence", timeline_line + "\n", self.evidence_view)
+            code = str(payload.get("code") or "UNKNOWN")
+            if (data_query or name in {"search_objects", "describe_object"}) and payload.get("ok") is False:
+                if self._first_query_failure is None and code not in {
+                    "CANCELLED", "STALE_GENERATION", "STALE_RESULT", "REPEATED_QUERY_BLOCKED",
+                } and not payload.get("reused"):
+                    stage_zh, stage_en = self._failure_labels(payload)
+                    title_zh, title_en = (
+                        ("只读查询失败", "Read-only query failed") if data_query else
+                        ("元数据读取失败", "Metadata read failed")
+                    )
+                    self._first_query_failure = (
+                        f"{title_zh} · {stage_zh} · {code}",
+                        f"{title_en} · {stage_en} · {code}",
+                        outcome_text,
+                    )
+                    self._show_query_failure()
+                else:
+                    hide_failure_row = code == "REPEATED_QUERY_BLOCKED"
         state = ("ok" if payload.get("ok", True) else "failed") if event_type == "tool_result" else "running"
         row = self._tool_rows.get(call_id) if call_id else None
         if row is None:
@@ -1596,6 +1692,8 @@ class DataCenterAgentPanel(QWidget):
                 self._tool_rows[call_id] = row
         else:
             row.set_state(state, seconds=elapsed_s)
+        if hide_failure_row:
+            row.hide()
         self._sync_compact_rail()
         self.chat.note_activity()
         if event_type == "tool_call":
@@ -1612,14 +1710,19 @@ class DataCenterAgentPanel(QWidget):
         ids = [query_id]
         if isinstance(query_ids, (list, tuple)):
             ids.extend(query_ids)
-        for item in ids:
-            self._remember_id(self._query_ids, item)
+        if data_query and payload.get("ok") is True:
+            for item in ids:
+                self._remember_id(self._query_ids, item)
         ids = [evidence_id]
         if isinstance(evidence_ids, (list, tuple)):
             ids.extend(evidence_ids)
         for item in ids:
             self._remember_id(self._evidence_ids, item)
         preview = payload.get("result_preview") if "result_preview" in payload else payload.get("data")
+        if data_query and payload.get("ok") is True and query_id and isinstance(preview, Mapping):
+            count = preview.get("count_value")
+            if type(count) is int and count >= 0:
+                self._count_results[str(query_id)] = (count, preview.get("count_kind") == "rows")
         if preview is not None:
             self._append_channel("result", self._safe_preview(preview) + "\n", self.result_preview_view)
         self._refresh_query_label()
@@ -1735,6 +1838,8 @@ class DataCenterAgentPanel(QWidget):
         }
         self._query_ids.clear()
         self._evidence_ids.clear()
+        self._first_query_failure = None
+        self._count_results.clear()
         for view in (
             self.reasoning_view,
             self.answer_view,

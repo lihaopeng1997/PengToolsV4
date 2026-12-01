@@ -6,7 +6,8 @@ import json
 import re
 import uuid
 
-from tools.agent_core.contracts import AgentTurn, RunContext, ToolCall, ToolResult
+from tools.agent_core.contracts import RunContext, ToolCall, ToolResult
+from tools.agent_core.model_adapter import MalformedToolCallError
 from tools.agent_core.runner import AgentRunner
 from tools.agent_core.budget import BudgetLimits
 from tools.agent_core.auto_context import AutoCompactingContextPlanner
@@ -16,6 +17,7 @@ from tools.agent_core.text_protocol import (
     parse_qwen_tool_calls,
     prepare_text_tool_calls,
     resolve_tool_alias,
+    text_tool_argument_error,
     visible_model_text,
 )
 from tools.data_center.host_model_adapter import AgentModelHostAdapter
@@ -357,14 +359,18 @@ class TextCalls:
             except (ValueError, TypeError):
                 pass
         if calls and not failure and len(calls) <= 8:
+            error = text_tool_argument_error(calls, self.adapter)
+            if error is not None:
+                raise MalformedToolCallError(error, finish_reason=turn.finish_reason or None,
+                                             stage='finalize', usage=turn.usage)
             try:
                 normalized = tuple(ToolCall(uuid.uuid4().hex, c['name'], c.get('arguments', {})) for c in calls)
-                return AgentTurn(
+                finished = turn.response_complete is not False and turn.finish_reason not in {'length', 'max_tokens', 'content_filter'}
+                return replace(
+                    turn,
                     text=visible_model_text(text),
                     tool_calls=normalized,
-                    finish_reason='tool_calls',
-                    usage=getattr(turn, 'usage', None) or {},
-                    model_id=str(getattr(turn, 'model_id', '') or ''),
+                    finish_reason='tool_calls' if finished else turn.finish_reason,
                 )
             except (TypeError, KeyError):
                 pass

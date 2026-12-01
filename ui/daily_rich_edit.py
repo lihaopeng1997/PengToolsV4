@@ -6,10 +6,11 @@ from __future__ import annotations
 import os
 
 from PyQt6.QtCore import QMimeData, QPoint, QRect, QSize, QUrl, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QImage, QKeySequence, QPainter, QPen, QPixmap, QTextCursor, QTextImageFormat
+from PyQt6.QtGui import QColor, QImage, QKeySequence, QPainter, QPen, QPixmap, QTextCharFormat, QTextCursor, QTextImageFormat
 from PyQt6.QtWidgets import QApplication, QDialog, QFrame, QLabel, QMenu, QScrollArea, QTextEdit, QVBoxLayout
 
 from tools.daily_reports import (
+    REPORT_LINE_NUMBER,
     absolute_asset_path,
     save_image_bytes,
     save_image_file,
@@ -99,6 +100,60 @@ class DailyRichEdit(QTextEdit):
 
     def set_report_date(self, date_key: str):
         self._date_key = str(date_key or '')[:10]
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        enter = key in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+        cursor = self.textCursor()
+        if (not self.isReadOnly() and not cursor.hasSelection()
+                and (enter or key == Qt.Key.Key_Backspace)
+                and not (event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier)):
+            block = cursor.block()
+            text = block.text()
+            match = REPORT_LINE_NUMBER.match(text)
+            if match:
+                prefix_units = len(match[0].encode('utf-16-le')) // 2
+                if not text[match.end():].strip():
+                    cursor.setPosition(block.position())
+                    cursor.setPosition(block.position() + prefix_units, QTextCursor.MoveMode.KeepAnchor)
+                    cursor.removeSelectedText()
+                    self.setTextCursor(cursor)
+                    return
+                if enter and cursor.positionInBlock() >= prefix_units:
+                    cursor.beginEditBlock()
+                    cursor.insertBlock()
+                    cursor.insertText(f'{int(match[1]) + 1}. ')
+                    cursor.endEditBlock()
+                    self.setTextCursor(cursor)
+                    return
+        super().keyPressEvent(event)
+
+    def renumber_paragraphs(self):
+        if self.isReadOnly():
+            return
+        cursor = QTextCursor(self.document())
+        cursor.beginEditBlock()
+        block = self.document().firstBlock()
+        number = 0
+        while block.isValid():
+            text = block.text()
+            body = text.lstrip().lstrip('-•*· ')
+            match = REPORT_LINE_NUMBER.match(body)
+            prefix = text[:len(text) - len(body) + (match.end() if match else 0)]
+            has_text = bool(text[len(prefix):].replace('\ufffc', '').strip())
+            if has_text:
+                number += 1
+            replacement = f'{number}. ' if has_text else ''
+            if replacement != prefix:
+                cursor.setPosition(block.position())
+                char_format = cursor.charFormat()
+                if char_format.isImageFormat():
+                    char_format = QTextCharFormat()
+                cursor.setPosition(block.position() + len(prefix.encode('utf-16-le')) // 2,
+                                   QTextCursor.MoveMode.KeepAnchor)
+                cursor.insertText(replacement, char_format)
+            block = block.next()
+        cursor.endEditBlock()
 
     def set_plain_or_html(self, plain: str = '', html_text: str = ''):
         """优先 HTML；无则纯文本。加载时把相对路径图转成绝对 file URL。"""

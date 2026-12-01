@@ -14,25 +14,27 @@ import json
 import re
 from typing import Any, Collection
 
+from .contracts import stable_json
+from .streaming import DEFAULT_MAX_TOOL_ARGUMENT_BYTES, ToolArgumentsError
 
-_TOOL_CALL_BLOCK = re.compile(r"<(?:tool_call|function_call)>\s*(.*?)\s*</(?:tool_call|function_call)>", re.I | re.S)
+
+_TOOL_CALL_BLOCK = re.compile(r"<(?P<wrapper>tool_call|function_call)>\s*(?P<payload>.*?)\s*</(?P=wrapper)>", re.I | re.S)
 _FUNCTION_BLOCK = re.compile(
-    r"<(?:function|invoke)(?:=|\s+name=)\s*[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?\s*>\s*(.*?)\s*</(?:function|invoke)>",
+    r"<(?P<tag>function|invoke)(?:=|\s+name=)\s*(?P<quote>[\"']?)(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?P=quote)\s*>"
+    r"\s*(?P<body>.*?)\s*</(?P=tag)>",
     re.I | re.S,
 )
 _PARAM_BLOCK = re.compile(
-    r"<parameter(?:=|\s+name=)\s*[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?\s*>\s*(.*?)\s*</parameter>",
+    r"<parameter(?:=|\s+name=)\s*(?P<quote>[\"']?)(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?P=quote)\s*>"
+    r"\s*(?P<value>.*?)\s*</parameter>",
     re.I | re.S,
 )
-_FUNCTION_OPEN = re.compile(
-    r"<(?:function|invoke)(?:=|\s+name=)\s*[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?\s*>",
-    re.I,
-)
-_PARAM_OPEN = re.compile(
-    r"<parameter(?:=|\s+name=)\s*[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?\s*>",
-    re.I,
-)
-_TRAILING_CLOSE = re.compile(r"\s*</(?:parameter|function|invoke|tool_call|function_call)>\s*$", re.I)
+_TEXT_CALL_BLOCK = re.compile(f"{_TOOL_CALL_BLOCK.pattern}|{_FUNCTION_BLOCK.pattern}", re.I | re.S)
+_TOOL_MARKER = re.compile(r"</?(?:tool_call|function_call)\b|<(?:function|invoke)(?=[=\s])", re.I)
+_STREAM_TAG_PREFIXES = ("<tool_call", "</tool_call", "<function_call", "</function_call",
+                        "<function=", "<invoke=", "<parameter")
+_PARAM_MARKER = re.compile(r"</?parameter\b", re.I)
+_JSON_TOOL_ENVELOPE = re.compile(r'^\{\s*"(?:tool_calls|final_answer)"\s*:')
 
 TEXT_PROTOCOL_INSTRUCTION = (
     "需要查数据或调用工具时，输出完整标记，应用会执行并把结果发回。"
@@ -105,7 +107,6 @@ def coerce_tool_value(raw: str) -> Any:
     """Keep plain text as text. Parse JSON objects, arrays, numbers and booleans."""
 
     text = str(raw or "").strip()
-    text = _TRAILING_CLOSE.sub("", text).strip()
     if not text:
         return ""
     if not _looks_like_json_literal(text):
@@ -119,26 +120,6 @@ def coerce_tool_value(raw: str) -> Any:
     if value is None:
         return ""
     return value
-
-
-def _arguments_from_body(body: str) -> dict[str, Any]:
-    closed = list(_PARAM_BLOCK.finditer(body))
-    if closed:
-        arguments: dict[str, Any] = {}
-        for match in closed:
-            arguments[match.group(1)] = coerce_tool_value(match.group(2))
-        tail = body[closed[-1].end():]
-        loose = _PARAM_OPEN.search(tail)
-        if loose is not None:
-            arguments[loose.group(1)] = coerce_tool_value(tail[loose.end():])
-        return arguments
-    opens = list(_PARAM_OPEN.finditer(body))
-    arguments = {}
-    for index, match in enumerate(opens):
-        start = match.end()
-        end = opens[index + 1].start() if index + 1 < len(opens) else len(body)
-        arguments[match.group(1)] = coerce_tool_value(body[start:end])
-    return arguments
 
 
 def _strip_embedded_fence(text: str) -> str:
@@ -165,7 +146,7 @@ def _coerce_arguments(raw: Any) -> Any:
         if text[:1] not in "{[":
             return _INVALID
         try:
-            value = json.loads(text, strict=False)
+            value = json.loads(text)
         except json.JSONDecodeError:
             return _INVALID
         if isinstance(value, dict):
@@ -214,25 +195,12 @@ def _calls_from_json_payload(body: str) -> Any:
     stripped = _strip_embedded_fence(body)
     if not stripped:
         return None
-    candidate = stripped
-    if candidate[0] not in "{[":
+    if stripped[0] not in "{[":
         return None
-    if candidate[0] == "{":
-        blob = _balanced_json_object(candidate, 0)
-        if not blob:
-            return _INVALID
-        trailing = candidate[len(blob):].strip()
-        if trailing and trailing != "```":
-            return _INVALID
-        try:
-            value = json.loads(blob, strict=False)
-        except json.JSONDecodeError:
-            return _INVALID
-    else:
-        try:
-            value = json.loads(candidate, strict=False)
-        except json.JSONDecodeError:
-            return _INVALID
+    try:
+        value = json.loads(stripped)
+    except json.JSONDecodeError:
+        return _INVALID
     if isinstance(value, dict) and isinstance(value.get("tool_calls"), list) and "name" not in value and "tool" not in value:
         items = value.get("tool_calls")
         if not items:
@@ -253,10 +221,8 @@ def _calls_from_json_payload(body: str) -> Any:
 
 
 def _arguments_from_function_body(body: str) -> dict[str, Any] | None:
-    """Parameter tags, a JSON object, or None when a JSON body is unusable."""
+    """Accept only a complete sequence of parameter tags or a JSON object."""
 
-    if "<parameter=" in str(body or "").lower() or "<parameter " in str(body or "").lower():
-        return _arguments_from_body(body)
     stripped = _strip_embedded_fence(body)
     if not stripped:
         return {}
@@ -265,55 +231,58 @@ def _arguments_from_function_body(body: str) -> dict[str, Any] | None:
         if coerced is _INVALID:
             return None
         return coerced
-    return _arguments_from_body(body)
+    arguments: dict[str, Any] = {}
+    end = 0
+    for match in _PARAM_BLOCK.finditer(stripped):
+        name, value = match.group('name', 'value')
+        if stripped[end:match.start()].strip() or name in arguments or _PARAM_MARKER.search(value):
+            return None
+        arguments[name] = coerce_tool_value(value)
+        end = match.end()
+    return arguments if end and not stripped[end:].strip() else None
 
 
-def _calls_from_fragment(fragment: str) -> list[dict[str, Any]] | None:
-    """Parse function tags. None means this fragment has no usable function tag."""
+def _has_tool_marker(text: str) -> bool:
+    return _TOOL_MARKER.search(text) is not None
 
-    lowered = fragment.lower()
-    if "<function=" not in lowered and "<function " not in lowered and "<invoke " not in lowered:
-        return None
+
+def _parse_call_blocks(raw: str, pattern: re.Pattern[str], *, allow_prose: bool) -> list[dict[str, Any]]:
     calls: list[dict[str, Any]] = []
-    closed = list(_FUNCTION_BLOCK.finditer(fragment))
-    if closed:
-        for match in closed:
-            arguments = _arguments_from_function_body(match.group(2))
+    end = 0
+    for block in pattern.finditer(raw):
+        gap = raw[end:block.start()]
+        if _has_tool_marker(gap) or (not allow_prose and gap.strip()):
+            return []
+        fields = block.groupdict()
+        if fields.get("wrapper"):
+            body = fields["payload"]
+            parsed = _calls_from_json_payload(body)
+            if parsed is None:
+                parsed = _parse_call_blocks(body, _FUNCTION_BLOCK, allow_prose=False)
+            if parsed is _INVALID or not parsed:
+                return []
+            calls.extend(parsed)
+        else:
+            arguments = _arguments_from_function_body(fields["body"])
             if arguments is None:
-                return None
-            calls.append({
-                "name": match.group(1),
-                "arguments": arguments,
-            })
-        tail = fragment[closed[-1].end():]
-        if "<function=" not in tail.lower():
-            return calls
-        fragment = tail
-    opened = _FUNCTION_OPEN.search(fragment)
-    if opened is None:
-        return calls or None
-    body = fragment[opened.end():]
-    body = re.split(r"</function>", body, maxsplit=1, flags=re.I)[0]
-    arguments = _arguments_from_function_body(body)
-    if arguments is None:
-        return None
-    calls.append({
-        "name": opened.group(1),
-        "arguments": arguments,
-    })
+                return []
+            calls.append({"name": fields["name"], "arguments": arguments})
+        end = block.end()
+    tail = raw[end:]
+    if _has_tool_marker(tail) or (not allow_prose and tail.strip()):
+        return []
+    # Once a complete call was seen, an adjacent unfinished wrapper belongs
+    # to that batch. A standalone fragment in ordinary prose stays literal.
+    suffix = tail.strip().lower()
+    if calls and suffix.startswith(("<tool_", "<function_")) and any(
+        name.startswith(suffix) for name in ("<tool_call>", "<function_call>")
+    ):
+        return []
     return calls
 
 
-def _calls_from_tool_block(body: str) -> list[dict[str, Any]] | None:
-    """Calls inside one ``<tool_call>`` body. None means the body is unusable."""
-
-    lowered_body = str(body or "").lower()
-    if "<function=" in lowered_body or "<function " in lowered_body or "<invoke " in lowered_body:
-        return _calls_from_fragment(body)
-    payload = _calls_from_json_payload(body)
-    if payload is None or payload is _INVALID or not payload:
-        return None
-    return payload
+def has_text_tool_syntax(text: str) -> bool:
+    return _has_tool_marker(text) or bool(_JSON_TOOL_ENVELOPE.match(_strip_embedded_fence(text)))
 
 
 def parse_qwen_tool_calls(text: str) -> list[dict[str, Any]] | None:
@@ -325,39 +294,9 @@ def parse_qwen_tool_calls(text: str) -> list[dict[str, Any]] | None:
     """
 
     raw = str(text or "")
-    lowered = raw.lower()
-    if (
-        "<tool_call" not in lowered
-        and "<function_call" not in lowered
-        and "<function=" not in lowered
-        and "<function " not in lowered
-        and "<invoke " not in lowered
-    ):
+    if not _has_tool_marker(raw):
         return None
-    calls: list[dict[str, Any]] = []
-    blocks = list(_TOOL_CALL_BLOCK.finditer(raw))
-    if blocks:
-        for block in blocks:
-            parsed = _calls_from_tool_block(block.group(1))
-            if not parsed:
-                return []
-            calls.extend(parsed)
-        tail = raw[blocks[-1].end():]
-        if "<tool_call" in tail.lower() or "<function=" in tail.lower():
-            extra = _calls_from_tool_block(re.sub(r"^.*?<tool_call>\s*", "", tail, count=1, flags=re.I | re.S))
-            if not extra:
-                return []
-            calls.extend(extra)
-        return calls
-    fragment = raw
-    start = lowered.find("<tool_call")
-    if start >= 0:
-        fragment = raw[start:]
-        fragment = re.sub(r"^<tool_call>\s*", "", fragment, count=1, flags=re.I)
-    parsed = _calls_from_tool_block(fragment)
-    if not parsed:
-        return []
-    return parsed
+    return _parse_call_blocks(raw, _TEXT_CALL_BLOCK, allow_prose=True)
 
 
 def resolve_tool_alias(name: str, allowed: Collection[str]) -> str:
@@ -384,7 +323,24 @@ def prepare_text_tool_calls(
     A rejected alias is never rewritten onto a tool outside ``allowed``.
     """
 
-    parsed = parse_qwen_tool_calls(text)
+    stripped = _strip_embedded_fence(text)
+    if _JSON_TOOL_ENVELOPE.match(stripped):
+        try:
+            envelope = json.loads(stripped)
+        except (ValueError, TypeError):
+            return None, "parse_failed"
+        if not isinstance(envelope, dict) or set(envelope) - {"tool_calls", "final_answer"}:
+            return None, "parse_failed"
+        parsed = envelope.get("tool_calls", [])
+        if not isinstance(parsed, list) or any(
+            not isinstance(item, dict) or not isinstance(item.get("name"), str)
+            or not isinstance(item.get("arguments"), dict) for item in parsed
+        ):
+            return None, "parse_failed"
+        if not parsed:
+            return None, None
+    else:
+        parsed = parse_qwen_tool_calls(text)
     if parsed is None:
         return None, None
     if not parsed:
@@ -401,6 +357,24 @@ def prepare_text_tool_calls(
     return prepared, None
 
 
+def text_tool_argument_error(calls: list[dict[str, Any]], adapter: Any) -> ToolArgumentsError | None:
+    """Check each complete text call before releasing any call in its batch."""
+    limit = getattr(adapter, "max_tool_argument_bytes", DEFAULT_MAX_TOOL_ARGUMENT_BYTES)
+    if type(limit) is not int or limit <= 0:
+        limit = DEFAULT_MAX_TOOL_ARGUMENT_BYTES
+    for call in calls:
+        try:
+            size = len(stable_json(call["arguments"]).encode("utf-8"))
+        except UnicodeEncodeError:
+            return ToolArgumentsError("text tool arguments are not valid UTF-8", tool_name=call["name"])
+        if size > limit:
+            return ToolArgumentsError(
+                "text tool arguments exceed the configured byte limit",
+                tool_name=call["name"], argument_bytes=size, reason="tool_argument_bytes",
+            )
+    return None
+
+
 def strip_tool_markup(text: str) -> str:
     """Remove tool-call markup and leave the surrounding prose."""
 
@@ -408,8 +382,10 @@ def strip_tool_markup(text: str) -> str:
     without = _TOOL_CALL_BLOCK.sub("", raw)
     without = _FUNCTION_BLOCK.sub("", without)
     without = re.sub(r"```(?:json|JSON)?\s*```", "", without)
-    without = re.sub(r"<tool_call\b[^>]*>[\s\S]*\Z", "", without, flags=re.I)
-    without = re.sub(r"<function=[^>]*>[\s\S]*\Z", "", without, flags=re.I)
+    without = re.sub(r"</(?:tool_call|function_call)\s*>", "", without, flags=re.I)
+    marker = _TOOL_MARKER.search(without)
+    if marker:
+        without = without[:marker.start()]
     lines = [line.rstrip() for line in without.splitlines()]
     compacted: list[str] = []
     blank = False
@@ -434,8 +410,7 @@ def visible_model_text(text: str, *, streaming: bool = False) -> str:
         tag_start = raw.rfind("<")
         if tag_start >= 0:
             tail = raw[tag_start:].lower()
-            markers = ("<tool_call", "</tool_call", "<function", "</function", "<parameter", "</parameter")
-            if ">" not in tail and any(marker.startswith(tail) or tail.startswith(marker) for marker in markers):
+            if ">" not in tail and any(tag.startswith(tail) for tag in _STREAM_TAG_PREFIXES):
                 raw = raw[:tag_start]
         json_start = raw.rfind("{")
         if json_start >= 0:
@@ -443,7 +418,6 @@ def visible_model_text(text: str, *, streaming: bool = False) -> str:
             if any(marker.startswith(tail) for marker in ('{"tool_calls":', '{"final_answer":')):
                 raw = raw[:json_start]
     cleaned = strip_tool_markup(raw)
-    cleaned = re.sub(r'</?(?:parameter|function|tool_call)\b[^>]*>', '', cleaned, flags=re.I)
     pieces: list[str] = []
     index = 0
     while True:
@@ -606,36 +580,17 @@ class UnifiedTextProtocolAdapter:
         prepared, failure = prepare_text_tool_calls(text, self._allowed)
         if prepared is None and not failure:
             stripped = _strip_embedded_fence(text.strip())
-            if stripped.startswith("{") and stripped.endswith("}"):
-                try:
-                    envelope = json.loads(stripped)
-                except (ValueError, TypeError):
-                    envelope = None
-                if isinstance(envelope, dict) and not (set(envelope) - {"tool_calls", "final_answer"}):
-                    calls = envelope.get("tool_calls")
-                    if calls == [] and isinstance(envelope.get("final_answer"), str):
-                        return AgentTurn(
-                            text=envelope["final_answer"],
-                            finish_reason=getattr(turn, "finish_reason", "stop") or "stop",
-                            usage=getattr(turn, "usage", None) or {},
-                            model_id=str(getattr(turn, "model_id", "") or ""),
-                        )
-                    if isinstance(calls, list) and calls and all(
-                        isinstance(c, dict)
-                        and isinstance(c.get("name"), str)
-                        and isinstance(c.get("arguments"), dict)
-                        for c in calls
-                    ):
-                        resolved = []
-                        for item in calls:
-                            name = resolve_tool_alias(str(item.get("name") or ""), self._allowed)
-                            if not name:
-                                failure = "tool_rejected"
-                                resolved = []
-                                break
-                            resolved.append({"name": name, "arguments": dict(item.get("arguments") or {})})
-                        if not failure:
-                            prepared = resolved
+            if _JSON_TOOL_ENVELOPE.match(stripped):
+                envelope = json.loads(stripped)  # Validated by prepare_text_tool_calls.
+                answer = envelope.get("final_answer")
+                if isinstance(answer, str):
+                    return AgentTurn(
+                        text=answer,
+                        finish_reason=getattr(turn, "finish_reason", "stop") or "stop",
+                        usage=getattr(turn, "usage", None) or {},
+                        model_id=str(getattr(turn, "model_id", "") or ""),
+                        response_complete=getattr(turn, "response_complete", None),
+                    )
 
         if prepared is None and not failure and callable(self._fallback_recovery):
             extra = self._fallback_recovery(text)
@@ -648,7 +603,25 @@ class UnifiedTextProtocolAdapter:
         if failure or (prepared is not None and len(prepared) > 8):
             return turn
         if not prepared:
+            if raw_text and on_delta is not None and getattr(turn, "response_complete", None) is not False:
+                final = visible_model_text(text)
+                if final.startswith(visible_text) and len(final) > len(visible_text):
+                    on_delta(ModelDelta(kind="text_delta", text=final[len(visible_text):]))
             return turn
+        reason = getattr(turn, "finish_reason", None)
+        error = text_tool_argument_error(prepared, self._inner)
+        if error is None and (
+            getattr(turn, "response_complete", None) is False or reason in {"length", "max_tokens", "content_filter"}
+        ):
+            failure_kind = "invalid_arguments" if reason in {"length", "max_tokens"} else "missing_terminal"
+            error = ToolArgumentsError("text tool response is incomplete", reason=failure_kind)
+        if error is not None:
+            from .model_adapter import MalformedToolCallError
+
+            raise MalformedToolCallError(
+                error,
+                finish_reason=reason or None, stage="finalize", usage=getattr(turn, "usage", None),
+            )
         return AgentTurn(
             text=visible_model_text(text),
             tool_calls=tuple(
@@ -658,4 +631,5 @@ class UnifiedTextProtocolAdapter:
             finish_reason="tool_calls",
             usage=getattr(turn, "usage", None) or {},
             model_id=str(getattr(turn, "model_id", "") or ""),
+            response_complete=getattr(turn, "response_complete", None),
         )

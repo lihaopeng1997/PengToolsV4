@@ -62,6 +62,16 @@ class ModelProtocolError(ModelAdapterError):
 class MalformedToolCallError(ModelProtocolError):
     """A streamed tool call had truncated or invalid JSON arguments."""
 
+    def __init__(self, error: ToolArgumentsError | str, *, finish_reason: str | None = None,
+                 stage: str = "unknown", usage: Mapping[str, Any] | None = None):
+        super().__init__(str(error))
+        self.finish_reason = finish_reason
+        self.tool_name = getattr(error, "tool_name", "")
+        self.argument_bytes = getattr(error, "argument_bytes", None)
+        self.reason = getattr(error, "reason", "invalid_arguments")
+        self.stage = stage
+        self.usage = usage or {}
+
 
 class ModelTransportError(ModelAdapterError):
     """A network/transport failure, retaining only a safe status code."""
@@ -1285,6 +1295,10 @@ class ModelAdapter:
                 if not parser.done:
                     on_delta(ModelDelta(kind="turn_done"))
                 return self._build_turn(parser, text_parts, request, response_complete=True)
+            except ToolArgumentsError as exc:
+                raise MalformedToolCallError(
+                    exc, finish_reason=parser.finish_reason, stage="stream", usage=parser.usage,
+                ) from exc
             finally:
                 parser._clear_private_reasoning_content()
 
@@ -1294,6 +1308,7 @@ class ModelAdapter:
         response_complete = False
         started = False
         eof = False
+        stage = "stream"
         pump = _IteratorPump(source)
         pump.start()
         try:
@@ -1379,6 +1394,7 @@ class ModelAdapter:
                 if done:
                     break
 
+            stage = "finalize"
             if not done:
                 for event in parser.finish():
                     if _is_cancelled(cancellation):
@@ -1423,6 +1439,10 @@ class ModelAdapter:
             if not done:
                 on_delta(ModelDelta(kind="turn_done"))
             return self._build_turn(parser, text_parts, request, response_complete=response_complete)
+        except ToolArgumentsError as exc:
+            raise MalformedToolCallError(
+                exc, finish_reason=parser.finish_reason, stage=stage, usage=parser.usage,
+            ) from exc
         finally:
             log_agent_event('model_stream_end', run_id=request.context.run_id,
                             chunks=chunk_count, received_bytes=received_bytes,
@@ -1439,6 +1459,20 @@ class ModelAdapter:
         *,
         response_complete: bool,
     ) -> AgentTurn:
+        finish_reason = parser.finish_reason
+        terminal_frame = response_complete
+        response_complete = (
+            (terminal_frame or finish_reason in {"stop", "tool_calls", "function_call"})
+            and finish_reason not in {"length", "max_tokens", "content_filter"}
+        )
+        incomplete_reason = "invalid_arguments" if finish_reason in {"length", "max_tokens"} else "missing_terminal"
+
+        def malformed(message: str, **metadata: Any) -> MalformedToolCallError:
+            return MalformedToolCallError(
+                ToolArgumentsError(message, **metadata),
+                finish_reason=finish_reason, stage="finalize", usage=parser.usage,
+            )
+
         try:
             raw_calls = parser.finalize_tool_calls()
             calls = tuple(
@@ -1446,7 +1480,9 @@ class ModelAdapter:
                 for item in raw_calls
             )
         except ToolArgumentsError as exc:
-            raise MalformedToolCallError(str(exc)) from exc
+            raise MalformedToolCallError(
+                exc, finish_reason=parser.finish_reason, stage="finalize", usage=parser.usage,
+            ) from exc
         except (StreamingError, ValueError) as exc:
             raise ModelProtocolError(str(exc)) from exc
         if calls and self.effective_capability is not AgentModelCapability.NATIVE_TOOLS:
@@ -1454,9 +1490,10 @@ class ModelAdapter:
             # into a native-frame executable call. Strict mode only executes
             # a separately enabled, complete JSON text envelope below.
             raise ModelProtocolError("tool calls require native_tools capability")
-        if calls and self._provider() == "deepseek":
-            if not response_complete:
-                raise ModelProtocolError("DeepSeek tool response did not reach a complete terminal frame")
+        if calls and (not response_complete or (self._provider() == "deepseek" and not terminal_frame)):
+            raise malformed("tool response did not reach a complete terminal frame",
+                            reason=incomplete_reason, tool_name=calls[0].name if len(calls) == 1 else "",
+                            argument_bytes=parser.tool_argument_bytes)
         text = "".join(text_parts)
         if self.strict_tool_envelope and self.effective_capability is AgentModelCapability.STRICT_JSON:
             if calls:
@@ -1464,39 +1501,57 @@ class ModelAdapter:
             try:
                 envelope = json.loads(text)
             except (TypeError, ValueError) as exc:
-                raise ModelProtocolError("strict JSON tool envelope is invalid") from exc
+                raise malformed("strict JSON tool envelope is invalid") from exc
             if not isinstance(envelope, Mapping) or set(envelope) - {"tool_calls", "final_answer"}:
-                raise ModelProtocolError("strict JSON tool envelope has unsupported fields")
+                raise malformed("strict JSON tool envelope has unsupported fields")
             raw_calls = envelope.get("tool_calls", [])
             if not isinstance(raw_calls, list):
-                raise ModelProtocolError("strict JSON tool_calls must be an array")
+                raise malformed("strict JSON tool_calls must be an array")
             parsed_calls: list[ToolCall] = []
             seen_ids: set[str] = set()
             for item in raw_calls:
                 if not isinstance(item, Mapping) or set(item) != {"id", "name", "arguments"}:
-                    raise ModelProtocolError("strict JSON tool call is invalid")
+                    raise malformed("strict JSON tool call is invalid")
                 call_id = str(item.get("id") or "").strip()
-                name = str(item.get("name") or "").strip()
+                name = item["name"].strip() if isinstance(item["name"], str) else ""
                 arguments = item.get("arguments")
-                if not call_id or not name or not isinstance(arguments, Mapping) or call_id in seen_ids:
-                    raise ModelProtocolError("strict JSON tool call is invalid")
+                argument_bytes = len(stable_json(arguments).encode("utf-8"))
+                if not name:
+                    raise malformed("strict JSON tool name is missing", argument_bytes=argument_bytes,
+                                    reason="missing_tool_name")
+                if argument_bytes > self.max_tool_argument_bytes:
+                    raise malformed("strict JSON tool arguments exceed the configured byte limit",
+                                    tool_name=name, argument_bytes=argument_bytes, reason="tool_argument_bytes")
+                if (not call_id or not isinstance(arguments, Mapping) or call_id in seen_ids
+                        or parser.finish_reason == "length"):
+                    raise malformed("strict JSON tool call is invalid or incomplete",
+                                    tool_name=name, argument_bytes=argument_bytes)
                 seen_ids.add(call_id)
                 parsed_calls.append(ToolCall(call_id=call_id, name=name, arguments=arguments))
+            if parsed_calls and not response_complete:
+                raise malformed("strict JSON tool response did not reach a complete terminal frame",
+                                reason=incomplete_reason, tool_name=parsed_calls[0].name if len(parsed_calls) == 1 else "")
             answer = envelope.get("final_answer", "")
             if not isinstance(answer, str):
-                raise ModelProtocolError("strict JSON final_answer must be text")
+                raise malformed("strict JSON final_answer must be text")
             if not parsed_calls and not answer.strip():
-                raise ModelProtocolError("strict JSON response has no final answer")
+                raise malformed("strict JSON response has no final answer")
             calls = tuple(parsed_calls)
             text = answer
+        elif not calls and request.tools and not response_complete:
+            from .text_protocol import has_text_tool_syntax
+
+            if has_text_tool_syntax(text):
+                raise malformed("text tool response did not reach a complete terminal frame", reason=incomplete_reason)
         configured_model = str(self.config.get("model") or "").strip()
         model_id = parser.model_id or configured_model or str(request.context.model_config_id or "")
         turn = AgentTurn(
             text=text,
             tool_calls=calls,
-            finish_reason=parser.finish_reason or ("tool_calls" if calls else "stop"),
+            finish_reason=finish_reason or (("tool_calls" if calls else "stop") if response_complete else ""),
             usage=parser.usage,
             model_id=model_id,
+            response_complete=response_complete,
         )
         self._continuation_key_for_turn(parser, request, turn)
         return turn
@@ -1613,7 +1668,10 @@ class ModelAdapter:
                 if isinstance(error, ModelAdapterError):
                     raise error
                 raise ModelTransportError("model transport failed", status_code=_status_code(error)) from error
-            except (SSEProtocolError, ToolArgumentsError, StreamingLimitError) as exc:
+            except MalformedToolCallError:
+                # The runner can repair this turn using the last accepted history.
+                raise
+            except (SSEProtocolError, StreamingLimitError) as exc:
                 if (
                     isinstance(exc, SSEProtocolError)
                     and not getattr(self, "_runtime_tools_fallback", False)
@@ -1632,8 +1690,6 @@ class ModelAdapter:
                 self.release_run(request.context)
                 if isinstance(exc, StreamingLimitError):
                     raise ModelLimitExceeded(str(exc)) from exc
-                if isinstance(exc, ToolArgumentsError):
-                    raise MalformedToolCallError(str(exc)) from exc
                 raise ModelProtocolError(str(exc)) from exc
             except Exception:
                 self.release_run(request.context)

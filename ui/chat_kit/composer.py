@@ -99,14 +99,27 @@ class ModelPillButton(QPushButton):
         self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         model_combo.hide()
         model_combo.installEventFilter(self)
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setSingleShot(True)
+        self._sync_timer.setInterval(0)
+        self._sync_timer.timeout.connect(self.sync)
         model_combo.currentIndexChanged.connect(lambda *_: self.sync())
         m = model_combo.model()
         if m is not None:
-            m.rowsInserted.connect(lambda *_: self.sync())
-            m.rowsRemoved.connect(lambda *_: self.sync())
-            m.modelReset.connect(lambda *_: self.sync())
-            m.dataChanged.connect(lambda *_: self.sync())
+            # QComboBox 在 blockSignals(True) 下插入/重置条目时，model 信号先于 currentIndex 更新触发，
+            # 延后到事件循环下一拍同步，确保拿到更新后的 currentText。
+            m.rowsInserted.connect(lambda *_: self._schedule_sync())
+            m.rowsRemoved.connect(lambda *_: self._schedule_sync())
+            m.modelReset.connect(lambda *_: self._schedule_sync())
+            m.dataChanged.connect(lambda *_: self._schedule_sync())
         self.clicked.connect(self._open_popup)
+        self.sync()
+
+    def _schedule_sync(self) -> None:
+        self._sync_timer.start()
+
+    def _select_index(self, idx: int) -> None:
+        self._combo.setCurrentIndex(idx)
         self.sync()
 
     def eventFilter(self, watched, event):  # noqa: N802
@@ -120,6 +133,9 @@ class ModelPillButton(QPushButton):
 
     def sync(self) -> None:
         raw = (self._combo.currentText() or '').strip()
+        if not raw and self._combo.count() > 0:
+            idx = self._combo.currentIndex()
+            raw = (self._combo.itemText(idx if idx >= 0 else 0) or '').strip()
         if not raw:
             label = (self._combo.placeholderText() or '选择模型').strip()
         else:
@@ -140,19 +156,20 @@ class ModelPillButton(QPushButton):
     def _open_popup(self) -> None:
         menu = QMenu(self)
         menu.setObjectName('chat-model-popup')
-        header = menu.addAction('Model')
+        zh = getattr(self.parent(), '_language', 'zh') == 'zh'
+        header = menu.addAction('选择模型' if zh else 'Model')
         header.setEnabled(False)
         count = self._combo.count()
         cur = self._combo.currentIndex()
         if count == 0:
-            empty_act = menu.addAction('暂无已启用模型（请前往设置添加）')
+            empty_act = menu.addAction('暂无已启用模型（请前往设置添加）' if zh else 'No enabled models (add in Settings)')
             empty_act.setEnabled(False)
         else:
             for idx in range(count):
                 text = self._combo.itemText(idx)
                 prefix = '✓  ' if idx == cur else '    '
                 act = menu.addAction(f'{prefix}{text}')
-                act.triggered.connect(lambda _checked=False, i=idx: self._combo.setCurrentIndex(i))
+                act.triggered.connect(lambda _checked=False, i=idx: self._select_index(i))
         if callable(self._extra_builder):
             self._extra_builder(menu)
         menu.ensurePolished()

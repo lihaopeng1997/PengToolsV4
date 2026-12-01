@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
 )
 
 from config import load_settings
+from tools import harness_project
 from tools.agent_store import (
     create_conversation,
     commit_conversation_result,
@@ -141,11 +142,12 @@ def _tool_step_target(name, arguments) -> str:
 class _StepGroup(QFrame):
     """一轮任务的执行过程：工具步骤 + 模型中间说明，默认折叠成一行摘要。"""
 
-    def __init__(self, *, live: bool = False, language: str = 'zh', parent=None):
+    def __init__(self, *, live: bool = False, language: str = 'zh', parent=None, skill_title: str = ''):
         super().__init__(parent)
         self.setObjectName('agent-steps-card')
         self._live = live
         self._zh = language == 'zh'
+        self._skill_title = skill_title
         self._steps = 0
         self._notes = 0
         layout = QVBoxLayout(self)
@@ -206,6 +208,9 @@ class _StepGroup(QFrame):
             text = f'正在执行 · 已 {self._steps} 步' if self._zh else f'Working · {self._steps} steps'
         else:
             text = f'执行了 {self._steps} 步' if self._zh else f'{self._steps} steps'
+        if self._skill_title:
+            skill = f'使用技能 · {self._skill_title}' if self._zh else f'Skill · {self._skill_title}'
+            text = f'{text} · {skill}' if self._steps else skill
         self.toggle.setText(text)
 
 
@@ -226,19 +231,17 @@ class _WorkbenchBridge(QObject):
         self._active_dialog = None
         self._progress = deque()
         self._progress_chars = 0
-        self._scope_allowed = False  # "allow all this session" for write approvals
         self.confirmRequested.connect(self._show_confirmation, Qt.ConnectionType.QueuedConnection)
 
-    def reset_scope(self):
-        with self._lock:
-            self._scope_allowed = False
-
     def confirm(self, task_id: str, title: str, content: str, cancellation) -> bool:
+        accepted, _ = self._request_confirmation(task_id, title, content, cancellation)
+        return accepted
+
+    def confirm_file(self, task_id: str, title: str, content: str, cancellation) -> tuple[bool, bool]:
+        return self._request_confirmation(task_id, title, content, cancellation, file_scope=True)
+
+    def _request_confirmation(self, task_id, title, content, cancellation, *, file_scope=False):
         """Worker side: wait without blocking the GUI event loop; cancellation always denies."""
-        if cancellation.is_cancelled():
-            return False
-        if self._scope_allowed:
-            return True
         request_id = uuid.uuid4().hex
         request = {
             'id': request_id,
@@ -248,16 +251,19 @@ class _WorkbenchBridge(QObject):
             'cancellation': cancellation,
             'event': threading.Event(),
             'accepted': False,
+            'file_scope': file_scope,
+            'allow_continued': False,
         }
         with self._lock:
             if self._owner._closing or cancellation.is_cancelled():
-                return False
+                return False, False
             self._pending[request_id] = request
         self.confirmRequested.emit(request)
         while not request['event'].wait(0.05):
             if cancellation.is_cancelled() or self._owner._closing:
                 self.resolve(request_id, False)
-        return bool(request['accepted'] and not cancellation.is_cancelled())
+        accepted = bool(request['accepted'] and not cancellation.is_cancelled())
+        return accepted, bool(accepted and request['allow_continued'])
 
     @pyqtSlot(object)
     def _show_confirmation(self, request: dict):
@@ -273,11 +279,9 @@ class _WorkbenchBridge(QObject):
             self._active_request_id = ''
             self.resolve(request_id, False)
             return
+        allow_continued = False
         try:
             from ui.confirm_dialog import confirm_action_scoped
-            if self._scope_allowed:
-                self.resolve(request_id, True)
-                return
             # A timer runs inside the modal event loop and closes the dialog if
             # stop/close invalidates the waiting request.
             watcher = QTimer(self)
@@ -286,16 +290,17 @@ class _WorkbenchBridge(QObject):
             watcher.start()
             self._close_cancelled_dialog(request_id)
             zh = self._owner.language == 'zh'
-            accepted, scope_all = confirm_action_scoped(
+            scope_text = ''
+            if request['file_scope']:
+                scope_text = '本次任务允许继续写入此文件' if zh else 'Allow this file for this task'
+            accepted, allow_continued = confirm_action_scoped(
                 self._owner,
                 request.get('title') or self._owner._title(),
                 request.get('content') or '',
                 confirm_text='确认并应用' if zh else 'Confirm and apply',
                 danger=True,
-                scope_text='本会话全部允许' if zh else 'Allow all this session',
+                scope_text=scope_text,
             )
-            if scope_all:
-                self._scope_allowed = True
             accepted = bool(accepted and not request['cancellation'].is_cancelled()
                             and self._owner._task_is_current(request.get('task_id')))
         except Exception:
@@ -307,7 +312,7 @@ class _WorkbenchBridge(QObject):
             self._active_dialog = None
             self._active_request = None
             self._active_request_id = ''
-        self.resolve(request_id, accepted)
+        self.resolve(request_id, accepted, request['file_scope'] and allow_continued)
 
     def _close_cancelled_dialog(self, request_id: str):
         request = self._active_request
@@ -337,7 +342,7 @@ class _WorkbenchBridge(QObject):
             if dialog is not None:
                 dialog.reject()
 
-    def resolve(self, request_id: str, accepted: bool):
+    def resolve(self, request_id: str, accepted: bool, allow_continued: bool = False):
         if not request_id:
             return
         with self._lock:
@@ -345,6 +350,7 @@ class _WorkbenchBridge(QObject):
             if request is None:
                 return
             request['accepted'] = bool(accepted)
+            request['allow_continued'] = bool(accepted and allow_continued)
             request['event'].set()
 
     def cancel_task(self, task_id: str):
@@ -402,7 +408,7 @@ class _WorkbenchWorker(QThread):
                  messages, tool_calls, plan_confirm, confirm_cb, progress_cb,
                  *, task_id, workspace_id, conversation_id, cancellation,
                  model_adapter=None, memory_binding=None, context_memory=None,
-                 image_attachments=None):
+                 image_attachments=None, confirm_file_cb=None, skill_snapshot=None):
         super().__init__()
         self.task_id = task_id
         self.workspace_id = workspace_id
@@ -414,12 +420,14 @@ class _WorkbenchWorker(QThread):
         self.tool_calls = tool_calls
         self.plan_confirm = plan_confirm
         self.confirm_cb = confirm_cb
+        self.confirm_file_cb = confirm_file_cb
         self.progress_cb = progress_cb
         self.cancellation = cancellation
         self.model_adapter = model_adapter
         self.memory_binding = memory_binding
         self.context_memory = context_memory
         self.image_attachments = list(image_attachments or [])
+        self.skill_snapshot = skill_snapshot
         self.failure_reason = ''
 
     def _capture_terminal_event(self, event):
@@ -450,6 +458,8 @@ class _WorkbenchWorker(QThread):
                 kwargs['cancel_cb'] = self.cancellation.is_cancelled
             if 'event_cb' in params:
                 kwargs['event_cb'] = self._capture_terminal_event
+            if self.confirm_file_cb is not None and 'confirm_file_cb' in params:
+                kwargs['confirm_file_cb'] = self.confirm_file_cb
             if self.model_adapter is not None and 'model_adapter' in params:
                 kwargs['model_adapter'] = self.model_adapter
             if self.memory_binding is not None and 'memory_binding' in params:
@@ -458,6 +468,8 @@ class _WorkbenchWorker(QThread):
                 kwargs['memory_cb'] = lambda value: setattr(self, 'context_memory', value)
             if self.image_attachments and 'image_attachments' in params:
                 kwargs['image_attachments'] = list(self.image_attachments)
+            if self.skill_snapshot is not None:
+                kwargs['skill_snapshot'] = self.skill_snapshot
             from tools.agent_diag import log_agent_event
             log_agent_event('wb_run_start', task=self.task_id[:8])
             final, msgs, tcs = run_agent_loop(**kwargs)
@@ -730,6 +742,13 @@ class AgentWorkbenchPanel(QWidget):
         self.attachment_bar.hide()
         composer_l.addWidget(self.attachment_bar)
 
+        self._selected_skill = None
+        self.skill_chip = QPushButton()
+        apply_button(self.skill_chip, 'secondary', compact=True)
+        self.skill_chip.clicked.connect(lambda: self._select_skill(None))
+        self.skill_chip.hide()
+        composer_l.addWidget(self.skill_chip, 0, Qt.AlignmentFlag.AlignLeft)
+
         self.context_budget_label = QLabel()
         self.context_budget_label.setObjectName('agent-context-budget-status')
         self.context_budget_label.setWordWrap(False)
@@ -767,6 +786,8 @@ class AgentWorkbenchPanel(QWidget):
         self.add_image_ref_action = attach_menu.addAction('添加图片分析 (PNG/JPG)…', self._pick_workspace_image_ref)
         attach_menu.addSeparator()
         self.clear_ref_action = attach_menu.addAction('清空附件', self._clear_attachments)
+        self.skill_menu = attach_menu.addMenu('使用技能' if self.language == 'zh' else 'Use skill')
+        self.skill_menu.aboutToShow.connect(self._reload_skill_menu)
         self.add_attachment_btn.setMenu(attach_menu)
 
         # 胶囊式模型选择器（点击向上弹出模型与执行方式菜单，选定模型直接展示在左下方）
@@ -918,6 +939,8 @@ class AgentWorkbenchPanel(QWidget):
     def set_language(self, language):
         self.language = language
         zh = language == 'zh'
+        self.skill_menu.setTitle('使用技能' if zh else 'Use skill')
+        self._select_skill(self._selected_skill)
         self.page_title.setText('Agent 工作台' if zh else 'Agent Workbench')
         self.page_subtitle.setText(
             '绑定项目目录，运行受控任务（只读写工作文件夹内文件）' if zh else
@@ -1249,7 +1272,6 @@ class AgentWorkbenchPanel(QWidget):
             self._update_exec_mode_tooltips()
         elif os.path.realpath(str(self._workspace_session.get('workspace_dir') or '')) != os.path.realpath(path):
             self._invalidate_active_task('workspace directory changed')
-            self._reset_approval_scope()
             self._clear_attachments()
         self._workspace_session['workspace_dir'] = path
         save_workspace(self._workspace_session)
@@ -1814,11 +1836,6 @@ class AgentWorkbenchPanel(QWidget):
                     return c
         return convs[0] if convs else None
 
-    def _reset_approval_scope(self):
-        """切换对话/工作区/绑定目录时重置「本会话全部允许」写入授权，防止跨上下文越权。"""
-        if self._bridge is not None:
-            self._bridge.reset_scope()
-
     def _sync_thread_title(self, ws: dict | None = None, conv: dict | None = None):
         """BUG-025: 同步顶部「工作区 / 对话」面包屑标题。"""
         if not hasattr(self, 'thread_title'):
@@ -1832,12 +1849,12 @@ class AgentWorkbenchPanel(QWidget):
             or ('新对话' if self.language == 'zh' else 'New chat')
         )
 
-    def _render_conversation(self, ws: dict, conv: dict | None):
+    def _render_conversation(self, ws: dict, conv: dict | None, *, live_skill: bool = False):
         """把某对话的消息渲染到中栏。"""
         key = (str((ws or {}).get('id') or ''), str((conv or {}).get('id') or ''))
         previous_key = getattr(self, '_rendered_conversation_key', None)
-        if previous_key is not None and key != previous_key:
-            self._reset_approval_scope()
+        if key != previous_key:
+            self._select_skill(None)
         previous_scroll = self.scroll.verticalScrollBar().value()
         follow_tail = key != previous_key or self._is_thread_at_bottom()
         self._rendered_conversation_key = key
@@ -1859,21 +1876,27 @@ class AgentWorkbenchPanel(QWidget):
             self.input.clear()
             return
         pending = []
+        pending_skill_title = ''
         call_states = {str(call.get('id') or ''): ('failed' if call.get('error') else 'ok')
                        for call in conv.get('tool_calls') or [] if isinstance(call, dict) and call.get('id')}
 
-        def flush_steps():
-            if not pending:
+        def flush_steps(*, live=False):
+            nonlocal pending_skill_title
+            if not pending and not pending_skill_title:
                 return
-            group = _StepGroup(language=self.language)
+            group = _StepGroup(live=live, language=self.language, skill_title=pending_skill_title)
             for kind, item in pending:
                 if kind == 'note':
                     group.add_note(item)
                 else:
                     group.add_step(*item)
-            group.finish()
+            if live:
+                self._live_step_group = group
+            else:
+                group.finish()
             self._insert_thread_widget(group)
             pending.clear()
+            pending_skill_title = ''
 
         for msg in conv.get('messages') or []:
             role = str(msg.get('role') or '')
@@ -1883,6 +1906,12 @@ class AgentWorkbenchPanel(QWidget):
                 flush_steps()
                 if content:
                     self._append_message('user', content, message=msg)
+                if msg.get('skill_id'):
+                    pending_skill_title = msg.get('skill_title') or msg['skill_id']
+                    version = str(msg.get('skill_version') or '')
+                    if version:
+                        label = '技能版本' if self.language == 'zh' else 'Skill version'
+                        pending.append(('note', f'{label} · {version[:12]}'))
             elif role == 'assistant' and calls:
                 # 调用工具前的中间说明只算过程，不当作回答展示
                 if content.strip():
@@ -1904,8 +1933,13 @@ class AgentWorkbenchPanel(QWidget):
                     self._append_message('assistant', empty_answer_text(reason, self.language),
                                          message=msg, status='failed')
                 else:
+                    if content.strip() == 'Agent 执行失败（MODEL_FAILED:MalformedToolCallError）。':
+                        content = ('工具参数未能解析，失败原因和步骤数未知。\n\n'
+                                   '技术详情：MODEL_FAILED:MalformedToolCallError') if self.language == 'zh' else (
+                                       'Tool arguments could not be parsed. Cause and step count are unknown.\n\n'
+                                       'Details: MODEL_FAILED:MalformedToolCallError')
                     self._append_message('assistant', content, message=msg)
-        flush_steps()
+        flush_steps(live=live_skill)
         self._rendering_conversation = False
         if follow_tail:
             self._scroll_to_bottom()
@@ -1983,7 +2017,6 @@ class AgentWorkbenchPanel(QWidget):
         current = self._workspace_session or {}
         if current.get('id') == ws_id and os.path.realpath(str(current.get('workspace_dir') or '')) != os.path.realpath(path):
             self._invalidate_active_task('workspace directory changed')
-            self._reset_approval_scope()
             self._clear_attachments()
         updated = update_workspace(ws_id, {'workspace_dir': path})
         if updated and self._workspace_session and self._workspace_session.get('id') == ws_id:
@@ -2191,7 +2224,6 @@ class AgentWorkbenchPanel(QWidget):
         if not ok or not title.strip():
             return
         self._invalidate_active_task('workspace changed')
-        self._reset_approval_scope()
         self._clear_attachments()
         ws = empty_workspace(title=title.strip())
         save_workspace(ws)
@@ -2217,7 +2249,7 @@ class AgentWorkbenchPanel(QWidget):
         if is_running:
             self.send_btn.setText('停止' if zh else 'Stop')
             apply_button(self.send_btn, 'secondary', compact=True)
-            self.send_btn.setEnabled(not self._closing)
+            self.send_btn.setEnabled(not self._closing and not (self._active_task or {}).get('stop_requested'))
         else:
             self.send_btn.setText('发送' if zh else 'Send')
             apply_button(self.send_btn, 'primary', compact=True)
@@ -2236,6 +2268,33 @@ class AgentWorkbenchPanel(QWidget):
         else:
             self._send()
 
+    def _select_skill(self, item: dict | None):
+        self._selected_skill = item
+        if item is not None:
+            self.skill_chip.setText(f"{item['title']}  ×")
+            self.skill_chip.setToolTip('移除所选技能' if self.language == 'zh' else 'Remove selected skill')
+        self.skill_chip.setVisible(item is not None)
+
+    def _reload_skill_menu(self):
+        self.skill_menu.clear()
+        try:
+            skills = harness_project.list_tasks(scope='agent_workbench', strict=True)
+        except harness_project.SkillManifestError:
+            warning = '无法读取技能清单' if self.language == 'zh' else 'Could not read the skill manifest'
+            self.skill_menu.addAction(warning).setEnabled(False)
+            skills = []
+        for item in skills:
+            if item['enabled']:
+                self.skill_menu.addAction(item['title'], lambda checked=False, skill=item: self._select_skill(skill))
+        if self.skill_menu.actions():
+            self.skill_menu.addSeparator()
+        label = '管理 / 导入技能…' if self.language == 'zh' else 'Manage / import skills…'
+        self.skill_menu.addAction(label, self._open_skill_manager)
+
+    def _open_skill_manager(self):
+        from panels.model_chat_panel import _SkillManagerDialog
+        _SkillManagerDialog(self, language=self.language).exec()
+
     def _send(self):
         """工作台发送：启动 ReAct 循环。"""
         if self._closing or self._agent_worker is not None:
@@ -2243,17 +2302,23 @@ class AgentWorkbenchPanel(QWidget):
         user_text = self.input.toPlainText().strip()
         if not user_text and not self._file_attachments and not self._image_attachments:
             return
-        self.input.clear()
-
         if not self._workspace_session:
             self._new_workspace()
         ws = self._workspace_session
         if not ws:
             return
         ws_dir = str(ws.get('workspace_dir') or '')
-        if not ws_dir:
+        if not ws_dir or not os.path.isdir(ws_dir):
             self._append_message('assistant', '请先绑定工作文件夹，再发起任务。' if self.language == 'zh' else 'Bind a workspace folder before starting a task.')
             return
+        model_cfg = dict(self._current_model() or {})
+        skill_snapshot = None
+        if self._selected_skill is not None:
+            try:
+                skill_snapshot = harness_project.load_workbench_skill(self._selected_skill['task'], model_cfg)
+            except ValueError as exc:
+                show_warning(self, self._title(), str(exc))
+                return
 
         attachments = list(self._file_attachments)
         valid_attachments = []
@@ -2306,26 +2371,29 @@ class AgentWorkbenchPanel(QWidget):
             text = f'{user_text}\n\n{joined_extra}' if user_text else joined_extra
         else:
             text = user_text
-        self._clear_attachments()
-
         conv = self._active_conversation_of(ws)
         if conv is None:
             self._append_message('assistant', '请先新建对话。' if self.language == 'zh' else 'Create a conversation before starting a task.')
             return
-        import copy
-        messages = copy.deepcopy(conv.get('messages') or [])
-        tool_calls = copy.deepcopy(conv.get('tool_calls') or [])
-        messages.append({'id': 'wb-user-' + uuid.uuid4().hex, 'role': 'user', 'content': text})
-        conv['messages'] = messages
-        conv['tool_calls'] = tool_calls
-        save_workspace(ws)
-        self._render_conversation(ws, conv)
-
-        model_cfg = dict(self._current_model() or {})
-        self._scroll_to_bottom()
         if not model_cfg.get('enabled') or not model_cfg.get('base_url'):
             self._append_message('assistant', '当前模型未启用或未配置 Base URL，请在设置中检查。' if self.language == 'zh' else 'The selected model is disabled or has no Base URL. Check Settings.')
             return
+        self.input.clear()
+        self._clear_attachments()
+        import copy
+        messages = copy.deepcopy(conv.get('messages') or [])
+        tool_calls = copy.deepcopy(conv.get('tool_calls') or [])
+        user_message = {'id': 'wb-user-' + uuid.uuid4().hex, 'role': 'user', 'content': text}
+        if skill_snapshot is not None:
+            user_message.update(skill_id=skill_snapshot.id, skill_title=skill_snapshot.title,
+                                skill_version=skill_snapshot.version_hash)
+        messages.append(user_message)
+        conv['messages'] = messages
+        conv['tool_calls'] = tool_calls
+        save_workspace(ws)
+        self._render_conversation(ws, conv, live_skill=skill_snapshot is not None)
+
+        self._scroll_to_bottom()
 
         from tools.agent_core import CancellationToken
         task_id = uuid.uuid4().hex
@@ -2363,6 +2431,7 @@ class AgentWorkbenchPanel(QWidget):
             self._bridge = _WorkbenchBridge(self)
         bridge = self._bridge
         confirm_cb = lambda title, content: bridge.confirm(task_id, title, content, cancellation)
+        confirm_file_cb = lambda title, content: bridge.confirm_file(task_id, title, content, cancellation)
         progress_cb = bridge.progress
 
         worker = _WorkbenchWorker(
@@ -2373,6 +2442,8 @@ class AgentWorkbenchPanel(QWidget):
             tool_calls=tool_calls,
             plan_confirm=self._plan_confirm,
             confirm_cb=confirm_cb,
+            confirm_file_cb=confirm_file_cb,
+            skill_snapshot=skill_snapshot,
             progress_cb=progress_cb,
             task_id=task_id,
             workspace_id=workspace_id,
@@ -2402,12 +2473,12 @@ class AgentWorkbenchPanel(QWidget):
         """Optional host injection seam; production resolves the selected config in runtime."""
         return None
 
-    def _task_is_current(self, task_id: str) -> bool:
+    def _task_is_current(self, task_id: str, *, allow_stopped: bool = False) -> bool:
         task = self._active_task
         if not task or task.get('id') != task_id or task.get('invalidated') or self._closing:
             return False
         token = task.get('cancellation')
-        if token is not None and token.is_cancelled():
+        if token is not None and token.is_cancelled() and not (allow_stopped and task.get('stop_requested')):
             return False
         ws = self._workspace_session or {}
         conv = self._active_conversation_of(ws) if ws else None
@@ -2504,7 +2575,9 @@ class AgentWorkbenchPanel(QWidget):
         from tools.agent_diag import log_agent_event
         log_agent_event('wb_stop_requested', task=str((task or {}).get('id') or ''))
         if task and not task.get('invalidated'):
-            task['invalidated'] = True
+            if task.get('stop_requested'):
+                return
+            task['stop_requested'] = True
             token = task.get('cancellation')
             if token is not None:
                 token.cancel('cancelled')
@@ -2520,7 +2593,9 @@ class AgentWorkbenchPanel(QWidget):
     def _on_agent_completed(self, task_id: str, final_answer: str, messages: list, tool_calls: list):
         from tools.agent_diag import log_agent_event
         log_agent_event('wb_result_received', task=task_id, answer_chars=len(final_answer), tools=len(tool_calls))
-        if not self._task_is_current(task_id):
+        # Manual stop can still return confirmed tool receipts for this exact
+        # conversation. Context switches/shutdown always invalidate the run.
+        if not self._task_is_current(task_id, allow_stopped=True):
             return
         # Drain transient progress while the worker still owns the current
         # task identity; a fast terminal run may finish before the timer tick.
@@ -2569,7 +2644,7 @@ class AgentWorkbenchPanel(QWidget):
         if committed['status'] == 'stale':
             self._set_transient_status('对话已更新；本轮结果已单独保留，未覆盖新记录。' if self.language == 'zh'
                                        else 'Conversation changed. This result was preserved separately.')
-        if self._task_is_current(task_id):
+        if self._task_is_current(task_id, allow_stopped=True):
             self._workspace_session = ws
             self._render_conversation(ws, conv)
             self._refresh_space_tree(select_ws_id=task['workspace_id'],
@@ -2693,6 +2768,24 @@ class AgentWorkbenchPanel(QWidget):
                 summary_parts.append(content)
             elif kind == 'assistant_delta':
                 body_parts.append(content)
+            elif kind == 'tool_format_repair':
+                try:
+                    details = json.loads(content)
+                    steps = int(details['completed_steps'])
+                    retry = int(details['retry'])
+                except (TypeError, ValueError, KeyError):
+                    continue
+                if self.language == 'zh':
+                    explanation = {
+                        'tool_argument_bytes': '工具参数超过字节上限',
+                        'output_length': '工具调用因输出长度上限截断',
+                        'large_file_arguments': '写文件参数未能解析，未收到明确长度终止信号',
+                        'missing_tool_name': '工具名称缺失',
+                        'missing_terminal': '工具响应未收到完整的结束信号',
+                    }.get(details.get('failure_kind'), '工具参数格式未能解析')
+                    self._set_transient_status(f'前 {steps} 步已完成。{explanation}，正在尝试第 {retry} 次修复。')
+                else:
+                    self._set_transient_status(f'{steps} steps completed. Repairing tool call (attempt {retry}).')
             elif kind in ('tool', 'status'):
                 if content == 'run_started':
                     self._set_transient_status('正在分析项目…' if self.language == 'zh' else 'Analyzing project…')

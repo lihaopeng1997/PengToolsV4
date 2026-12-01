@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 import contextvars
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from dataclasses import replace
 import inspect
 import json
 import math
@@ -36,7 +37,7 @@ from tools.agent_core.text_protocol import (
 )
 
 from .agent import AgentRunner
-from .agent_query_tool import AgentQueryTool
+from .agent_query_tool import AgentQueryTool, _CONNECTION_FAILURES, _DRIVER_FAILURES
 from .budget import Budget, BudgetLimits
 from .contracts import AgentTurn, CancellationToken, ModelDelta, RunContext, ToolCall, ToolResult
 from .context_evidence import DataCenterEvidencePlanner, EvidenceEpoch
@@ -110,6 +111,9 @@ _SAFE_CODE = {
     "TOOL_FAILED",
     "UNSUPPORTED_COMBINATION",
 }
+_SAFE_CODE.update(_CONNECTION_FAILURES)
+_SAFE_CODE.update(_DRIVER_FAILURES)
+_SAFE_CODE.update({"STALE_RESULT", "STALE_GENERATION"})
 _SAFE_TEXT = re.compile(r"[^\x00\r\n]")
 
 
@@ -636,10 +640,43 @@ class RuntimeToolRegistry(DataCenterToolRegistry):
             result = super().execute(call, context=context, cancellation=cancellation)
             name = _call_name(call)
             if name.casefold() == _QUERY_NAME:
+                if not result.ok and result.code == "ARGUMENT_INVALID" and not result.limits.get("failure_stage"):
+                    return replace(result, limits={**result.limits, "failure_stage": "arguments"})
                 return result
             return self.scoped_projector.project(result)
         finally:
             self.scoped_projector.deactivate(token)
+
+    def _project_query_result(self, result: ToolResult, context: RunContext) -> ToolResult:
+        projected = super()._project_query_result(result, context)
+        if not projected.ok:
+            stage = "projection" if result.ok else result.limits.get("failure_stage")
+            if stage in {"arguments", "sql_policy", "connection", "driver", "projection"}:
+                projected = replace(projected, limits={**projected.limits, "failure_stage": stage})
+            message = _CONNECTION_FAILURES.get(projected.code)
+            if projected.code in _DRIVER_FAILURES:
+                message = "只读驱动执行失败，请检查驱动与只读权限。"
+            elif projected.code == "TIMEOUT":
+                message = "只读查询超时。"
+            if message:
+                projected = replace(projected, data={"message": message})
+            return projected
+        count_kind = result.limits.get("count_kind")
+        if count_kind not in {"rows", "aggregate"}:
+            return projected
+        rows = projected.data.get("rows") if isinstance(projected.data, Mapping) else None
+        if (projected.query_id and not projected.truncated
+                and isinstance(rows, list) and len(rows) == 1 and len(rows[0]) == 1):
+            cell = rows[0][0]
+            if isinstance(cell, Mapping):
+                value = cell.get("value")
+                if cell.get("type") == "decimal" and isinstance(value, str) and re.fullmatch(r"\d{1,64}(?:\.0+)?", value):
+                    value = int(value.partition(".")[0])
+                if cell.get("type") in {"integer", "decimal"} and type(value) is int and value >= 0:
+                    return replace(projected, data={**projected.data, "count_value": value, "count_kind": count_kind})
+        return replace(projected, ok=False, code="QUERY_FAILED", evidence_id=None,
+                       data={"message": "计数结果缺失或无法完整展示，请核对查询和结果限制。"},
+                       limits={**projected.limits, "failure_stage": "projection"})
 
     def release_run(self, context: RunContext | str, tab_id: str | None = None) -> None:
         super().release_run(context, tab_id)
@@ -672,6 +709,7 @@ class _VerifiedQueryHandler:
         self._owner_tracker = owner_tracker
 
     def __call__(self, call: ToolCall | Mapping[str, Any], *, context: RunContext, cancellation: Any) -> Any:
+        count_kind = None
         if self._target_policy is not None:
             arguments = _call_arguments(call)
             sql = arguments.get("sql") if isinstance(arguments, Mapping) else None
@@ -685,7 +723,7 @@ class _VerifiedQueryHandler:
                     data={"message": _policy_failure_message(decision)},
                     query_id=_call_id(call),
                     scope=context.as_dict(),
-                    limits={"policy_version": "dc-02", "scope": "target_bound"},
+                    limits={"policy_version": "dc-02", "scope": "target_bound", "failure_stage": "sql_policy"},
                 )
             if decision.sql and isinstance(sql, str) and decision.sql != sql:
                 if isinstance(call, ToolCall):
@@ -701,6 +739,7 @@ class _VerifiedQueryHandler:
                     elif "args" in updated:
                         updated["args"] = updated_args
                     call = updated
+            count_kind = _scalar_count_kind(decision)
         method = self._dependency
         if not callable(method):
             for name in ("execute", "run", "query", "execute_query"):
@@ -708,7 +747,7 @@ class _VerifiedQueryHandler:
                 if callable(candidate):
                     method = candidate
                     break
-        return _invoke(
+        value = _invoke(
             method,
             {
                 "call": call,
@@ -720,6 +759,25 @@ class _VerifiedQueryHandler:
             },
             fallback=(call,),
         )
+        if count_kind:
+            result = ToolResult.from_value(value)
+            if result.ok:
+                return replace(result, limits={**result.limits, "count_kind": count_kind})
+        return value
+
+
+def _scalar_count_kind(decision: SQLDecision) -> str | None:
+    """Determine the meaning of the projected cell from the approved SQL."""
+    try:
+        statement, = parse(decision.sql, read=decision.dialect, error_level=ErrorLevel.RAISE)
+    except Exception:
+        return None
+    if (isinstance(statement, exp.Select) and len(statement.expressions) == 1
+            and not statement.args.get("group") and not statement.args.get("having")):
+        aggregate = statement.expressions[0].unalias()
+        if isinstance(aggregate, exp.Count):
+            return "rows" if isinstance(aggregate.this, exp.Star) else "aggregate"
+    return None
 
 
 class _MetadataHandler:
@@ -1216,6 +1274,7 @@ def build_data_center_system_prompt(
             "无需反复 search_objects。不确定表名时再调用 search_objects(keyword='关键词')。\n"
             "【执行只读查询】抽样或统计时直接调用 query_readonly(sql='一条纯SELECT，不加Markdown代码块')；"
             "OceanBase Oracle / Oracle 模式用 WHERE ROWNUM <= 100 抽样，当天可用 TRUNC(日期列) = TRUNC(SYSDATE)。\n"
+            "查表行数用单列 COUNT(*)，以结果单元格的值回答（包括 0），结果集返回一行不代表表只有一行。\n"
             "【写语句/排错场景】当用户贴入 INSERT/UPDATE/DELETE 或报错（如 ORA-00001 唯一约束冲突）要求排查或改写时：\n"
             "1. 先查表结构确认主键/唯一键与字段；\n"
             "2. 清晰指出报错根因；\n"

@@ -21,6 +21,7 @@ from __future__ import annotations
 from codecs import getincrementaldecoder
 from dataclasses import dataclass
 import json
+from uuid import uuid4
 from typing import Any, Iterable, Iterator, Mapping
 
 
@@ -32,12 +33,23 @@ class SSEProtocolError(StreamingError):
     """Raised when an SSE event exceeds the configured boundary or is invalid."""
 
 
+class SSEModelError(SSEProtocolError):
+    """The model explicitly returned an error frame."""
+
+
 class ToolArgumentsError(StreamingError):
     """Raised when a completed tool call does not contain JSON object arguments."""
 
+    def __init__(self, message: str, *, tool_name: str = "", argument_bytes: int | None = None,
+                 reason: str = "invalid_arguments"):
+        super().__init__(message)
+        self.tool_name = tool_name
+        self.argument_bytes = argument_bytes
+        self.reason = reason
+
 
 class StreamingLimitError(StreamingError):
-    """Raised when a display or tool-argument stream budget is exceeded."""
+    """Raised when a stream budget other than an individual tool limit is exceeded."""
 
 
 DEFAULT_MAX_REASONING_BYTES = 64 * 1024
@@ -393,9 +405,11 @@ class ModelStreamParser:
         self._tools: dict[int, _ToolAccumulator] = {}
         self._tool_list: list[_ToolAccumulator] = []
         self._tools_by_id: dict[str, _ToolAccumulator] = {}
+        self._generated_id_prefix = f"call_{uuid4().hex}_"
         self._next_order = 0
         self._usage: dict[str, Any] = {}
         self._finish_reason: str | None = None
+        self._argument_overflow: tuple[str, int] | None = None
         self._model_id = ""
         self._done = False
         self._finished = False
@@ -409,6 +423,10 @@ class ModelStreamParser:
     @property
     def finish_reason(self) -> str | None:
         return self._finish_reason
+
+    @property
+    def tool_argument_bytes(self) -> int:
+        return sum(_utf8_size(state.arguments) for state in self._tool_list)
 
     @property
     def model_id(self) -> str:
@@ -510,7 +528,7 @@ class ModelStreamParser:
                 detail = str(error.get("message") or error.get("code") or "model error")
             else:
                 detail = str(error)
-            raise SSEProtocolError(detail)
+            raise SSEModelError(detail)
 
         result: list[dict[str, Any]] = []
         model = value.get("model")
@@ -584,6 +602,11 @@ class ModelStreamParser:
         return state
 
     def _consume_tool_delta(self, call: Mapping[str, Any], position: int) -> list[dict[str, Any]]:
+        function = call.get("function")
+        if not isinstance(function, Mapping):
+            function = call
+        raw_name = function.get("name")
+        name = raw_name if isinstance(raw_name, str) else ""
         raw_index = call.get("index")
         if raw_index is None:
             index = position
@@ -591,16 +614,10 @@ class ModelStreamParser:
             try:
                 index = int(raw_index)
             except (TypeError, ValueError):
-                raise ToolArgumentsError("tool call index is invalid")
+                raise ToolArgumentsError("tool call index is invalid", tool_name=name) from None
 
         raw_id = call.get("id", call.get("call_id"))
         call_id = str(raw_id).strip() if raw_id is not None and str(raw_id).strip() else ""
-
-        function = call.get("function")
-        if not isinstance(function, Mapping):
-            function = call
-        raw_name = function.get("name")
-        name = str(raw_name) if raw_name is not None and str(raw_name) else ""
 
         state: _ToolAccumulator | None = None
         current = self._tools.get(index)
@@ -616,7 +633,7 @@ class ModelStreamParser:
             is_new_call_reusing_id = False
             if name and prev_raw and isinstance(incoming_frag, (str, Mapping)):
                 try:
-                    prev_obj = json.loads(prev_raw)
+                    prev_obj = json.loads(prev_raw, strict=False)
                 except (TypeError, ValueError):
                     prev_obj = None
                 frag_text = (
@@ -666,7 +683,10 @@ class ModelStreamParser:
             # normal streaming fragments remain strings.
             fragment = json.dumps(fragment, ensure_ascii=False, separators=(",", ":"))
         elif not isinstance(fragment, str):
-            raise ToolArgumentsError("tool arguments fragment must be text")
+            raise ToolArgumentsError(
+                "tool arguments fragment must be text", tool_name=state.name,
+                argument_bytes=_utf8_size(state.arguments),
+            )
         # Gateways/proxies occasionally replay the last complete tool frame.
         # Once the accumulated buffer is already one valid JSON object, an
         # identical full fragment is a duplicate frame rather than a second
@@ -674,14 +694,18 @@ class ModelStreamParser:
         # remains a protocol error at finalization.
         if fragment and state.arguments.strip():
             try:
-                existing = json.loads(state.arguments)
+                existing = json.loads(state.arguments, strict=False)
             except (TypeError, ValueError):
                 existing = None
             if isinstance(existing, Mapping) and fragment.strip() == state.arguments.strip():
                 fragment = ""
         argument_bytes = _utf8_size(state.arguments) + _utf8_size(fragment)
         if argument_bytes > self.max_tool_argument_bytes:
-            raise StreamingLimitError("tool arguments exceed the configured byte limit")
+            self._argument_overflow = (state.name, argument_bytes)
+            raise ToolArgumentsError(
+                "tool arguments exceed the configured byte limit", tool_name=state.name,
+                argument_bytes=argument_bytes, reason="tool_argument_bytes",
+            )
         state.arguments += fragment
         return [{
             "kind": "tool_call_delta",
@@ -708,9 +732,9 @@ class ModelStreamParser:
         return result
 
     @staticmethod
-    def _decode_tool_arguments(raw: str, call_label: str) -> list[dict[str, Any]]:
+    def _decode_tool_arguments(raw: str, call_label: str, *, allow_empty: bool = False) -> list[dict[str, Any]]:
         cleaned = raw.strip()
-        if not cleaned:
+        if allow_empty and cleaned in {"", "null", '""'}:
             return [{}]
         if cleaned.startswith("```"):
             lines = cleaned.splitlines()
@@ -745,16 +769,12 @@ class ModelStreamParser:
             ) from exc
         if isinstance(parsed, str):
             inner = parsed.strip()
-            if not inner:
-                return [{}]
             try:
                 parsed = json.loads(inner, strict=False)
             except (TypeError, ValueError) as exc:
                 raise ToolArgumentsError(
                     f"tool arguments are incomplete or invalid for {call_label}"
                 ) from exc
-        if parsed is None:
-            return [{}]
         if not isinstance(parsed, Mapping):
             raise ToolArgumentsError(f"tool arguments must be a JSON object for {call_label}")
         return [dict(parsed)]
@@ -768,6 +788,13 @@ class ModelStreamParser:
         """
 
         calls: list[dict[str, Any]] = []
+        if self._argument_overflow is not None:
+            name, size = self._argument_overflow
+            raise ToolArgumentsError("tool arguments exceed the configured byte limit", tool_name=name,
+                                     argument_bytes=size, reason="tool_argument_bytes")
+        allow_empty = self.finish_reason in {"tool_calls", "function_call", "stop"} or (
+            self.done and self.finish_reason is None
+        )
         by_id: dict[str, str] = {}
         accumulators = self._tool_list if self._tool_list else sorted(self._tools.values(), key=lambda item: item.order)
         for state in accumulators:
@@ -775,10 +802,19 @@ class ModelStreamParser:
             raw = state.arguments.strip()
             if not clean_name and not raw and not state.call_id:
                 continue
+            argument_bytes = _utf8_size(state.arguments)
             if not clean_name:
-                raise ToolArgumentsError("tool call is missing a name")
-            base_call_id = state.call_id or f"call_{state.order + 1}"
-            arg_objects = self._decode_tool_arguments(raw, base_call_id)
+                raise ToolArgumentsError(
+                    "tool call is missing a name", argument_bytes=argument_bytes, reason="missing_tool_name",
+                )
+            base_call_id = state.call_id or f"{self._generated_id_prefix}{state.order + 1}"
+            try:
+                arg_objects = self._decode_tool_arguments(raw, base_call_id, allow_empty=allow_empty)
+            except ToolArgumentsError as exc:
+                raise ToolArgumentsError(
+                    "tool arguments are incomplete or invalid",
+                    tool_name=clean_name, argument_bytes=argument_bytes,
+                ) from exc
             for part_idx, arguments in enumerate(arg_objects):
                 effective_id = base_call_id if part_idx == 0 else f"{base_call_id}_{part_idx + 1}"
                 canonical = json.dumps(
@@ -799,6 +835,12 @@ class ModelStreamParser:
                     "name": clean_name,
                     "arguments": dict(arguments),
                 })
+        if calls and self.finish_reason in {"length", "max_tokens"}:
+            raise ToolArgumentsError(
+                "model ended at the output limit during a tool batch",
+                tool_name=calls[0]["name"] if len(calls) == 1 else "",
+                argument_bytes=self.tool_argument_bytes,
+            )
         return tuple(calls)
 
     # Friendly aliases for adapter code that calls the operation ``finalize``.
@@ -815,6 +857,7 @@ __all__ = [
     "ModelStreamParser",
     "OpenAIStreamParser",
     "SSEEvent",
+    "SSEModelError",
     "SSEParser",
     "SSEProtocolError",
     "SseParser",

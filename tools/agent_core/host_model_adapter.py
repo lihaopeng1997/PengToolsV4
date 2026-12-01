@@ -105,6 +105,10 @@ class AgentModelHostAdapter:
         return self._snapshot.effective_capability
 
     @property
+    def max_tool_argument_bytes(self) -> int:
+        return self._adapter.max_tool_argument_bytes
+
+    @property
     def public_metadata(self) -> dict[str, Any]:
         """Return metadata suitable for a UI event or status card."""
 

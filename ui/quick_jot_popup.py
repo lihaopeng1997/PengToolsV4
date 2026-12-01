@@ -718,6 +718,7 @@ class QuickJotWidget(QWidget):
             'text': str(item.get('text') or ''),
             'field': str(item.get('field') or ''),
             'index': item.get('index'),
+            'source': item.get('source') or 'report',
         }
         if callable(self._delete_note_handler):
             result = self._delete_note_handler(payload)
@@ -727,6 +728,8 @@ class QuickJotWidget(QWidget):
         if isinstance(result, dict) and result.get('ok'):
             self.note_saved.emit(result)
             self.refresh_context()
+        elif isinstance(result, dict) and result.get('error'):
+            self._show_feedback(str(result['error']), error=True)
 
 
 class QuickJotPopup(QWidget):

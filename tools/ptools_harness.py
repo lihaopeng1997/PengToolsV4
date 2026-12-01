@@ -23,7 +23,7 @@ from tools.intranet_llm import IntranetLlmError, chat_completions, is_enabled, l
 from tools.linux_guard import inspect_commands
 
 # 内置默认清单仍在 harness_project.DEFAULT_TASKS；此处仅保留兜底回退文案。
-TASKS = {item['task']: item['file'] for item in list_tasks()}
+TASKS = {item['task']: item['file'] for item in list_tasks(scope='quick_task') if item['enabled']}
 
 _SQL_FALLBACK = (
     '你是 Oracle SQL 助手。只输出一个 JSON 对象，字段含 summary/intent/objects_used/'
@@ -42,7 +42,9 @@ _LINUX_FALLBACK = (
 
 
 def _skill_for(task: str, project: dict | None = None) -> str:
-    filename = resolve_task_file(task) or 'sql.md'
+    filename = resolve_task_file(task, scope='quick_task')
+    if filename is None:
+        raise IntranetLlmError(f'快捷任务不可用：{task}')
     if task == 'sql.optimize':
         fallback = _OPTIMIZE_FALLBACK
     elif task == 'linux.query':
@@ -74,7 +76,7 @@ def _extract_json_object(text: str) -> dict:
 def run_task(task: str, user_text: str, *, context: str = '', cfg=None):
     """执行一个 PTools 任务。sql.* 返回 str，linux.query 返回 dict。"""
     name = str(task or '').strip()
-    if resolve_task_file(name) is None:
+    if resolve_task_file(name, scope='quick_task') is None:
         raise IntranetLlmError(f'未知任务：{task}')
     prompt = str(user_text or '').strip()
     extra = str(context or '').strip()

@@ -223,6 +223,11 @@ def _clean_message(raw) -> dict | None:
         'created_at': str(raw.get('created_at') or _now()),
         'tool_call_id': str(raw.get('tool_call_id') or ''),
     }
+    if role == 'user':
+        for key in ('skill_id', 'skill_title', 'skill_version'):
+            value = raw.get(key)
+            if isinstance(value, str) and value.strip():
+                cleaned[key] = value.strip()
     if role == 'assistant' and 'tool_calls' in raw:
         native_calls = _clean_native_tool_calls(raw.get('tool_calls'))
         if native_calls:

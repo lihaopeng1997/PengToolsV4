@@ -14,11 +14,14 @@ import hashlib
 import logging
 import os
 import re
+import shutil
 import struct
 import subprocess
+import tempfile
 import threading
 import uuid
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 
 from tools.app_logging import get_logger, log_failure
 from tools.agent_core.text_protocol import (
@@ -53,6 +56,7 @@ _BUDGET_REASON_TEXT = {
 }
 _BUDGET_NEXT_STEP = '已完成的步骤都保留着：发送「继续」可接着做，或把范围缩小到具体目录/文件再问。'
 MAX_FILE_SIZE = 2 * 1024 * 1024  # 单文件最大读取 2MB（单次返回仍受 MAX_READ_FILE_CHARS 分段约束）
+_WORKSPACE_FILE_CHANGES = frozenset({'write_file', 'edit_file', 'delete_file', 'create_ppt'})
 MAX_READ_FILE_CHARS = 12_000  # Keep one read result below the shared input budget.
 # Compatibility name: this heuristic counts UTF-8 bytes, not provider tokens.
 MAX_CONTEXT_INPUT_ESTIMATE = DEFAULT_CONTEXT_INPUT_BYTES
@@ -218,12 +222,13 @@ TOOL_SCHEMAS = [
     },
     {
         'name': 'write_file',
-        'description': '创建或覆盖文件，写入前展示完整内容预览',
+        'description': '创建或覆盖文件。长文件可用 append=true 按节追加，首次写入前预览确认。',
         'parameters': {
             'type': 'object',
             'properties': {
                 'path': {'type': 'string', 'description': '文件相对路径'},
-                'content': {'type': 'string', 'description': '文件完整内容'},
+                'content': {'type': 'string', 'description': '覆盖时提交完整内容，追加时只提交新增内容，按需包含换行'},
+                'append': {'type': 'boolean', 'description': '默认 false。true 时追加到文件末尾，文件不存在则创建'},
             },
             'required': ['path', 'content'],
         },
@@ -533,7 +538,7 @@ def _find_files_impl(
     }
 
 
-def _read_complete_file_impl(relative_path: str, workspace_dir: str) -> dict:
+def _read_complete_file_impl(relative_path: str, workspace_dir: str, *, include_raw: bool = False) -> dict:
     """Read a complete supported text file for review or compare operations."""
     ok, resolved, err = validate_path(relative_path, workspace_dir)
     if not ok:
@@ -552,7 +557,9 @@ def _read_complete_file_impl(relative_path: str, workspace_dir: str) -> dict:
 
     try:
         with open(resolved, 'rb') as f:
-            raw = f.read()
+            raw = f.read(MAX_FILE_SIZE + 1)
+            if len(raw) > MAX_FILE_SIZE:
+                return {'ok': False, 'error': '文件超过读取限制'}
     except OSError as e:
         return {'ok': False, 'success': False, 'tool': 'read_file', 'error': f'读取失败: {e}', 'data': None}
 
@@ -580,6 +587,7 @@ def _read_complete_file_impl(relative_path: str, workspace_dir: str) -> dict:
         'path': relative_path,
         'size': size,
         'sha256': hashlib.sha256(raw).hexdigest(),
+        **({'_raw': raw} if include_raw else {}),
         'content': content,
         'data': content,
         'total_chars': len(content),
@@ -765,9 +773,65 @@ def _file_fingerprint(path: str) -> tuple[bool, str]:
         return False, ''
     if not os.path.isfile(path):
         raise OSError('target is not a regular file')
+    digest = hashlib.sha256()
     with open(path, 'rb') as stream:
-        digest = hashlib.sha256(stream.read()).hexdigest()
-    return True, digest
+        for chunk in iter(lambda: stream.read(128 * 1024), b''):
+            digest.update(chunk)
+    return True, digest.hexdigest()
+
+
+def _publish_staged_file(staged, resolved, fingerprint, cancel_cb):
+    if os.path.realpath(resolved) != resolved or _file_fingerprint(resolved) != fingerprint:
+        raise FileExistsError("确认后文件已变化")
+    if cancel_cb and cancel_cb():
+        raise InterruptedError("任务已取消")
+    if fingerprint[0]:
+        os.replace(staged, resolved)
+    elif os.name == 'nt':
+        os.rename(staged, resolved)
+    else:
+        os.link(staged, resolved)
+
+
+def _commit_file_bytes(resolved: str, output: bytes, fingerprint: tuple[bool, str], cancel_cb=None,
+                       *, workspace_dir: str) -> dict:
+    """Stage a complete file beside the target and publish it in one operation."""
+    if len(output) > MAX_FILE_SIZE:
+        return {'ok': False, 'error': f'写入后文件超过 {MAX_FILE_SIZE // 1024}KB 限制'}
+    staged = None
+    try:
+        if fingerprint[0] and os.path.exists(resolved) and not os.access(resolved, os.W_OK):
+            return {'ok': False, 'error': '目标文件不可写'}
+        parent = os.path.dirname(resolved)
+        if not os.path.isdir(workspace_dir) or not _is_within_workspace(parent, workspace_dir):
+            return {'ok': False, 'error': '目标目录不在当前工作区'}
+        if cancel_cb and cancel_cb():
+            raise InterruptedError
+        if not os.path.isdir(parent):
+            os.makedirs(parent, exist_ok=True)
+        if os.path.realpath(parent) != parent or not _is_within_workspace(parent, workspace_dir):
+            return {'ok': False, 'error': '确认后目标目录已变化，拒绝写入'}
+        descriptor, staged = tempfile.mkstemp(prefix='.pengtools-write-', suffix='.tmp', dir=parent)
+        with os.fdopen(descriptor, 'wb') as stream:
+            stream.write(output)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if fingerprint[0] and os.path.exists(resolved):
+            shutil.copymode(resolved, staged)
+        _publish_staged_file(staged, resolved, fingerprint, cancel_cb)
+    except InterruptedError:
+        return {'ok': False, 'error': '任务已取消，未提交文件变更'}
+    except FileExistsError:
+        return {'ok': False, 'error': '确认后文件已变化，请重新预览', 'file_changed': True}
+    except OSError as exc:
+        return {'ok': False, 'error': f'写入失败: {type(exc).__name__}'}
+    finally:
+        if staged is not None:
+            try:
+                os.unlink(staged)
+            except OSError:
+                pass
+    return {'ok': True}
 
 
 def _count_occurrences(text: str, needle: str) -> int:
@@ -790,6 +854,7 @@ def _write_file_impl(
     *,
     expected_fingerprint: tuple[bool, str] | None = None,
     prepared_bytes: bytes | None = None,
+    append: bool = False,
     cancel_cb=None,
 ) -> dict:
     if cancel_cb and cancel_cb():
@@ -803,24 +868,38 @@ def _write_file_impl(
     except OSError:
         return {'ok': False, 'error': '无法验证目标文件状态'}
     if expected_fingerprint is not None and (existed, current_fingerprint) != expected_fingerprint:
-        return {'ok': False, 'error': '确认后文件已变化，拒绝覆盖'}
+        return {'ok': False, 'error': '确认后文件已变化，请重新预览', 'file_changed': True}
     if cancel_cb and cancel_cb():
         return {'ok': False, 'error': '任务已取消，未写入文件'}
     try:
         output = prepared_bytes if prepared_bytes is not None else _encode_text_for_format(
             content, 'utf-8', os.linesep,
         )
-        with open(resolved, 'wb') as f:
-            f.write(output)
+        if append and existed:
+            with open(resolved, 'rb') as stream:
+                original = stream.read(MAX_FILE_SIZE + 1)
+            if len(original) + len(output) > MAX_FILE_SIZE:
+                return {'ok': False, 'error': f'追加后文件超过 {MAX_FILE_SIZE // 1024}KB 限制'}
+            if hashlib.sha256(original).hexdigest() != current_fingerprint:
+                return {'ok': False, 'error': '确认后文件已变化，请重新预览', 'file_changed': True}
+            output = original + output
+    except FileNotFoundError as e:
+        if existed:
+            return {'ok': False, 'error': '确认后文件已变化，请重新预览', 'file_changed': True}
+        return {'ok': False, 'error': f'写入失败: {type(e).__name__}'}
     except (OSError, UnicodeError, LookupError) as e:
         return {'ok': False, 'error': f'写入失败: {type(e).__name__}'}
+    committed = _commit_file_bytes(resolved, output, (existed, current_fingerprint), cancel_cb,
+                                   workspace_dir=workspace_dir)
+    if not committed['ok']:
+        return committed
 
     return {
         'ok': True,
         'path': relative_path,
         'existed': existed,
         'size': len(content),
-        'action': '覆盖' if existed else '创建',
+        'action': ('追加' if append else '覆盖') if existed else '创建',
         'before_sha256': current_fingerprint if existed else None,
         'after_sha256': hashlib.sha256(output).hexdigest(),
         'precondition_sha256': expected_fingerprint[1] if expected_fingerprint and expected_fingerprint[0] else None,
@@ -843,16 +922,20 @@ def _edit_file_impl(
         return {'ok': False, 'error': err}
 
     if not os.path.isfile(resolved):
+        if expected_fingerprint and expected_fingerprint[0]:
+            return {'ok': False, 'error': '确认后文件已变化，请重新预览', 'file_changed': True}
         return {'ok': False, 'error': f'文件不存在: {relative_path}'}
 
     try:
-        existed, current_fingerprint = _file_fingerprint(resolved)
         with open(resolved, 'rb') as f:
-            raw = f.read()
+            raw = f.read(MAX_FILE_SIZE + 1)
+    except FileNotFoundError:
+        return {'ok': False, 'error': '确认后文件已变化，请重新预览', 'file_changed': True}
     except OSError:
         return {'ok': False, 'error': '无法读取目标文本文件'}
-    if expected_fingerprint is not None and (existed, current_fingerprint) != expected_fingerprint:
-        return {'ok': False, 'error': '确认后文件已变化，拒绝覆盖'}
+    current_fingerprint = (True, hashlib.sha256(raw).hexdigest())
+    if expected_fingerprint is not None and current_fingerprint != expected_fingerprint:
+        return {'ok': False, 'error': '确认后文件已变化，请重新预览', 'file_changed': True}
 
     from tools.text_file_codec import decode_text_bytes
     decoded = decode_text_bytes(raw, filename=relative_path, max_size=MAX_FILE_SIZE)
@@ -872,26 +955,15 @@ def _edit_file_impl(
         output = updated_source.encode(str(decoded.get('encoding') or 'utf-8'), errors='strict')
     except (UnicodeError, LookupError):
         return {'ok': False, 'error': '编辑内容无法用原文件编码安全保存'}
-    if cancel_cb and cancel_cb():
-        return {'ok': False, 'error': '任务已取消，未编辑文件'}
-    try:
-        if expected_fingerprint is not None and _file_fingerprint(resolved) != expected_fingerprint:
-            return {'ok': False, 'error': '确认后文件已变化，拒绝覆盖'}
-    except OSError:
-        return {'ok': False, 'error': '无法验证目标文件状态'}
-    if cancel_cb and cancel_cb():
-        return {'ok': False, 'error': '任务已取消，未编辑文件'}
-    try:
-        with open(resolved, 'wb') as f:
-            f.write(output)
-    except OSError as e:
-        return {'ok': False, 'error': f'写入失败: {type(e).__name__}'}
+    committed = _commit_file_bytes(resolved, output, current_fingerprint, cancel_cb, workspace_dir=workspace_dir)
+    if not committed['ok']:
+        return committed
 
     return {
         'ok': True,
         'path': relative_path,
         'replaced': True,
-        'before_sha256': hashlib.sha256(raw).hexdigest(),
+        'before_sha256': current_fingerprint[1],
         'after_sha256': hashlib.sha256(output).hexdigest(),
         'precondition_sha256': expected_fingerprint[1] if expected_fingerprint and expected_fingerprint[0] else None,
     }
@@ -1282,7 +1354,11 @@ def _create_ppt_impl(
     clean_theme = str(theme or 'prism').strip().lower()
     if clean_theme not in PPT_THEMES:
         clean_theme = 'prism'
-    existed = os.path.exists(resolved)
+    try:
+        fingerprint = _file_fingerprint(resolved)
+    except OSError:
+        return {'ok': False, 'error': '无法核对当前 PPT 文件'}
+    existed = fingerprint[0]
     outline_lines = [
         f'目标文件：{path}' + ('（将覆盖现有文件）' if existed else '（新建文件）'),
         f'配色主题：{clean_theme} · 共 {1 + len(normalized_slides)} 页（含封面）',
@@ -1303,12 +1379,30 @@ def _create_ppt_impl(
     except Exception:
         confirmed = False
     if not confirmed:
-        return {'ok': False, 'error': '用户取消生成 PPT'}
+        return {'ok': False, 'code': 'USER_DECLINED_FILE_CHANGE', 'error': '用户取消生成 PPT'}
     if cancel_cb and cancel_cb():
         return {'ok': False, 'error': '任务已取消，未生成 PPT'}
     ok, confirmed_path, err = validate_path(path, workspace_dir)
     if not ok or confirmed_path != resolved:
         return {'ok': False, 'error': err or '确认后目标路径已变化，拒绝写入'}
+
+    def publish(staged, target):
+        nonlocal fingerprint
+        for attempt in range(2):
+            ok, current_path, _ = validate_path(path, workspace_dir)
+            if not ok or current_path != target:
+                raise ValueError('确认后目标路径已变化，拒绝写入')
+            try:
+                _publish_staged_file(staged, target, fingerprint, cancel_cb)
+                return
+            except FileExistsError:
+                if attempt or (cancel_cb and cancel_cb()):
+                    raise
+                fingerprint = _file_fingerprint(target)
+                state = '将覆盖最新文件' if fingerprint[0] else '将新建文件'
+                preview = '\n'.join([f'目标文件：{path}（{state}）', *outline_lines[1:]])
+                if not confirm_cb(f'目标文件已变化，请重新确认生成 PPT: {path}', preview):
+                    raise PermissionError('USER_DECLINED_FILE_CHANGE')
 
     try:
         built = build_pptx(
@@ -1317,13 +1411,22 @@ def _create_ppt_impl(
             subtitle=clean_sub,
             slides=normalized_slides,
             theme=clean_theme,
+            publish=publish,
         )
+    except FileExistsError:
+        return {'ok': False, 'error': '目标文件再次变化，已保留磁盘文件，请重新预览'}
+    except PermissionError as exc:
+        if exc.args == ('USER_DECLINED_FILE_CHANGE',):
+            return {'ok': False, 'code': 'USER_DECLINED_FILE_CHANGE', 'error': '用户取消生成 PPT'}
+        return {'ok': False, 'error': '目标 PPT 不可写'}
+    except InterruptedError:
+        return {'ok': False, 'error': '任务已取消，未生成 PPT'}
     except Exception as exc:
         return {'ok': False, 'error': f'生成 PPT 失败: {exc}'}
     return {
         'ok': True,
         'path': path,
-        'existed': existed,
+        'existed': fingerprint[0],
         'action': 'create_ppt',
         'data': {
             'path': path,
@@ -1343,6 +1446,8 @@ def execute_tool(
     workspace_dir: str,
     confirm_cb=None,  # (title, diff_content) -> bool
     cancel_cb=None,
+    *,
+    confirm_file_cb=None,  # (title, diff_content, canonical_relative_path, fingerprint) -> bool
 ) -> dict:
     """执行单个工具，返回结果字典（始终含 ok 字段）。"""
     if cancel_cb and cancel_cb():
@@ -1374,9 +1479,12 @@ def execute_tool(
     elif tool == 'write_file':
         path = str(args.get('path', '') or '')
         content = args.get('content', '')
+        append = args.get('append', False)
         if not isinstance(content, str):
             return {'ok': False, 'error': 'content 必须是文本'}
-        if confirm_cb is None:
+        if not isinstance(append, bool):
+            return {'ok': False, 'error': 'append 必须是布尔值'}
+        if confirm_cb is None and confirm_file_cb is None:
             return {'ok': False, 'error': '写入文件需要用户确认'}
         ok, resolved, err = validate_path(path, workspace_dir)
         if not ok:
@@ -1387,9 +1495,11 @@ def execute_tool(
             encoding = 'utf-8'
             newline = os.linesep
             if existed:
-                previous = _read_complete_file_impl(path, workspace_dir)
+                previous = _read_complete_file_impl(path, workspace_dir, include_raw=append)
                 if not previous.get('ok'):
-                    return {'ok': False, 'error': '无法读取完整原文件，拒绝覆盖'}
+                    return {'ok': False, 'error': '无法读取完整原文件，拒绝写入'}
+                if previous['sha256'] != fingerprint[1]:
+                    return {'ok': False, 'error': '预览期间文件已变化，请重新预览', 'file_changed': True}
                 old_content = str(previous.get('content') or '')
                 encoding = str(previous.get('encoding') or 'utf-8')
                 newline = str(previous.get('newline') or os.linesep)
@@ -1398,26 +1508,40 @@ def execute_tool(
         except OSError:
             return {'ok': False, 'error': '无法验证目标文件状态'}
         try:
+            if append and existed:
+                if encoding in {'utf-8-sig', 'empty'}:
+                    encoding = 'utf-8'
+                elif encoding == 'utf-16':
+                    encoding = 'utf-16-le' if previous['_raw'].startswith(b'\xff\xfe') else 'utf-16-be'
             prepared_bytes = _encode_text_for_format(content, encoding, newline)
         except (UnicodeError, LookupError):
             return {'ok': False, 'error': '新内容无法用目标文件编码安全保存'}
+        output_size = len(prepared_bytes) + (previous['size'] if append and existed else 0)
+        if output_size > MAX_FILE_SIZE:
+            return {'ok': False, 'error': f'{"追加" if append else "写入"}后文件超过 {MAX_FILE_SIZE // 1024}KB 限制'}
+        updated_content = old_content + _normalize_newlines(content) if append else content
         diff = ''.join(difflib.unified_diff(
             old_content.splitlines(keepends=True),
-            content.splitlines(keepends=True),
+            updated_content.splitlines(keepends=True),
             fromfile=f'a/{path}' if existed else '/dev/null',
             tofile=f'b/{path}',
         ))
-        if not diff and old_content != content:
-            diff = f'完整新内容：\n{content}'
-        title = f"确认写入文件: {path}"
+        if not diff and old_content != updated_content:
+            diff = f'完整新内容：\n{updated_content}'
+        title = f"确认{'追加' if append and existed else '写入'}文件: {path}"
         if cancel_cb and cancel_cb():
             return {'ok': False, 'error': '任务已取消，未写入文件'}
         try:
-            confirmed = bool(confirm_cb(title, diff or '文件内容没有变化。'))
+            preview = diff or '文件内容没有变化。'
+            if confirm_file_cb is not None:
+                relative = os.path.normcase(os.path.relpath(resolved, os.path.realpath(workspace_dir)))
+                confirmed = bool(confirm_file_cb(title, preview, relative, fingerprint))
+            else:
+                confirmed = bool(confirm_cb(title, preview))
         except Exception:
             confirmed = False
         if not confirmed:
-            return {'ok': False, 'error': '用户取消写入'}
+            return {'ok': False, 'code': 'USER_DECLINED_FILE_CHANGE', 'error': '用户取消写入'}
         if cancel_cb and cancel_cb():
             return {'ok': False, 'error': '任务已取消，未写入文件'}
         ok, confirmed_path, err = validate_path(path, workspace_dir)
@@ -1427,6 +1551,7 @@ def execute_tool(
             path, content, workspace_dir,
             expected_fingerprint=fingerprint,
             prepared_bytes=prepared_bytes,
+            append=append,
             cancel_cb=cancel_cb,
         )
     elif tool == 'edit_file':
@@ -1435,7 +1560,7 @@ def execute_tool(
         new_str = args.get('new_str', '')
         if not isinstance(old_str, str) or not isinstance(new_str, str):
             return {'ok': False, 'error': 'old_str 与 new_str 必须是文本'}
-        if confirm_cb is None:
+        if confirm_cb is None and confirm_file_cb is None:
             return {'ok': False, 'error': '编辑文件需要用户确认'}
         ok, resolved, err = validate_path(path, workspace_dir)
         if not ok:
@@ -1447,6 +1572,8 @@ def execute_tool(
             previous = _read_complete_file_impl(path, workspace_dir)
             if not previous.get('ok'):
                 return {'ok': False, 'error': '无法读取完整原文件，拒绝编辑'}
+            if previous['sha256'] != fingerprint[1]:
+                return {'ok': False, 'error': '预览期间文件已变化，请重新预览', 'file_changed': True}
             old_content = str(previous.get('content') or '')
             original_source = str(previous.get('_source_text') or old_content)
             encoding = str(previous.get('encoding') or 'utf-8')
@@ -1461,9 +1588,11 @@ def execute_tool(
         if matches != 1:
             return {'ok': False, 'error': 'old_str 匹配多处，拒绝执行不明确的编辑'}
         try:
-            updated_source.encode(encoding, errors='strict')
+            output_size = len(updated_source.encode(encoding, errors='strict'))
         except (UnicodeError, LookupError):
             return {'ok': False, 'error': '编辑内容无法用原文件编码安全保存'}
+        if output_size > MAX_FILE_SIZE:
+            return {'ok': False, 'error': f'编辑后文件超过 {MAX_FILE_SIZE // 1024}KB 限制'}
         diff = ''.join(difflib.unified_diff(
             old_content.splitlines(keepends=True),
             updated_view.splitlines(keepends=True),
@@ -1473,11 +1602,16 @@ def execute_tool(
         if cancel_cb and cancel_cb():
             return {'ok': False, 'error': '任务已取消，未编辑文件'}
         try:
-            confirmed = bool(confirm_cb(f'确认编辑文件: {path}', diff))
+            title = f'确认编辑文件: {path}'
+            if confirm_file_cb is not None:
+                relative = os.path.normcase(os.path.relpath(resolved, os.path.realpath(workspace_dir)))
+                confirmed = bool(confirm_file_cb(title, diff, relative, fingerprint))
+            else:
+                confirmed = bool(confirm_cb(title, diff))
         except Exception:
             confirmed = False
         if not confirmed:
-            return {'ok': False, 'error': '用户取消编辑'}
+            return {'ok': False, 'code': 'USER_DECLINED_FILE_CHANGE', 'error': '用户取消编辑'}
         if cancel_cb and cancel_cb():
             return {'ok': False, 'error': '任务已取消，未编辑文件'}
         ok, confirmed_path, err = validate_path(path, workspace_dir)
@@ -1517,7 +1651,7 @@ def execute_tool(
         except Exception:
             confirmed = False
         if not confirmed:
-            return {'ok': False, 'error': '用户取消删除'}
+            return {'ok': False, 'code': 'USER_DECLINED_FILE_CHANGE', 'error': '用户取消删除'}
         if cancel_cb and cancel_cb():
             return {'ok': False, 'error': '任务已取消，未删除文件'}
         ok, confirmed_path, err = validate_path(path, workspace_dir)
@@ -1783,7 +1917,8 @@ def build_tool_system_prompt(
         f'可用的受控工具定义：\n{schemas_json}\n'
         f'协议：{protocol}\n'
         '所有路径相对于应用绑定的工作区根目录；禁止绝对路径及越界访问。\n'
-        '写入、编辑、删除文件、生成 PPT（create_ppt）和 SVN 提交均须展示完整预览/差异并等待用户确认。\n'
+        '写入、编辑、删除文件、生成 PPT（create_ppt）和 SVN 提交遵循用户预览确认；同任务获授权的同一文件可继续写入。\n'
+        '生成长文件时先写一小节，再用 write_file(append=true) 逐节追加，只传新增内容。续做前先读文件末尾，跳过已完成的部分。\n'
         'read_image 为只读工具，可用于检查工作区图片尺寸与格式；create_ppt 可纯本地离线生成 16:9 PowerPoint（.pptx）。\n'
         'run_test 仅允许受限 pytest 参数；run_svn 仅限 status、diff、已确认 commit。\n'
         '工具结果会脱敏后返回；不要猜测未读取的项目内容。无法执行时说明原因。\n'
@@ -1800,6 +1935,7 @@ class ProgrammingToolRegistry:
         workspace_dir: str,
         *,
         confirm_cb=None,
+        confirm_file_cb=None,
         cancellation=None,
         enabled: bool = True,
     ) -> None:
@@ -1807,6 +1943,8 @@ class ProgrammingToolRegistry:
 
         self.workspace_dir = os.path.realpath(os.path.abspath(str(workspace_dir or '')))
         self.confirm_cb = confirm_cb
+        self.confirm_file_cb = confirm_file_cb
+        self._file_grant = None
         self.cancellation = cancellation or CancellationToken()
         self.enabled = bool(enabled)
         self._schemas = {schema['name']: schema for schema in TOOL_SCHEMAS}
@@ -1953,31 +2091,68 @@ class ProgrammingToolRegistry:
                 return 'INVALID_TOOL_ARGUMENTS', f'{name}.{key} 不能大于 {maximum}'
         return None, ''
 
+    def _confirm_file_change(self, run_id, title, preview, relative_path, fingerprint):
+        target = (run_id, relative_path, fingerprint)
+        if self._file_grant == target:
+            return True
+        if self._file_grant is not None and self._file_grant[:2] == target[:2]:
+            preview = '文件在上次写入后已变化，请核对最新差异。\n\n' + preview
+        self._file_grant = None
+        accepted, allow_continued = self.confirm_file_cb(title, preview)
+        if accepted and allow_continued:
+            self._file_grant = target
+        return accepted
+
     def execute(self, call, *, context, cancellation):
         from tools.agent_core import ToolResult
 
         if cancellation.is_cancelled():
+            self._file_grant = None
             return ToolResult(ok=False, code='CANCELLED', data='任务已取消')
         if not self.enabled:
             return ToolResult(ok=False, code='POLICY_DENIED', data='当前模型配置未启用编程工具')
         if str(getattr(context, 'domain', 'programming')) != 'programming':
             return ToolResult(ok=False, code='POLICY_DENIED', data='工具域不匹配')
         args = self._normalize_arguments(call.name, dict(call.arguments))
+        changes_file = call.name in {'write_file', 'edit_file'}
         argument_error, error_detail = self._validate_arguments(call.name, args)
         if argument_error:
+            if changes_file:
+                self._file_grant = None
             return ToolResult(ok=False, code=argument_error, data={'ok': False, 'tool': call.name, 'error': error_detail})
+        if call.name in {'delete_file', 'create_ppt'} or (
+                call.name == 'run_svn' and args.get('operation') == 'commit'):
+            self._file_grant = None
+        confirm_file = None
+        if changes_file and self.confirm_file_cb is not None:
+            def confirm_file(title, preview, relative_path, fingerprint):
+                return self._confirm_file_change(context.run_id, title, preview, relative_path, fingerprint)
+
         try:
-            result = execute_tool(
-                call.name,
-                args,
-                self.workspace_dir,
-                confirm_cb=self.confirm_cb,
-                cancel_cb=cancellation.is_cancelled,
-            )
+            options = {'confirm_file_cb': confirm_file} if confirm_file is not None else {}
+            for _ in range(2 if confirm_file is not None else 1):
+                result = execute_tool(
+                    call.name,
+                    args,
+                    self.workspace_dir,
+                    confirm_cb=self.confirm_cb,
+                    cancel_cb=cancellation.is_cancelled,
+                    **options,
+                )
+                if not result.get('file_changed'):
+                    break
+                self._file_grant = None
         except Exception as error:
+            if changes_file:
+                self._file_grant = None
             log_failure(logger, 'TOOL_EXECUTION_FAILED', error, level=logging.WARNING)
             safe_error = f'TOOL_EXECUTION_FAILED:{type(error).__name__}'
             return ToolResult(ok=False, code='TOOL_EXECUTION_FAILED', data=safe_error)
+        if changes_file and self._file_grant is not None:
+            if result.get('ok') and result.get('after_sha256') and not cancellation.is_cancelled():
+                self._file_grant = (*self._file_grant[:2], (True, result['after_sha256']))
+            else:
+                self._file_grant = None
         projected = {
             'ok': bool(result.get('ok')),
             'success': bool(result.get('success', result.get('ok'))),
@@ -2016,8 +2191,9 @@ class ProgrammingToolRegistry:
             }
         return _compact_tool_result(
             ok=ok,
-            code='OK' if ok else str(result.get('error') or 'TOOL_FAILED').split(':', 1)[0][:64],
+            code='OK' if ok else str(result.get('code') or result.get('error') or 'TOOL_FAILED').split(':', 1)[0][:64],
             data=safe_projection,
+            limits={'file_change_committed': True} if ok and call.name in _WORKSPACE_FILE_CHANGES else {},
         )
 
 
@@ -2042,7 +2218,6 @@ class _TextToolCallRecovery(UnifiedTextProtocolAdapter):
         )
 
 
-_TAGGED_TOOL_CALL_RE = re.compile(r'<tool_call>\s*(.*?)\s*</tool_call>', re.S | re.I)
 _MARKED_TOOL_CALL_RE = re.compile(
     r'(?:调用工具|工具调用|tool[ _]?call)\s*[:：]?\s*([A-Za-z_][A-Za-z0-9_]*)\s*[:：]?\s*',
     re.I,
@@ -2078,44 +2253,16 @@ def _balanced_json_object(text: str, start: int) -> str:
     return ''
 
 
-def _qwen_payloads(text: str) -> list[dict] | None:
-    """None：没有千问标记。[]：标记损坏，调用方应放弃整批。"""
-    parsed = parse_qwen_tool_calls(text)
-    if parsed is None:
-        return None
-    if not parsed:
-        return []
-    return [{'name': item['name'], 'arguments': item.get('arguments') or {}} for item in parsed]
-
-
 def _recover_marked_tool_calls(raw: str) -> list[dict]:
     """识别带明确调用标记的正文工具调用；任一调用未知/参数无效则整体放弃。"""
-    payloads: list[dict] = []
-    tagged = list(_TAGGED_TOOL_CALL_RE.finditer(raw))
-    if tagged:
-        for match in tagged:
-            inner = match.group(1).strip()
-            try:
-                payloads.extend(_flatten_tool_payloads(json.loads(inner)))
-                continue
-            except (TypeError, ValueError):
-                pass
-            qwen = _qwen_payloads(inner if '<function=' in inner.lower() else f'<tool_call>{inner}</tool_call>')
-            if not qwen:
-                return []
-            payloads.extend(qwen)
-    if not payloads:
-        qwen = _qwen_payloads(raw)
-        if qwen is not None:
-            if not qwen:
-                return []
-            payloads.extend(qwen)
-    if not payloads:
+    payloads = parse_qwen_tool_calls(raw)
+    if payloads is None:
+        payloads = []
         for match in _MARKED_TOOL_CALL_RE.finditer(raw):
             name = match.group(1)
             body = _balanced_json_object(raw, match.end())
-            if not body and raw[match.end():match.end() + 1] == '{':
-                return []  # 参数 JSON 不完整
+            if not body and (raw[match.end():match.end() + 1] == '{' or name != 'list_dir'):
+                return []  # 有参数的调用必须提供完整的 JSON 对象。
             args = {}
             if body:
                 try:
@@ -2204,7 +2351,24 @@ def _safe_status_text(result) -> str:
     if status == 'cancelled':
         if result.error == 'USER_CANCELLED_PLAN':
             return '用户取消执行计划，未执行工具。'
-        return '任务已由用户手动停止。'
+        text = ('文件变更未获确认，任务已停止。' if result.error == 'USER_DECLINED_FILE_CHANGE'
+                else '任务已由用户手动停止。')
+        completed = [event.payload for event in result.events if event.event_type == 'tool_result'
+                     and event.payload.get('ok') is True and not event.payload.get('reused')]
+        if completed:
+            text += f'已记录 {len(completed)} 个完成步骤。'
+        changed_files = list(dict.fromkeys(
+            step['data']['path'] for step in completed
+            if step.get('name') in _WORKSPACE_FILE_CHANGES
+            and isinstance(step.get('data'), dict) and isinstance(step['data'].get('path'), str)
+            and step['data']['path']
+        ))
+        if changed_files:
+            text += '\n\n已确认的文件变更 · ' + '、'.join(changed_files[:8])
+            if len(changed_files) > 8:
+                text += f' 等 {len(changed_files)} 个文件'
+            text += '。续做前请先读取当前文件。'
+        return text
     if status == 'timeout':
         return 'Agent 运行超时，已停止。'
     if status == 'budget_exhausted':
@@ -2221,6 +2385,40 @@ def _safe_status_text(result) -> str:
     if status == 'completed':
         return str(result.final_text or '')
     code = str(result.error or 'RUN_FAILED')
+    if code == 'ARTIFACT_INCOMPLETE':
+        from tools.agent_core.text_protocol import visible_model_text
+        parts = {}
+        tool_turns = set()
+        for event in result.events:
+            turn = event.payload.get('turn_index')
+            if event.event_type == 'tool_call':
+                tool_turns.add(turn)
+            elif event.event_type == 'model_text_delta':
+                parts.setdefault(turn, []).append(str(event.payload.get('text') or ''))
+        explanations = [visible_model_text(''.join(chunks)) for turn, chunks in parts.items() if turn not in tool_turns]
+        return '\n\n'.join(dict.fromkeys(text for text in [*explanations, result.final_text] if text))
+    if code == 'MODEL_RESPONSE_INTERRUPTED':
+        final = next((event.payload for event in reversed(result.events) if event.event_type == 'failed'), {})
+        reason = '回答受模型限制' if final.get('finish_reason') == 'content_filter' else '模型回答中断'
+        message = f'{reason}，已完成的工具步骤保留。可以从当前进度继续。'
+        return f'{message}\n\n{result.final_text}' if result.final_text else message
+    if code == 'MODEL_FAILED:MalformedToolCallError':
+        details = next((event.payload for event in reversed(result.events)
+                        if event.event_type == 'tool_format_error'), {})
+        prefix = f"前 {details.get('completed_steps', '未知')} 步已完成。" if 'completed_steps' in details else ''
+        reason = details.get('failure_kind')
+        explanation = {
+            'tool_argument_bytes': '本次工具参数超过字节上限',
+            'output_length': '本次工具调用在模型达到输出长度上限时被截断',
+            'large_file_arguments': '本次写文件参数未能解析，未收到明确长度终止信号',
+            'missing_tool_name': '本次调用缺少工具名称',
+            'missing_terminal': '本次工具响应未收到完整的结束信号',
+            'invalid_arguments': '本次工具参数格式未能解析',
+        }.get(reason, '本次工具参数未能解析，具体原因未知')
+        advice = ('可以缩小单次写入体积，按文件现有进度分节继续。'
+                  if reason in {'tool_argument_bytes', 'output_length', 'large_file_arguments'}
+                  else '可以重试当前步骤，并提供完整且正确转义的工具参数。')
+        return f'{prefix}{explanation}，这批工具未执行。{advice}\n\n技术详情：{code}'
     if 'ModelIdleTimeout' in code:
         return '模型连续未返回数据，已停止等待；已完成的工具结果保留，可继续此任务。请结合日志检查内网服务或连接。'
     if 'ModelDeadlineExceeded' in code:
@@ -2357,6 +2555,105 @@ class _MultimodalImageAdapter:
         return self._inner.complete_turn(request, cancellation=cancellation, on_delta=on_delta)
 
 
+class _HtmlDocumentCheck(HTMLParser):
+    """Check the document shell and non-empty body without rendering or executing it."""
+
+    def __init__(self):
+        super().__init__()
+        self.shell = []
+        self.in_body = False
+        self.has_content = False
+        self.ignored = ''
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {'html', 'body'}:
+            self.shell.append(tag)
+        if tag == 'body':
+            self.in_body = True
+        if tag in {'style', 'script'}:
+            self.ignored = tag
+        if self.in_body and tag in {'img', 'svg', 'canvas'}:
+            self.has_content = True
+
+    def handle_endtag(self, tag):
+        if tag in {'html', 'body'}:
+            self.shell.append('/' + tag)
+        if tag == 'body':
+            self.in_body = False
+        if tag == self.ignored:
+            self.ignored = ''
+
+    def handle_data(self, data):
+        if self.in_body and not self.ignored and data.strip():
+            self.has_content = True
+
+
+def _html_delivery_request(question, messages, skill_snapshot):
+    """Return explicit output paths (possibly unnamed), or None for conversation."""
+    candidates = [question, *(m.get('content') for m in reversed(messages) if m.get('role') == 'user')]
+    for candidate in candidates:
+        prompt = re.split(r'\n\n(?:以下是|The following are|Attached workspace images)', str(candidate or ''), maxsplit=1)[0].strip()
+        if prompt and not re.fullmatch(r'(?:请)?(?:继续|接着做|continue)[吧。.!！\s]*', prompt, re.I):
+            break
+    else:
+        return None
+    if re.search(r'(?:不要|不用|无需)(?:生成|创建|写|修改|保存|落盘)|先别|只(?:讲|解释|分析|贴代码|给代码)|'
+                 r'\b(?:do not|don.t)\s+(?:write|create|generate|edit)\b', prompt, re.I):
+        return None
+    create = re.search(r'生成|制作|创建|导出|输出|写入|保存|落盘|修改|更新|补全|完善|做(?:成|个|一个)|写(?:个|一个)|'
+                       r'\b(?:generate|create|write|save|update|edit|finish|build|make|export)\b', prompt, re.I)
+    html = re.search(r'html?\b|网页', prompt, re.I | re.ASCII)
+    skill_flow = getattr(skill_snapshot, 'id', None) == 'business_flow_html' and re.search(r'流程图?|flowchart', prompt, re.I)
+    if not create or not (html or skill_flow):
+        return None
+    if getattr(skill_snapshot, 'id', None) != 'business_flow_html':
+        example = re.search(r'示例|片段|样例|直接发(?:在)?这里|发在这里|\b(?:demo|snippet|example)\b', prompt, re.I)
+        file_intent = re.search(r'\.html?\b|落盘|保存|导出|写入|(?:生成|创建).{0,20}文件|'
+                                r'\b(?:save|export|to (?:a )?file|on disk)\b', prompt, re.I | re.ASCII)
+        if example and not file_intent:
+            return None
+    if re.search(r'如何|怎么|解释|说明|为什么|\b(?:how|why|explain)\b', prompt[:create.start()], re.I):
+        return None
+    # A quoted output path also supports spaces. Bare filenames are common in chat.
+    clause = prompt[create.end():].strip()
+    if not clause or (create.group() in {'修改', '更新', '完善', '补全'} and '.htm' not in clause.lower()):
+        clause = prompt[:create.start()]
+    paths = re.findall(r'[\x60"“]([^\x60"”\n]+?\.html?)[\x60"”]|(?:^|\s|[：:、，])([\w./\\-]+\.html?)', clause, re.I)
+    return tuple(dict.fromkeys(quoted or bare for quoted, bare in paths))
+
+
+def _check_html_delivery(workspace, targets, results):
+    receipts = {}
+    expected = {os.path.normcase(os.path.normpath(path)): path for path in targets}
+    for result in results:
+        if not result.ok or not result.limits.get('file_change_committed') or not isinstance(result.data, dict):
+            continue
+        data = result.data
+        path = data.get('path')
+        if not isinstance(path, str) or not path.lower().endswith(('.html', '.htm')):
+            continue
+        key = os.path.normcase(os.path.normpath(path))
+        if expected and key not in expected:
+            continue
+        receipts[key] = (path, data.get('after_sha256'))
+    missing = [path for key, path in expected.items() if key not in receipts]
+    if missing or not receipts:
+        return False, '本轮尚无相应文件的成功写入回执，HTML 尚未交付：' + '、'.join(missing or ['未生成文件']) + '。'
+    for path, digest in receipts.values():
+        read = _read_complete_file_impl(path, workspace)
+        if not digest or not read.get('ok') or read.get('sha256') != digest:
+            return False, f'HTML 尚未交付：{path}。文件已变化、已删除或无法核对，请先读取当前文件。'
+        doc = _HtmlDocumentCheck()
+        try:
+            doc.feed(read['content'])
+            doc.close()
+        except (ValueError, AssertionError):
+            return False, f'HTML 已写入 {path}，文档结构无法解析。'
+        if doc.shell != ['html', 'body', '/body', '/html'] or not doc.has_content:
+            return False, f'HTML 已部分写入 {path}，请检查正文及 body、html 的起止标签。'
+    return True, '已核对工作区 HTML 文件：' + '、'.join(path for path, _ in receipts.values())
+
+
 def run_agent_loop(
     user_message: str,
     workspace_dir: str,
@@ -2368,6 +2665,7 @@ def run_agent_loop(
     progress_cb=None,
     cancel_cb=None,
     *,
+    confirm_file_cb=None,
     model_adapter=None,
     event_cb=None,
     cancellation=None,
@@ -2377,6 +2675,7 @@ def run_agent_loop(
     context_memory=None,
     memory_cb=None,
     image_attachments: list[str] | None = None,
+    skill_snapshot=None,
 ) -> tuple[str, list[dict], list[dict]]:
     """Run a workspace-bound conversation on the common streaming Agent core."""
     from tools.agent_core import (
@@ -2479,6 +2778,7 @@ def run_agent_loop(
     registry = ProgrammingToolRegistry(
         workspace_dir,
         confirm_cb=confirm_cb,
+        confirm_file_cb=confirm_file_cb,
         cancellation=token,
         enabled=tools_enabled,
     )
@@ -2488,6 +2788,11 @@ def run_agent_loop(
         tools_enabled=tools_enabled,
         text_protocol=tools_enabled and not strict_json and capability_text != 'native_tools',
     )
+    if skill_snapshot is not None:
+        system_prompt += (
+            '\n\n用户为本次运行选择的工作台技能（仍须遵守工具授权与工作区约束）：\n'
+            + skill_snapshot.content
+        )
     if not explicit_text_only and not strict_json:
         model_adapter = _TextToolCallRecovery(model_adapter)
     if image_attachments:
@@ -2563,6 +2868,12 @@ def run_agent_loop(
             failed = not bool(payload.get('ok'))
             kind = 'tool'
             content = f"工具{'失败' if failed else '完成'}：{payload.get('name') or ''}"
+        elif event_type == 'tool_format_error' and payload.get('will_retry'):
+            kind, content = 'tool_format_repair', json.dumps({
+                'completed_steps': payload['completed_steps'],
+                'retry': payload['retry'],
+                'failure_kind': payload['failure_kind'],
+            })
         elif event_type == AgentEventType.FINAL.value:
             kind, content = 'status', 'completed'
         elif event_type == AgentEventType.CANCELLED.value:
@@ -2598,6 +2909,7 @@ def run_agent_loop(
         monitor.start()
 
     prior_messages = _clean_message_history(message_list)
+    html_target = _html_delivery_request(user_message, prior_messages, skill_snapshot) if tools_enabled else None
     if context_planner is None:
         configured_output = getattr(getattr(model_adapter, 'snapshot', None), 'max_tokens', None)
         output_reserve = (
@@ -2627,6 +2939,8 @@ def run_agent_loop(
             on_event=dispatch_event,
             is_repeatable_tool=lambda call: call.name in {'list_dir', 'find_files', 'read_file', 'search_code', 'read_image'},
             authorize_tool_batch=authorize_batch,
+            delivery_check=(lambda results: _check_html_delivery(workspace_dir, html_target, results))
+            if html_target is not None else None,
             context_planner=context_planner,
         )
         result = runner.run(

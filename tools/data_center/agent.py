@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Callable
+from collections.abc import Mapping
+import re
 
 from tools.agent_core.runner import AgentRunner as _SharedAgentRunner
-from tools.agent_core.runner import run_agent as _shared_run_agent
-from tools.agent_core.contracts import ToolCall
+from tools.agent_core.contracts import ToolCall, ToolResult, stable_json
+
+from .policy import _relax_model_arguments
 
 
 # 仅真实数据查询计入只读查询预算（search_objects / describe_object 属于元数据探查，
@@ -27,12 +29,151 @@ def _is_query_tool(call: ToolCall) -> bool:
     )
 
 
+_DETERMINISTIC_FAILURES = {
+    "ARGUMENT_INVALID", "SCOPE_DENIED", "SQL_INVALID", "MULTI_STATEMENT",
+    "DIALECT_UNSUPPORTED", "SESSION_NOT_FOUND", "CAPABILITY_UNAVAILABLE",
+    "CONNECTOR_UNAVAILABLE", "READ_GUARD_NOT_READY", "PROFILE_MISMATCH",
+    "PROFILE_UNAVAILABLE", "SECRET_UNAVAILABLE",
+}
+
+# Match quoted tokens and comments before whitespace. Their original bytes
+# remain significant, including the newline that terminates a line comment.
+_KEY_BOUNDARIES = (
+    r"""|\x60(?:\x60\x60|[^\x60])*\x60|(?P<unclosed>['"\x60].*\Z)|"""
+    r"/\*.*?(?:\*/|\Z)|(?:--|\#)[^\r\n]*(?:\r\n?|\n|\Z)|(?P<end>;\s*\Z)|(?P<space>\s+)"
+)
+_QUERY_KEY_PART = re.compile(
+    r"\b[nN]?[qQ]'(?:\[.*?\]'|\{.*?\}'|\(.*?\)'|<.*?>'|(?P<delim>\S).*?(?P=delim)')|"
+    r''''(?:''|[^'])*'|"(?:""|[^"])*"''' + _KEY_BOUNDARIES, re.S
+)
+_MYSQL_QUERY_KEY_PART = re.compile(
+    r''''(?:\\.|''|[^'\\])*'|"(?:\\.|""|[^"\\])*"''' + _KEY_BOUNDARIES, re.S
+)
+
+
+def _query_key_sql(sql: str) -> str:
+    def normalize(part):
+        nonlocal unclosed
+        if part.lastgroup == "unclosed":
+            unclosed = True
+        if part.lastgroup == "space":
+            return " "
+        return "" if part.lastgroup == "end" else part[0]
+
+    sql = sql.strip()
+    # A backslash can escape quotes in MySQL and remain literal in Oracle.
+    # Keep every complete interpretation; malformed text keeps its exact key.
+    patterns = (_QUERY_KEY_PART, _MYSQL_QUERY_KEY_PART) if "\\" in sql else (_QUERY_KEY_PART,)
+    variants = []
+    for pattern in patterns:
+        unclosed = False
+        normalized = pattern.sub(normalize, sql).strip()
+        if not unclosed:
+            variants.append(normalized)
+    return stable_json(variants or [sql])
+
+
+class _QueryFailureGuard:
+    """Remember failures for the fixed target of one run, independent of call IDs."""
+
+    def __init__(self):
+        self._failures: dict[tuple[str, str], tuple[ToolResult, int]] = {}
+        self._unresolved: set[tuple[str, str]] = set()
+
+    def verification_status(self, query_ids: list[str]) -> str:
+        if not query_ids:
+            return "unverified"
+        if self._unresolved:
+            return "partial"
+        return "evidence"
+
+    @staticmethod
+    def _key(call: ToolCall) -> tuple[str, str]:
+        arguments = _relax_model_arguments(call.name, dict(call.arguments))
+        if call.name == "query_readonly":
+            if arguments.get("parameters") is None:
+                arguments["parameters"] = {}
+            if isinstance(arguments.get("sql"), str):
+                arguments["sql"] = _query_key_sql(arguments["sql"])
+            arguments.setdefault("row_limit", 100)
+        return call.name, stable_json(arguments)
+
+    def before_dispatch(self, call: ToolCall) -> tuple[ToolResult, bool] | None:
+        if not _is_query_tool(call):
+            return None
+        key = self._key(call)
+        entry = self._failures.get(key)
+        if entry is None:
+            return None
+        first, attempts = entry
+        stage = first.limits.get("failure_stage") or "unknown"
+        deterministic = first.code in _DETERMINISTIC_FAILURES or (
+            first.code == "POLICY_DENIED" and stage == "sql_policy"
+        )
+        if not deterministic and attempts == 1:
+            return None  # One physical retry for an unknown/temporary failure.
+        self._failures[key] = (first, attempts + 1)
+        detail = first.data.get("message") if isinstance(first.data, Mapping) else ""
+        message = "已拦截与首次失败相同的查询，本次未派发。"
+        if detail:
+            message += f"首次失败（{first.code}）：{detail} "
+        message += "请修正查询参数或 SQL。若连接不可用，请检查连接后再发起新任务。"
+        return ToolResult(
+            ok=False, code="REPEATED_QUERY_BLOCKED", data={"message": message},
+            limits={"first_error_code": first.code, "failure_stage": stage},
+        ), attempts >= 2
+
+    def record(self, call: ToolCall, result: ToolResult) -> None:
+        if not _is_query_tool(call):
+            return
+        key = self._key(call)
+        if result.ok:
+            self._failures.pop(key, None)
+            if result.query_id:
+                self._unresolved.discard(key)
+            return
+        self._unresolved.add(key)
+        if (result.code in _DETERMINISTIC_FAILURES
+            or result.code in {"POLICY_DENIED", "QUERY_FAILED"}
+            or result.limits.get("failure_stage") in {"connection", "driver", "projection"}):
+            first, attempts = self._failures.get(key, (result, 0))
+            self._failures[key] = (first, attempts + 1)
+
+
 class AgentRunner(_SharedAgentRunner):
     """Data-center policy adapter over the common execution loop."""
 
     def __init__(self, *args, **kwargs):
         kwargs.setdefault("is_query_tool", _is_query_tool)
         super().__init__(*args, **kwargs)
+
+    def _new_tool_failure_guard(self):
+        return _QueryFailureGuard()
+
+    def _final_query_answer(self, question, text, results, verification):
+        ids = verification["query_ids"]
+        if verification["verification_status"] != "evidence" or len(ids) != 1:
+            return text
+        if not re.search(r"多少(?:条|行|个|笔)|(?:总|行|记录|数据|去重)数|数量|计数|"
+                         r"\b(?:how many|row count|number of|count)\b", question, re.I):
+            return text
+        count = next((item.data for item in results if item.ok and item.query_id == ids[0]
+                      and isinstance(item.data, Mapping) and type(item.data.get("count_value")) is int
+                      and item.data.get("count_kind") in {"rows", "aggregate"}), None)
+        if count is None:
+            return text
+        chinese = bool(re.search(r"[\u3400-\u9fff]", question))
+        if count["count_kind"] == "rows":
+            label = "匹配记录数" if chinese else "Matching records"
+        else:
+            label = "聚合计数" if chinese else "Aggregate count"
+        answer = f"{label} · {count['count_value']}"
+        if re.search(r"解释|分析|为什么|原因|分别|列出|明细|并且|同时|以及|并[给说列]|"
+                     r"\b(?:and|why|explain|list|compare)\b", question, re.I):
+            note = "模型补充说明（未经核验）" if chinese else "Model commentary (unverified)"
+            return f"{answer}\n\n{note}\n{text}"
+        verification.update(verified=True, verification_status="verified", answer_source="host_count")
+        return answer
 
 
 DataCenterAgent = AgentRunner

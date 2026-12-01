@@ -3,7 +3,7 @@ import datetime
 import copy
 import os
 
-from PyQt6.QtCore import QDate, QModelIndex, QStringListModel, QThread, QTime, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QDate, QEvent, QModelIndex, QStringListModel, QThread, QTime, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QCursor
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QCompleter, QDateEdit, QDialog, QDialogButtonBox,
@@ -1845,6 +1845,11 @@ class DailyReportTab(QWidget):
         for button in (self.import_yesterday_btn, self.copy_as_today_btn, self.insert_image_btn):
             date_row.removeWidget(button)
             helpers.addWidget(button)
+        self.renumber_btn = QPushButton('整理序号')
+        size_compact_button(self.renumber_btn)
+        self.renumber_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.renumber_btn.clicked.connect(lambda: self._focused_editor().renumber_paragraphs())
+        helpers.addWidget(self.renumber_btn)
         helpers.addStretch(1)
         footer = QHBoxLayout()
         footer.setSpacing(8)
@@ -1872,7 +1877,9 @@ class DailyReportTab(QWidget):
             height=56, preferred=72, stretch=1,
         )
         self._editors = (self.completed, self.issues, self.tomorrow, self.notes)
+        self._last_focused_editor = self.completed
         for ed in self._editors:
+            ed.installEventFilter(self)
             ed.textChanged.connect(self._on_editor_changed)
             ed.image_error.connect(self._on_image_error)
             ed.assets_changed.connect(self._on_editor_changed)
@@ -1943,6 +1950,8 @@ class DailyReportTab(QWidget):
         self.language = language
         for editor in getattr(self, '_editors', ()):
             editor.language = language
+        if hasattr(self, 'renumber_btn'):
+            self.renumber_btn.setText('整理序号' if language == 'zh' else 'Renumber')
 
     def _date_key(self):
         return self.date_edit.date().toString('yyyy-MM-dd')
@@ -2036,11 +2045,16 @@ class DailyReportTab(QWidget):
     def _on_image_error(self, message: str):
         show_warning(self, '插入图片', message or '插入失败')
 
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.FocusIn and watched in getattr(self, '_editors', ()):
+            self._last_focused_editor = watched
+        return super().eventFilter(watched, event)
+
     def _focused_editor(self) -> DailyRichEdit:
         focus = self.focusWidget()
         if isinstance(focus, DailyRichEdit):
             return focus
-        return self.completed
+        return self._last_focused_editor
 
     def _insert_image_to_focus(self):
         editor = self._focused_editor()

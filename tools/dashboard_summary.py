@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime
 
+from tools.daily_reports import _clean_note_line
 from tools.dashboard_release_items import (
     collect_release_months,
     effective_release_month,
@@ -233,7 +234,7 @@ def monthly_work_logs(reports, month: str) -> list[dict]:
             field_idx = 0
             tag = tag_map.get(field_name, '')
             for line in block.splitlines():
-                cleaned = line.strip().lstrip('-•*· ').strip()
+                cleaned = _clean_note_line(line)
                 if cleaned:
                     items.append({
                         'text': cleaned,
@@ -254,8 +255,8 @@ def monthly_work_logs(reports, month: str) -> list[dict]:
             'summary': lines[0],
             'lines': lines[:50],
             'items': items[:50],
-            'issues': issues[:300],
-            'tomorrow': tomorrow[:300],
+            'issues': '\n'.join(filter(None, map(_clean_note_line, issues.splitlines())))[:300],
+            'tomorrow': '\n'.join(filter(None, map(_clean_note_line, tomorrow.splitlines())))[:300],
         })
     return entries
 

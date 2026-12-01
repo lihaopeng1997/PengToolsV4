@@ -128,6 +128,8 @@ class AgentTurn:
     finish_reason: str = "stop"
     usage: Mapping[str, Any] = field(default_factory=dict)
     model_id: str = ""
+    # Older injected adapters may not report the transport boundary.
+    response_complete: bool | None = None
 
     def __post_init__(self) -> None:
         calls: list[ToolCall] = []

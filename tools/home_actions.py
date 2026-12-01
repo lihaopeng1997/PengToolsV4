@@ -284,6 +284,7 @@ def _delete_day_note(
     field_value: Any = '',
     line_index: Any = None,
     *,
+    source: str = 'report',
     reports_path=None,
     drafts_path=None,
 ) -> dict[str, Any]:
@@ -293,6 +294,10 @@ def _delete_day_note(
         raise HomeActionError('日期格式不正确')
     text = str(text_value or '').strip()
     field = str(field_value or '').strip()
+    draft_source = source == 'draft'
+    exact_item = bool(text and field and line_index is not None)
+    if draft_source and not exact_item:
+        raise HomeActionError('草稿记录缺少定位信息，请刷新后重试')
     from tools.daily_reports import (
         is_report_dirty,
         is_report_empty,
@@ -303,7 +308,7 @@ def _delete_day_note(
         save_reports,
     )
     reports = load_reports(reports_path)
-    if day not in reports:
+    if day not in reports and not draft_source:
         raise HomeActionError('当天暂无可删除的记录')
     updated, removed = remove_report_line(
         reports.get(day),
@@ -311,33 +316,36 @@ def _delete_day_note(
         field=field,
         line_index=line_index,
     )
-    if not removed:
+    if not removed and not draft_source:
         raise HomeActionError('未找到对应的记录，可能已被修改')
 
-    day_removed = False
-    if is_report_empty(updated):
-        reports.pop(day, None)
-        day_removed = True
-    else:
-        updated['updated_at'] = datetime.datetime.now().isoformat(timespec='seconds')
-        reports[day] = updated
-    save_reports(reports, reports_path)
-
-    # 同步清理当天草稿里的对应行
-    drafts = load_drafts(drafts_path)
-    if day in drafts:
+    drafts = load_drafts(drafts_path) if exact_item else {}
+    updated_draft, draft_removed = {}, False
+    if exact_item and day in drafts:
         updated_draft, draft_removed = remove_report_line(
             drafts.get(day),
             text=text,
             field=field,
             line_index=line_index,
         )
-        if draft_removed:
-            if is_report_empty(updated_draft) or not is_report_dirty(reports.get(day) or {}, updated_draft):
-                drafts.pop(day, None)
-            else:
-                drafts[day] = updated_draft
-            save_drafts(drafts, drafts_path)
+    if draft_source and not draft_removed:
+        raise HomeActionError('未找到对应的草稿记录，可能已被修改')
+
+    day_removed = removed and is_report_empty(updated)
+    if removed:
+        if day_removed:
+            reports.pop(day, None)
+        else:
+            updated['updated_at'] = datetime.datetime.now().isoformat(timespec='seconds')
+            reports[day] = updated
+        save_reports(reports, reports_path)
+
+    if draft_removed:
+        if is_report_dirty(reports.get(day) or {}, updated_draft):
+            drafts[day] = updated_draft
+        else:
+            drafts.pop(day, None)
+        save_drafts(drafts, drafts_path)
 
     return {
         'ok': True,
@@ -368,6 +376,7 @@ def handle(action: Any, path=None) -> dict[str, Any]:
                 action.get('text') or '',
                 action.get('field') or '',
                 action.get('index'),
+                source=str(action.get('source') or 'report'),
             )
         if kind == 'detail':
             item = _find(str(action.get('id') or ''), path)

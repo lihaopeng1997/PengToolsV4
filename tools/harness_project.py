@@ -8,10 +8,16 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+import hashlib
 import json
+import ntpath
 import os
 import re
 import shutil
+import sys
+import tempfile
+import uuid
 
 from config import (
     HARNESS_PROJECTS_DIR,
@@ -33,7 +39,26 @@ DEFAULT_TASKS = [
     {'task': 'linux.query', 'file': 'log_query.md', 'title': 'Linux 只读查询', 'desc': '自然语言转只读命令', 'enabled': True, 'builtin': True},
     {'task': 'mongo.query', 'file': 'mongo_query.md', 'title': 'Mongo 查询', 'desc': '自然语言查 Mongo', 'enabled': True, 'builtin': True},
     {'task': 'redis.query', 'file': 'redis_query.md', 'title': 'Redis 查询', 'desc': '自然语言查 Redis', 'enabled': True, 'builtin': True},
+    {'task': 'business_flow_html', 'file': 'business_flow_html.md', 'title': '业务流程 HTML',
+     'desc': '根据工作区源码生成离线业务流程页', 'enabled': True, 'builtin': True,
+     'scope': 'agent_workbench'},
 ]
+
+MAX_SKILL_BYTES = 32 * 1024
+SKILL_SCOPES = {'quick_task', 'agent_workbench'}
+_MANIFEST_RECOVERY_MESSAGE = '无法读取技能清单。请修复 skills.json 或从备份恢复后重试。'
+
+
+class SkillManifestError(ValueError):
+    """The user skill manifest exists but cannot be safely modified."""
+
+
+@dataclass(frozen=True)
+class SkillSnapshot:
+    id: str
+    title: str
+    version_hash: str
+    content: str
 
 
 def _builtin_root() -> str:
@@ -97,36 +122,71 @@ def active_project_id(cfg=None) -> str:
     return str(load_ai_local().get('project_id') or 'prpcar')
 
 
-def _skill_candidates(project: dict, filename: str) -> list[str]:
-    paths = []
-    _ensure_user_dirs()
-    paths.append(os.path.join(HARNESS_SKILLS_DIR, filename))
-    folder = str(project.get('_folder') or '')
-    if folder:
-        paths.append(os.path.join(folder, 'skills', filename))
-    return paths
+def _inside(path: str, root: str) -> bool:
+    path, root = (os.path.normcase(os.path.realpath(value)) for value in (path, root))
+    try:
+        return os.path.commonpath((path, root)) == root
+    except ValueError:
+        return False
+
+
+def _skill_path(root: str, filename: str) -> str:
+    if filename != ntpath.basename(filename) or not filename.lower().endswith('.md') or ':' in filename:
+        raise ValueError('技能清单只能引用单个 Markdown 文件')
+    path = os.path.join(root, filename)
+    if not _inside(path, root):
+        raise ValueError('技能文件超出受控目录')
+    return path
+
+
+def _read_skill(path: str) -> str:
+    with open(path, 'rb') as stream:
+        raw = stream.read(MAX_SKILL_BYTES + 1)
+    if len(raw) > MAX_SKILL_BYTES:
+        raise ValueError(f'技能正文超过 {MAX_SKILL_BYTES // 1024} KB')
+    try:
+        text = raw.decode('utf-8-sig').strip()
+    except UnicodeDecodeError:
+        raise ValueError('技能正文须为 UTF-8 Markdown') from None
+    if not text:
+        raise ValueError('技能正文为空')
+    return text
 
 
 def load_skill_text(filename: str, fallback: str, project: dict | None = None) -> str:
     project = project if isinstance(project, dict) else load_project(active_project_id())
-    for path in _skill_candidates(project, filename):
+    roots = [HARNESS_SKILLS_DIR]
+    folder = str(project.get('_folder') or '')
+    if folder:
+        project_skills = os.path.join(folder, 'skills')
+        if not any(_inside(project_skills, root) and _inside(project_skills, folder)
+                   for root in (HARNESS_PROJECTS_DIR, _builtin_root())):
+            raise ValueError('项目技能目录超出受控范围')
+        roots.append(project_skills)
+    bundle = getattr(sys, '_MEIPASS', None)
+    if bundle:
+        roots.append(os.path.join(bundle, 'resources', 'ai_skills'))
+    roots.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'resources', 'ai_skills'))
+    for root in roots:
+        path = _skill_path(root, filename)
         try:
-            with open(path, 'r', encoding='utf-8') as stream:
-                text = stream.read().strip()
-            if text:
-                return text
-        except OSError:
+            return _read_skill(path)
+        except FileNotFoundError:
             continue
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    builtin = os.path.join(root, 'resources', 'ai_skills', filename)
-    try:
-        with open(builtin, 'r', encoding='utf-8') as stream:
-            text = stream.read().strip()
-        if text:
-            return text
-    except OSError:
-        pass
+        except OSError:
+            raise ValueError('无法读取技能正文') from None
     return fallback
+
+
+def load_workbench_skill(task: str, cfg: dict) -> SkillSnapshot:
+    item = next((item for item in list_tasks(scope='agent_workbench', strict=True) if item['task'] == task), None)
+    if item is None or not item['enabled']:
+        raise ValueError('所选技能已停用、被删除或不适用于 Agent 工作台')
+    content = load_skill_text(item['file'], '', load_project(active_project_id(cfg)))
+    if not content:
+        raise ValueError('找不到所选技能的正文文件')
+    version = hashlib.sha256(content.encode('utf-8')).hexdigest()
+    return SkillSnapshot(task, item['title'], version, content)
 
 
 def project_context(project: dict | None = None) -> str:
@@ -161,42 +221,53 @@ def project_context(project: dict | None = None) -> str:
     return '\n'.join(lines)
 
 
-def _read_skills_manifest() -> list[dict]:
-    """读取用户级 skills.json；缺失/损坏返回空列表。"""
+def _manifest_payload() -> dict:
     try:
         with open(HARNESS_SKILLS_FILE, 'r', encoding='utf-8') as stream:
             data = json.load(stream)
-    except (OSError, ValueError, TypeError):
-        return []
-    if not isinstance(data, dict):
-        return []
-    tasks = data.get('tasks')
-    if not isinstance(tasks, list):
-        return []
+    except FileNotFoundError:
+        if not os.path.lexists(HARNESS_SKILLS_FILE):
+            return {}
+        raise SkillManifestError(_MANIFEST_RECOVERY_MESSAGE) from None
+    except (OSError, ValueError):
+        raise SkillManifestError(_MANIFEST_RECOVERY_MESSAGE) from None
+    tasks = data.get('tasks', []) if isinstance(data, dict) else None
+    if not isinstance(tasks, list) or any(
+        not isinstance(item, dict) or not str(item.get('task') or '').strip() for item in tasks
+    ):
+        raise SkillManifestError(_MANIFEST_RECOVERY_MESSAGE)
+    return data
+
+
+def _read_skills_manifest() -> list[dict]:
+    """保留未知任务字段，供下次保存原样写回。"""
+    tasks = _manifest_payload().get('tasks', [])
     cleaned = []
     for item in tasks:
-        if not isinstance(item, dict):
-            continue
         task = str(item.get('task') or '').strip()
-        if not task:
-            continue
         cleaned.append({
+            **item,
             'task': task,
             'file': str(item.get('file') or '').strip(),
             'title': str(item.get('title') or task).strip(),
             'desc': str(item.get('desc') or '').strip(),
             'enabled': bool(item.get('enabled', True)),
-            'builtin': False,
         })
     return cleaned
 
 
-def list_tasks() -> list[dict]:
+def list_tasks(*, scope: str | None = None, strict: bool = False) -> list[dict]:
     """合并内置默认清单与用户 skills.json：同名 task 用户覆盖内置，其余追加。"""
     merged: dict[str, dict] = {}
     for item in DEFAULT_TASKS:
         merged[str(item['task'])] = dict(item)
-    for item in _read_skills_manifest():
+    try:
+        overrides = _read_skills_manifest()
+    except SkillManifestError:
+        if strict:
+            raise
+        overrides = []  # Built-in quick tasks remain available without editing the damaged manifest.
+    for item in overrides:
         task = str(item['task'])
         if task in merged:
             # 用户覆盖内置：保留 builtin=True 标记（不可删，仅可停用），其余字段覆盖
@@ -204,15 +275,21 @@ def list_tasks() -> list[dict]:
             base.update({key: value for key, value in item.items() if key != 'builtin'})
             base['builtin'] = True
         else:
-            merged[task] = dict(item)
-    return [merged[key] for key in sorted(merged)]
+            merged[task] = {**item, 'builtin': False}
+    result = []
+    for key in sorted(merged):
+        item = merged[key]
+        item.setdefault('scope', 'quick_task')
+        if scope is None or item['scope'] == scope:
+            result.append(item)
+    return result
 
 
-def resolve_task_file(task: str) -> str | None:
-    """返回 task 对应的 skill 文件名；未知返回 None。"""
+def resolve_task_file(task: str, *, scope: str = 'quick_task') -> str | None:
+    """返回指定入口下已启用任务的技能文件名。"""
     wanted = str(task or '').strip()
-    for item in list_tasks():
-        if item.get('task') == wanted:
+    for item in list_tasks(scope=scope):
+        if item.get('task') == wanted and item['enabled']:
             file = str(item.get('file') or '').strip()
             return file or None
     return None
@@ -220,20 +297,20 @@ def resolve_task_file(task: str) -> str | None:
 
 def _write_skills_manifest(tasks: list[dict]) -> None:
     _ensure_user_dirs()
-    payload = {'tasks': []}
-    for item in tasks:
-        payload['tasks'].append({
-            'task': str(item.get('task') or '').strip(),
-            'file': str(item.get('file') or '').strip(),
-            'title': str(item.get('title') or '').strip(),
-            'desc': str(item.get('desc') or '').strip(),
-            'enabled': bool(item.get('enabled', True)),
-        })
-    with open(HARNESS_SKILLS_FILE, 'w', encoding='utf-8') as stream:
-        json.dump(payload, stream, indent=2, ensure_ascii=False)
+    payload = _manifest_payload()
+    payload['tasks'] = tasks
+    stream = tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', delete=False,
+                                         dir=os.path.dirname(os.path.abspath(HARNESS_SKILLS_FILE)))
+    try:
+        with stream:
+            json.dump(payload, stream, indent=2, ensure_ascii=False)
+        os.replace(stream.name, HARNESS_SKILLS_FILE)
+    finally:
+        if os.path.exists(stream.name):
+            os.remove(stream.name)
 
 
-def add_task(task: str, file: str, title: str = '', desc: str = '') -> None:
+def add_task(task: str, file: str, title: str = '', desc: str = '', *, scope: str = 'quick_task') -> None:
     """注册一个用户级 task（写入 skills.json，不覆盖内置文件本身）。
 
     与内置同名视为重复（应改用 update_task 覆盖），避免误覆盖内置语义。
@@ -242,13 +319,17 @@ def add_task(task: str, file: str, title: str = '', desc: str = '') -> None:
     file = str(file or '').strip()
     if not task or not file:
         raise ValueError('task 名与文件名不能为空')
+    if scope not in SKILL_SCOPES:
+        raise ValueError('未知技能适用入口')
+    _skill_path(HARNESS_SKILLS_DIR, file)
     if any(item['task'] == task for item in DEFAULT_TASKS):
         raise ValueError(f'task 已存在（内置）：{task}')
     current = _read_skills_manifest()
     for item in current:
         if item.get('task') == task:
             raise ValueError(f'task 已存在：{task}')
-    current.append({'task': task, 'file': file, 'title': title or task, 'desc': desc or '', 'enabled': True})
+    current.append({'task': task, 'file': file, 'title': title or task, 'desc': desc or '',
+                    'enabled': True, 'scope': scope})
     _write_skills_manifest(current)
 
 
@@ -282,6 +363,7 @@ def update_task(task: str, *, title: str | None = None, desc: str | None = None,
     if enabled is not None:
         item['enabled'] = bool(enabled)
     if file is not None:
+        _skill_path(HARNESS_SKILLS_DIR, file)
         item['file'] = str(file).strip()
     _write_skills_manifest(current)
 
@@ -291,18 +373,40 @@ def remove_task(task: str, *, delete_file: bool = False) -> None:
     task = str(task or '').strip()
     current = _read_skills_manifest()
     remaining = [item for item in current if item.get('task') != task]
+    _write_skills_manifest(remaining)
     if delete_file:
+        referenced_files = {os.path.normcase(item['file']) for item in [*DEFAULT_TASKS, *remaining]}
         for item in current:
             if item.get('task') == task:
-                file = str(item.get('file') or '').strip()
-                if file:
-                    path = os.path.join(HARNESS_SKILLS_DIR, os.path.basename(file))
+                file = item['file']
+                if file and os.path.normcase(file) not in referenced_files:
                     try:
-                        if os.path.isfile(path):
-                            os.remove(path)
-                    except OSError:
+                        os.remove(_skill_path(HARNESS_SKILLS_DIR, file))
+                    except (OSError, ValueError):
                         pass
-    _write_skills_manifest(remaining)
+
+
+def import_task(source_path: str, task: str, title: str = '', desc: str = '', *, scope: str = 'quick_task') -> None:
+    """导入并注册任务，分配独立正文，避免覆盖其他入口的同名 Markdown。"""
+    src = os.path.abspath(str(source_path or ''))
+    if not src.lower().endswith('.md') or not os.path.isfile(src):
+        raise ValueError('请选择 .md 技能文件')
+    _manifest_payload()
+    body = _read_skill(src)
+    _ensure_user_dirs()
+    filename = f'skill-{uuid.uuid4().hex}.md'
+    destination = _skill_path(HARNESS_SKILLS_DIR, filename)
+    stream = open(destination, 'x', encoding='utf-8', newline='')
+    try:
+        with stream:
+            stream.write(body)
+        add_task(task, filename, title, desc, scope=scope)
+    except (OSError, ValueError):
+        try:
+            os.remove(destination)
+        except OSError:
+            pass
+        raise
 
 
 def install_skill(source_path: str) -> str:
@@ -310,10 +414,13 @@ def install_skill(source_path: str) -> str:
     src = os.path.abspath(str(source_path or ''))
     if not src.lower().endswith('.md') or not os.path.isfile(src):
         raise ValueError('请选择 .md 技能文件')
+    _manifest_payload()
+    _read_skill(src)
     _ensure_user_dirs()
     name = os.path.basename(src)
-    dest = os.path.join(HARNESS_SKILLS_DIR, name)
-    shutil.copy2(src, dest)
+    dest = _skill_path(HARNESS_SKILLS_DIR, name)
+    if os.path.realpath(src) != os.path.realpath(dest):
+        shutil.copy2(src, dest)
     return dest
 
 

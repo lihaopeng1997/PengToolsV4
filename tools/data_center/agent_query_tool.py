@@ -22,6 +22,16 @@ _QUERY_ARGUMENTS = frozenset({"sql", "parameters", "row_limit"})
 _CANCELLATION_NAMES = frozenset({"cancellation", "cancel_token", "cancel", "token"})
 _MAX_ROW_LIMIT = 100
 
+_CONNECTION_FAILURES = {
+    "CONNECT_FAILED": "无法建立只读连接，请检查连接配置和网络后重试。",
+    "CONNECTOR_UNAVAILABLE": "当前连接缺少可用驱动，请检查连接类型及驱动配置。",
+    "PROFILE_UNAVAILABLE": "当前连接配置不可用，请重新选择连接。",
+    "PROFILE_MISMATCH": "当前连接配置已变化，请重新选择连接。",
+    "SECRET_UNAVAILABLE": "无法读取连接凭据，请检查连接配置。",
+    "READONLY_INIT_FAILED": "只读会话初始化失败，请检查连接与只读权限。",
+    "SESSION_NOT_FOUND": "当前标签没有可用查询会话，请重新打开连接。",
+}
+_DRIVER_FAILURES = {"READONLY_DRIVER_CALL_FAILED", "READONLY_QUERY_FAILED", "READ_GUARD_NOT_READY"}
 
 class AgentQueryTool:
     """Callable host adapter for one verified read-only Agent query tool.
@@ -56,27 +66,34 @@ class AgentQueryTool:
         """Execute one model call against the session bound to ``context.tab_id``."""
 
         call_id, name, arguments = _normalize_call(call)
+
+        def reject(code: str, message: str, stage: str = "arguments") -> ToolResult:
+            reject_owner = getattr(self.owner_tracker, "reject_before_dispatch", None)
+            if callable(reject_owner) and isinstance(context, RunContext):
+                reject_owner(context, call_id)
+            return _failure(code, message, query_id=call_id or None, stage=stage)
+
         if not call_id:
-            return _failure("ARGUMENT_INVALID", "工具调用缺少 call_id")
+            return reject("ARGUMENT_INVALID", "工具调用缺少 call_id")
         if name and name.casefold() != self.name.casefold():
-            return _failure("ARGUMENT_INVALID", "工具能力不一致", query_id=call_id)
+            return reject("ARGUMENT_INVALID", "工具能力不一致")
         if not isinstance(context, RunContext):
-            return _failure("ARGUMENT_INVALID", "工具缺少宿主运行上下文", query_id=call_id)
+            return reject("ARGUMENT_INVALID", "工具缺少宿主运行上下文")
 
         if isinstance(arguments, Mapping):
             from .policy import _relax_model_arguments
             arguments = _relax_model_arguments("query_readonly", dict(arguments))
         unknown = set(arguments) - _QUERY_ARGUMENTS
         if unknown:
-            return _failure("ARGUMENT_INVALID", "工具参数不在固定结构中", query_id=call_id)
+            return reject("ARGUMENT_INVALID", "工具参数不在固定结构中")
         sql = arguments.get("sql")
         if not isinstance(sql, str) or not sql.strip():
-            return _failure("ARGUMENT_INVALID", "query_readonly 需要非空 SQL", query_id=call_id)
+            return reject("ARGUMENT_INVALID", "query_readonly 需要非空 SQL")
         parameters = arguments.get("parameters", {})
         if parameters is None:
             parameters = {}
         if not isinstance(parameters, Mapping):
-            return _failure("ARGUMENT_INVALID", "parameters 必须是对象", query_id=call_id)
+            return reject("ARGUMENT_INVALID", "parameters 必须是对象")
 
         row_limit = arguments.get("row_limit", 100)
         if (
@@ -84,16 +101,14 @@ class AgentQueryTool:
             or not isinstance(row_limit, int)
             or not 1 <= row_limit <= _MAX_ROW_LIMIT
         ):
-            return _failure("ARGUMENT_INVALID", "row_limit 无效", query_id=call_id)
+            return reject("ARGUMENT_INVALID", "row_limit 无效")
 
         tab_id = str(context.tab_id or "").strip()
-        if not tab_id:
-            return _failure("SESSION_NOT_FOUND", "当前标签没有可用查询会话", query_id=call_id)
-        session = self.session_manager.get_session(tab_id)
+        session = self.session_manager.get_session(tab_id) if tab_id else None
         if session is None:
-            return _failure("SESSION_NOT_FOUND", "当前标签没有可用查询会话", query_id=call_id)
+            return reject("SESSION_NOT_FOUND", _CONNECTION_FAILURES["SESSION_NOT_FOUND"], "connection")
         if str(context.connection_id or "").strip() != session.connection_id:
-            return _failure("SCOPE_DENIED", "当前标签会话与运行目标不一致", query_id=call_id)
+            return reject("SCOPE_DENIED", "当前标签会话与运行目标不一致", "connection")
 
         request = QueryRequest(
             session_id=session.session_id,
@@ -103,6 +118,7 @@ class AgentQueryTool:
             parameters=parameters,
             limits={"row_limit": row_limit, **_deadline_limit(cancellation)},
         )
+        future = None
         try:
             tracked_method = getattr(self.query_executor, "execute_tracked", None)
             if callable(tracked_method):
@@ -140,7 +156,18 @@ class AgentQueryTool:
         except Exception:
             # Driver and executor details stay on the host side.
             return _failure("QUERY_FAILED", "只读查询失败", query_id=call_id)
-        return _as_tool_result(raw_result, call_id)
+        result = _as_tool_result(raw_result, call_id)
+        if result.ok:
+            cancelled = getattr(cancellation, "is_cancelled", None)
+            if callable(cancelled) and cancelled():
+                return _failure("CANCELLED", "已忽略取消后返回的查询结果", query_id=call_id)
+            current = self.session_manager.get_session(tab_id)
+            if (current is None or current.generation != session.generation
+                    or current.connection_id != session.connection_id):
+                return _failure("STALE_RESULT", "查询会话已变化，已忽略迟到结果", query_id=call_id)
+            if future is not None and not future.done():
+                return _failure("QUERY_FAILED", "查询工作线程尚未完成，结果无法核实", query_id=call_id)
+        return result
 
     execute = __call__
     run = __call__
@@ -237,7 +264,25 @@ def _as_tool_result(value: Any, query_id: str) -> ToolResult:
             }
         else:
             msg = str(getattr(value, "error_message", "") or "").strip()
-            data = {"message": msg} if msg else None
+            code = value.code
+            if code == "QUERY_FAILED":
+                known = msg.removeprefix("SQL 执行报错：").strip()
+                if known in _CONNECTION_FAILURES or known in _DRIVER_FAILURES:
+                    code = known
+            if code in _CONNECTION_FAILURES:
+                message, stage = _CONNECTION_FAILURES[code], "connection"
+            elif code in _DRIVER_FAILURES:
+                message, stage = "只读驱动执行失败，请检查驱动与只读权限。", "driver"
+            elif code == "POLICY_DENIED":
+                message, stage = "查询未通过执行器的只读策略。", "sql_policy"
+            else:
+                message, stage = {
+                    "ARGUMENT_INVALID": ("查询执行器拒绝了请求参数。", "arguments"),
+                    "TIMEOUT": ("只读查询超时。", None),
+                    "CAPABILITY_UNAVAILABLE": ("当前连接的只读查询能力不可用，请检查连接类型和驱动。", None),
+                    "STALE_RESULT": ("查询会话已变化，已忽略迟到结果。", None),
+                }.get(code, ("只读查询失败，具体原因未确认。", None))
+            return _failure(code, message, query_id=value.query_id or query_id, stage=stage)
         return ToolResult(
             ok=value.ok,
             code=value.code,
@@ -263,8 +308,10 @@ def _as_tool_result(value: Any, query_id: str) -> ToolResult:
     )
 
 
-def _failure(code: str, message: str, *, query_id: str | None = None) -> ToolResult:
-    return ToolResult(ok=False, code=code, data={"message": message}, query_id=query_id)
+def _failure(code: str, message: str, *, query_id: str | None = None,
+             stage: str | None = None) -> ToolResult:
+    limits = {"failure_stage": stage} if stage else {}
+    return ToolResult(ok=False, code=code, data={"message": message}, query_id=query_id, limits=limits)
 
 
 def _deadline_limit(cancellation: Any) -> dict[str, float]:

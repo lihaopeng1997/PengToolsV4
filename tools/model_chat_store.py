@@ -13,11 +13,15 @@ from config import MODEL_CHAT_DIR, ensure_config_dir
 
 INDEX_NAME = 'index.json'
 MAX_CONTEXT_MESSAGES = 30
-MAX_CONTEXT_CHARS = 12000
+MAX_CONTEXT_CHARS = 32000
 SYSTEM_PROMPT = (
     '你是内网助手。不要索要或复述密码、Token、连接串、抓包报文或客户隐私。'
     '用户若粘贴了敏感内容，只给出一般性帮助，不要把它写入你的假设为事实。'
 )
+
+
+class ChatContextTooLargeError(ValueError):
+    """The current user message alone exceeds the request budget."""
 
 
 def _now() -> str:
@@ -67,7 +71,7 @@ def _clean_message(raw) -> dict | None:
     role = str(raw.get('role') or '').strip().lower()
     if role not in ('user', 'assistant', 'system'):
         return None
-    return {
+    message = {
         'id': str(raw.get('id') or _new_id()),
         'role': role,
         'content': str(raw.get('content') or ''),
@@ -77,6 +81,11 @@ def _clean_message(raw) -> dict | None:
         'config_name': str(raw.get('config_name') or ''),
         'status': str(raw.get('status') or 'complete'),
     }
+    if role == 'user' and raw.get('has_images') is True:
+        message['has_images'] = True
+    if role == 'assistant' and raw.get('reply_to_id'):
+        message['reply_to_id'] = str(raw['reply_to_id'])
+    return message
 
 
 def _meta_from_session(session: dict) -> dict:
@@ -213,16 +222,29 @@ def append_message(session_id: str, role: str, content: str, **extra) -> dict | 
     if session is None:
         return None
     message = _clean_message({
+        'id': extra.get('message_id'),
         'role': role,
         'content': content,
         'model_config_id': extra.get('model_config_id') or session.get('model_config_id') or '',
         'model': extra.get('model') or session.get('model') or '',
         'config_name': extra.get('config_name') or '',
         'status': extra.get('status') or 'complete',
+        'has_images': extra.get('has_images'),
+        'reply_to_id': extra.get('reply_to_id'),
     })
     if message is None:
         return session
-    session['messages'].append(message)
+    messages = session['messages']
+    reply_to_id = message.get('reply_to_id')
+    if reply_to_id:
+        user_index = next((i for i, item in enumerate(messages)
+                           if item['id'] == reply_to_id and item['role'] == 'user'), None)
+        if user_index is None:
+            return None
+        turn_end = next((i for i in range(user_index + 1, len(messages)) if messages[i]['role'] == 'user'), len(messages))
+        messages.insert(turn_end, message)
+    else:
+        messages.append(message)
     if role == 'user' and not session.get('title_locked'):
         title = str(content or '').strip().replace('\n', ' ')
         if title:
@@ -248,28 +270,51 @@ def update_message(session_id: str, message_id: str, **fields) -> dict | None:
     return save_session(session)
 
 
-def trim_messages_for_request(messages, *, max_messages: int = MAX_CONTEXT_MESSAGES, max_chars: int = MAX_CONTEXT_CHARS) -> tuple[list[dict], bool]:
-    rows = [
-        item for item in (messages or [])
-        if isinstance(item, dict)
-        and item.get('role') != 'system'
-        and str(item.get('status') or '').lower() != 'pending'
-    ]
+def trim_messages_for_request(messages, *, max_messages: int = MAX_CONTEXT_MESSAGES,
+                              max_chars: int = MAX_CONTEXT_CHARS, regenerate: bool = False) -> tuple[list[dict], bool]:
+    """Keep the latest question and the newest complete history that fits."""
+
+    turns: list[list[dict]] = []
     trimmed = False
-    while len(rows) > max_messages and len(rows) >= 2:
-        rows = rows[2:]
+    for item in messages or []:
+        if not isinstance(item, dict) or str(item.get('status') or '').lower() in {'pending', 'failed'}:
+            continue
+        role = item.get('role')
+        if role not in ('user', 'assistant'):
+            continue
+        row = {'role': role, 'content': str(item.get('content') or '')}
+        if role == 'user':
+            turns.append([row])
+        elif turns:
+            turns[-1].append(row)
+        else:
+            trimmed = True
+
+    payload = [{'role': 'system', 'content': SYSTEM_PROMPT}]
+    if not turns:
+        return payload, trimmed
+    latest = turns[-1]
+    if max_messages < 1 or len(latest[0]['content']) > max_chars:
+        raise ChatContextTooLargeError('Current question exceeds the chat context budget')
+    if regenerate:
+        latest = latest[:1]
+    latest_chars = sum(len(row['content']) for row in latest)
+    if len(latest) > max_messages or latest_chars > max_chars:
+        latest = latest[:1]
+        latest_chars = len(latest[0]['content'])
         trimmed = True
-    def packed():
-        total = 0
-        payload = [{'role': 'system', 'content': SYSTEM_PROMPT}]
-        for item in rows:
-            text = str(item.get('content') or '')
-            total += len(text)
-            payload.append({'role': item.get('role'), 'content': text})
-        return payload, total
-    payload, total = packed()
-    while total > max_chars and len(rows) >= 2:
-        rows = rows[2:]
-        trimmed = True
-        payload, total = packed()
+
+    kept = [latest]
+    message_count = len(latest)
+    char_count = latest_chars
+    for turn in reversed(turns[:-1]):
+        turn_chars = sum(len(row['content']) for row in turn)
+        if message_count + len(turn) > max_messages or char_count + turn_chars > max_chars:
+            trimmed = True
+            break
+        kept.append(turn)
+        message_count += len(turn)
+        char_count += turn_chars
+    for turn in reversed(kept):
+        payload.extend(turn)
     return payload, trimmed

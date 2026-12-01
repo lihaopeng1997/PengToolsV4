@@ -22,13 +22,16 @@ LOG_BACKUPS = 2
 DIAGNOSTIC_VERSION = 'agent-20261023-v3'
 _NUMERIC_FIELDS = frozenset('elapsed_ms turn_index sequence offset char_count total_chars text_chars reasoning_chars answer_chars tools native_calls recovered parsed returned schema_count schema_index keyword_len deadline_seconds request_bytes messages chunks received_bytes idle_ms retry input_chars output_tokens queries max_input_chars max_tokens'.split())
 _BOOL_FIELDS = frozenset(('ok', 'has_more', 'done', 'eof', 'cancelled', 'verified'))
-_NUMERIC_FIELDS = _NUMERIC_FIELDS | {'input_estimate', 'limit_bytes', 'messages_kept', 'messages_dropped', 'idle_timeout_seconds'}
+_NUMERIC_FIELDS = _NUMERIC_FIELDS | {'input_estimate', 'limit_bytes', 'messages_kept', 'messages_dropped', 'idle_timeout_seconds', 'argument_bytes', 'completed_steps'}
+_BOOL_FIELDS = _BOOL_FIELDS | {'dispatched', 'will_retry', 'length_signaled'}
 _TOOLS = frozenset('list_dir read_file search_code write_file edit_file delete_file run_test run_svn search_objects describe_object query_readonly redis_read mongo_read request_clarification'.split())
 _ENUM_FIELDS = {
     'capability': {'native_tools', 'strict_json', 'text_only', 'unknown'},
     'provider': {'intranet', 'deepseek', 'oracle', 'mysql', 'oceanbase_mysql', 'oceanbase_oracle', 'mongodb', 'redis', 'dameng'},
     'domain': {'programming', 'data_center'},
-    'stage': {'open', 'stream', 'completed', 'failed', 'cancelled'},
+    'stage': {'open', 'stream', 'finalize', 'completed', 'failed', 'cancelled', 'unknown'},
+    'failure_kind': {'tool_argument_bytes', 'output_length', 'large_file_arguments', 'missing_tool_name', 'missing_terminal', 'invalid_arguments'},
+    'failure_stage': {'arguments', 'sql_policy', 'connection', 'driver', 'projection', 'unknown'},
     'status': {'created', 'running', 'model_pending', 'tool_running', 'completed', 'failed', 'timeout', 'cancelled', 'budget_exhausted', 'needs_clarification', 'policy_blocked', 'ready', 'blocked', 'deferred'},
     'finish_reason': {'stop', 'tool_calls', 'function_call', 'length', 'max_tokens', 'content_filter'},
     'reason': {'time', 'bytes', 'input_chars', 'output_tokens', 'model_turns', 'tool_calls', 'queries', 'final_request_input_bytes', 'context_anchors_too_large', 'incomplete_history', 'REPEATED_TOOL_CALL'},
@@ -37,6 +40,11 @@ _ENUM_FIELDS['reason'].update({'auto_compacted', 'memory_compacted', 'memory_omi
                              'within_application_budget_window_unknown', 'within_known_input_budget',
                              'trimmed_to_application_budget_window_unknown', 'trimmed_to_known_input_budget'})
 _CODES = frozenset('OK CANCELLED TIMEOUT QUERY_TIMEOUT QUERY_FAILED CONNECTOR_UNAVAILABLE CONNECTION_FAILED CAPABILITY_UNAVAILABLE POLICY_DENIED ARGUMENT_INVALID INVALID_TOOL_ARGUMENTS TOOL_FAILED TOOL_EXECUTION_FAILED MODEL_FAILED MODEL_TIMEOUT MODEL_PROTOCOL_ERROR MODEL_TRANSPORT_ERROR RUNTIME_FAILED SCOPE_DENIED SQL_INVALID MULTI_STATEMENT DIALECT_UNSUPPORTED PROFILE_CHANGED QUERY_OWNER_PENDING QUERY_OWNER_FAILED READONLY_UNVERIFIED SQL_POLICY_DENIED RESULT_REDACTION_FAILED REPEATED_TOOL_CALL REQUEST_INPUT_LIMIT_EXCEEDED'.split())
+_CODES |= {'CONNECT_FAILED', 'PROFILE_UNAVAILABLE', 'PROFILE_MISMATCH', 'SECRET_UNAVAILABLE',
+           'READONLY_INIT_FAILED', 'READONLY_DRIVER_CALL_FAILED', 'READONLY_QUERY_FAILED',
+           'READ_GUARD_NOT_READY', 'SESSION_NOT_FOUND', 'STALE_RESULT', 'STALE_GENERATION',
+           'REPEATED_QUERY_BLOCKED', 'REPEATED_QUERY_FAILURE', 'USER_DECLINED_FILE_CHANGE',
+           'MODEL_RESPONSE_INTERRUPTED', 'ARTIFACT_INCOMPLETE'}
 
 
 def _safe_fields(fields: dict) -> dict:
@@ -53,7 +61,7 @@ def _safe_fields(fields: dict) -> dict:
             safe[key] = value if value in _TOOLS else 'other'
         elif key in _ENUM_FIELDS and isinstance(value, str):
             safe[key] = value if value in _ENUM_FIELDS[key] else 'other'
-        elif key == 'code' and isinstance(value, str):
+        elif key in ('code', 'first_error_code') and isinstance(value, str):
             safe[key] = value if value in _CODES else 'OTHER'
         elif key == 'error_type' and isinstance(value, str):
             # Callers pass type(error).__name__, never exception text.

@@ -156,8 +156,17 @@ def _non_empty_lines(text: str) -> list[str]:
     return [line.strip() for line in str(text or '').splitlines() if line.strip()]
 
 
+REPORT_LINE_NUMBER = re.compile(r'^\s*(\d+)(?:[、)）]|\.(?!\d))\s*')
+_IMAGE_TEXT = re.compile(r'\[图片\]|\ufffc')
+
+
 def _clean_note_line(line: str) -> str:
-    return str(line or '').strip().lstrip('-•*· ').strip()
+    text = str(line or '').strip().lstrip('-•*· ')
+    return REPORT_LINE_NUMBER.sub('', text, count=1).strip()
+
+
+def _note_match_text(line: str) -> str:
+    return ' '.join(_IMAGE_TEXT.sub(' ', _clean_note_line(line)).split())
 
 
 def normalize_report(report) -> dict:
@@ -197,15 +206,29 @@ def append_report_line(report: dict | None, field: str, text: str) -> dict:
     if not line:
         return entry
     existing = str(entry.get(field) or '').strip()
-    new_plain = f'{existing}\n{line}' if existing else line
+    prior = [part for part in _non_empty_lines(existing) if _note_match_text(part)]
+    number = max([len(prior)] + [
+        int(match[1]) for part in prior if (match := REPORT_LINE_NUMBER.match(part))
+    ])
+    additions = []
+    for part in _non_empty_lines(line):
+        match = REPORT_LINE_NUMBER.match(part)
+        if match:
+            number = max(number, int(match[1]))
+        else:
+            number += 1
+            part = f'{number}. {part}'
+        additions.append(part)
+    new_plain = '\n'.join(([existing] if existing else []) + additions)
     entry[field] = new_plain
 
     html_key = f'{field}_html'
     existing_html = str(entry.get(html_key) or '').strip()
     if existing_html and '<img' in existing_html.lower():
-        para = f'<p>{html.escape(line)}</p>'
+        para = plain_to_html('\n'.join(additions))
         if re.search(r'</\s*body\s*>', existing_html, flags=re.I):
-            entry[html_key] = re.sub(r'(</\s*body\s*>)', para + r'\1', existing_html, count=1, flags=re.I)
+            entry[html_key] = re.sub(r'</\s*body\s*>', lambda match: para + match[0],
+                                     existing_html, count=1, flags=re.I)
         else:
             entry[html_key] = existing_html + para
     else:
@@ -213,33 +236,35 @@ def append_report_line(report: dict | None, field: str, text: str) -> dict:
     return entry
 
 
-def _remove_line_from_rich_html(html_val: str, target_clean: str, target_raw: str) -> str:
-    """从包含图片的 HTML 中移除匹配的一段纯文本，保留所有 <img> 标签。"""
-    block_re = re.compile(r'(<(?:p|div)\b[^>]*>)(.*?)(</(?:p|div)>)', flags=re.I | re.S)
+def _remove_line_from_rich_html(html_val: str, target: str, occurrence: int) -> str | None:
+    """只修改对应的叶子段落，文本和图片同段时保留所有标签。"""
+    block_re = re.compile(
+        r'<(p|div)\b[^>]*>((?:(?!</?(?:p|div)\b).)*)(</\1\s*>)', flags=re.I | re.S,
+    )
     removed = False
 
     def _repl(match):
-        nonlocal removed
+        nonlocal removed, occurrence
         if removed:
             return match.group(0)
-        full = match.group(0)
-        if '<img' in full.lower():
-            return full
-        inner_clean = _clean_note_line(plain_from_html(match.group(2)))
-        inner_raw = plain_from_html(match.group(2)).strip()
-        if (target_clean and inner_clean == target_clean) or (target_raw and inner_raw == target_raw):
+        inner = match.group(2)
+        segments = re.split(r'(<br\s*/?>)', inner, flags=re.I)
+        for index in range(0, len(segments), 2):
+            if _note_match_text(plain_from_html(segments[index])) != target:
+                continue
+            if occurrence:
+                occurrence -= 1
+                continue
             removed = True
-            return ''
-        return full
+            if len(segments) == 1 and '<img' not in inner.lower():
+                return ''
+            segments[index] = ''.join(re.findall(r"""<(?:[^'"<>]|"[^"]*"|'[^']*')+>""", segments[index]))
+            opening = match[0][:match.start(2) - match.start()]
+            return opening + ''.join(segments) + match[3]
+        return match[0]
 
     updated = block_re.sub(_repl, html_val)
-    if removed:
-        return updated
-    # 兜底：若该行和图片在同一个段落里，仅删掉对应转义文本
-    escaped = html.escape(target_raw or target_clean)
-    if escaped and escaped in html_val:
-        return html_val.replace(escaped, '', 1)
-    return html_val
+    return updated if removed else None
 
 
 def remove_report_line(
@@ -252,62 +277,65 @@ def remove_report_line(
     """从日报记录中删除指定一行，并同步更新 *_html。返回 (updated_entry, removed)。"""
     entry = normalize_report(report or {})
     target_raw = str(text or '').strip()
-    target_clean = _clean_note_line(target_raw)
+    target_visible = ' '.join(_IMAGE_TEXT.sub(' ', target_raw).split())
+    target_texts = {target_visible}
+    if line_index is None:
+        target_texts.add(_note_match_text(target_raw))
+    target_texts.discard('')
 
-    if field in REPORT_FIELDS:
-        candidates = [field] + [f for f in REPORT_FIELDS if f != field]
-    else:
-        candidates = list(REPORT_FIELDS)
+    if (field and field not in REPORT_FIELDS) or (line_index is not None and not field):
+        return entry, False
+    candidates = (field,) if field else REPORT_FIELDS
 
-    idx_val: int | None = None
     if line_index is not None:
-        try:
-            idx_val = int(line_index)
-        except (TypeError, ValueError):
-            idx_val = None
+        if type(line_index) is not int and not (isinstance(line_index, str) and line_index.isdecimal()):
+            return entry, False
+        line_index = int(line_index)
 
+    matches: list[tuple[str, list[str], int]] = []
     for candidate in candidates:
-        block = str(entry.get(candidate) or '')
-        if not block.strip():
-            continue
-        raw_lines = block.splitlines()
-        indexed = [(i, _clean_note_line(ln), ln.strip()) for i, ln in enumerate(raw_lines) if _clean_note_line(ln)]
-        drop_raw_idx = None
-        removed_clean = ''
-        removed_raw = ''
+        raw_lines = str(entry.get(candidate) or '').splitlines()
+        indexed = [i for i, line in enumerate(raw_lines) if _clean_note_line(line)]
+        if line_index is not None:
+            # 下标和文案任一过期，都不能改删另一行。
+            indexed = [indexed[line_index]] if 0 <= line_index < len(indexed) else []
+        for raw_i in indexed:
+            raw_s = raw_lines[raw_i].strip()
+            if _note_match_text(raw_s) in target_texts or (target_raw and raw_s == target_raw):
+                matches.append((candidate, raw_lines, raw_i))
+            elif not target_raw and line_index is not None:
+                matches.append((candidate, raw_lines, raw_i))
 
-        # 优先按字段+下标精确匹配（带文案校验防并发误删）
-        if candidate == field and idx_val is not None and 0 <= idx_val < len(indexed):
-            raw_i, cleaned, raw_s = indexed[idx_val]
-            if not target_clean or cleaned == target_clean or raw_s == target_raw:
-                drop_raw_idx = raw_i
-                removed_clean = cleaned
-                removed_raw = raw_s
-
-        # 退化为按文案匹配
-        if drop_raw_idx is None and (target_clean or target_raw):
-            for raw_i, cleaned, raw_s in indexed:
-                if (target_clean and cleaned == target_clean) or (target_raw and raw_s == target_raw):
-                    drop_raw_idx = raw_i
-                    removed_clean = cleaned
-                    removed_raw = raw_s
-                    break
-
-        if drop_raw_idx is None:
-            continue
-
-        kept = [ln for i, ln in enumerate(raw_lines) if i != drop_raw_idx]
-        new_plain = '\n'.join(kept).strip()
-        entry[candidate] = new_plain
-        html_key = f'{candidate}_html'
-        existing_html = str(entry.get(html_key) or '').strip()
-        if existing_html and '<img' in existing_html.lower():
-            entry[html_key] = _remove_line_from_rich_html(existing_html, removed_clean, removed_raw)
-        else:
-            entry[html_key] = plain_to_html(new_plain)
-        return entry, True
-
-    return entry, False
+    if len(matches) != 1:
+        return entry, False
+    candidate, raw_lines, drop_raw_idx = matches[0]
+    html_key = f'{candidate}_html'
+    existing_html = str(entry.get(html_key) or '').strip()
+    kept = list(raw_lines)
+    if existing_html and '<img' in existing_html.lower():
+        clean_text = [_note_match_text(ln) for ln in raw_lines]
+        target = clean_text[drop_raw_idx]
+        if not target:
+            return entry, False
+        updated_html = _remove_line_from_rich_html(existing_html, target, clean_text[:drop_raw_idx].count(target))
+        if updated_html is None:
+            return entry, False
+        kept[drop_raw_idx] = ' '.join(_IMAGE_TEXT.findall(kept[drop_raw_idx]))
+        entry[html_key] = updated_html
+    else:
+        kept.pop(drop_raw_idx)
+        if all(REPORT_LINE_NUMBER.match(ln) for ln in raw_lines if ln.strip()):
+            index = 0
+            for i, line in enumerate(kept):
+                cleaned = _clean_note_line(line)
+                if cleaned:
+                    index += 1
+                    kept[i] = f'{index}. {cleaned}'
+                elif REPORT_LINE_NUMBER.match(line):
+                    kept[i] = ''
+        entry[html_key] = plain_to_html('\n'.join(kept))
+    entry[candidate] = '\n'.join(kept).strip()
+    return entry, True
 
 
 def is_report_empty(report: dict | None) -> bool:
@@ -557,7 +585,10 @@ def quick_jot_context(
     reports = load_reports(reports_path)
     drafts = load_drafts(drafts_path)
     today_source = drafts.get(today_key) if today_key in drafts else reports.get(today_key)
-    today_items = extract_day_items(today_source)
+    today_items = [
+        {**item, 'source': 'draft' if today_key in drafts else 'report'}
+        for item in extract_day_items(today_source)
+    ]
     existing_texts = {item['text'] for item in today_items}
 
     yesterday_source = drafts.get(yesterday_key) if yesterday_key in drafts else reports.get(yesterday_key)

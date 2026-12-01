@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import mimetypes
 import os
+import uuid
 
 from PyQt6.QtCore import QRect, QRectF, QSize, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QCursor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
@@ -20,8 +21,10 @@ from PyQt6.QtWidgets import (
 
 from config import load_settings, save_settings
 from tools import harness_project
+from tools.agent_core.contracts import CancellationToken
 from tools.intranet_llm import list_enabled_items, ping_model
 from tools.model_chat_store import (
+    ChatContextTooLargeError, MAX_CONTEXT_CHARS,
     append_message, create_session, delete_session, load_index,
     load_session, rename_session, search_sessions, trim_messages_for_request,
     update_message,
@@ -41,6 +44,12 @@ MAX_IMAGE_FILE_SIZE = 4 * 1024 * 1024  # 4 MB
 MAX_ATTACHMENTS = 5
 CHAT_BUBBLE_RATIO = 0.72
 CHAT_BUBBLE_RATIO_CAP = 0.78
+
+
+def _vision_content(text: str, images: list[dict]) -> list[dict]:
+    blocks = [{'type': 'text', 'text': text}] if text else []
+    blocks.extend({'type': 'image_url', 'image_url': {'url': image['data_uri']}} for image in images)
+    return blocks
 
 
 def chat_bubble_max_width(viewport_width: int, *, ratio: float = CHAT_BUBBLE_RATIO) -> int:
@@ -165,7 +174,10 @@ class _ChatWorker(QThread):
         super().__init__()
         self.messages = messages
         self.cfg = cfg
-        self.cancelled = False
+        self.cancellation = CancellationToken()
+
+    def cancel(self):
+        self.cancellation.cancel()
 
     def run(self):
         from tools.ai_events import AiEvent, ReasoningBuffer, make_phase
@@ -179,7 +191,7 @@ class _ChatWorker(QThread):
 
             def on_delta(kind, text):
                 nonlocal announced_thinking
-                if self.cancelled or not text:
+                if self.cancellation.is_cancelled() or not text:
                     return
                 if kind == 'reasoning':
                     reasoning.add(text)
@@ -191,13 +203,15 @@ class _ChatWorker(QThread):
                 if kind == 'text':
                     self.ai_event.emit(AiEvent(kind='text_delta', text=text))
 
-            text = chat_completions(scrub_chat_messages(self.messages), cfg=self.cfg, on_delta=on_delta)
-            if self.cancelled:
+            text = chat_completions(
+                scrub_chat_messages(self.messages), cfg=self.cfg, on_delta=on_delta, cancellation=self.cancellation,
+            )
+            if self.cancellation.is_cancelled():
                 return
             self.ai_event.emit(AiEvent(kind='finished', text=text))
             self.completed.emit(text)
         except Exception as exc:
-            if self.cancelled:
+            if self.cancellation.is_cancelled():
                 return
             message = redact_error(str(exc))
             self.ai_event.emit(AiEvent(kind='failed', text=message))
@@ -220,6 +234,7 @@ class ModelChatPanel(QWidget):
         super().__init__()
         self.language = language
         self._worker = None
+        self._stale_workers: list[_ChatWorker] = []
         self._ping_worker = None
         self._live_answer = ''
         self._pending_body = None
@@ -229,6 +244,7 @@ class ModelChatPanel(QWidget):
         self._stop_requested = False
         self._text_attachments: list[dict] = []
         self._image_attachments: list[dict] = []
+        self._retry_image_input: tuple[str, str, list[dict]] | None = None
         self._setup_ui()
         self.set_language(language)
         self._reload_models()
@@ -425,6 +441,8 @@ class ModelChatPanel(QWidget):
         if hasattr(self, 'skill_action'):
             self.skill_action.setText('Skill 管理…' if zh else 'Manage skills…')
         self.model_combo.setPlaceholderText('未配置模型' if zh else 'No model')
+        if hasattr(self, 'model_pill'):
+            self.model_pill.sync()
         self.new_btn.setText('新建会话' if zh else 'New session')
         self.rename_btn.setText('重命名' if zh else 'Rename')
         self.delete_btn.setText('删除' if zh else 'Delete')
@@ -433,6 +451,7 @@ class ModelChatPanel(QWidget):
         self.banner_text.setText('内网模型响应仅供参考，请勿用于非授权环境' if zh else 'Intranet model output is for reference only.')
         self.banner_close.setText('我知道了' if zh else 'Dismiss')
         self.empty.findChild(QLabel).setText('还没有对话' if zh else 'No conversation yet')
+        self._sync_trim_hint()
         self._sync_running_state()
 
     def _sync_running_state(self):
@@ -570,6 +589,8 @@ class ModelChatPanel(QWidget):
                     self.model_combo.setCurrentIndex(idx)
                     break
         self.model_combo.blockSignals(False)
+        if hasattr(self, 'model_pill'):
+            self.model_pill.sync()
         self._sync_send_enabled()
 
     def _current_model(self) -> dict | None:
@@ -587,7 +608,7 @@ class ModelChatPanel(QWidget):
     def _sync_send_enabled(self):
         has_model = self._current_model() is not None
         has_content = bool(self.input.toPlainText().strip()) or bool(self._text_attachments) or bool(self._image_attachments)
-        if not self._is_running:
+        if not self._is_running and not self._stop_requested:
             self.send_btn.setEnabled(has_model and has_content)
 
     def _show_session_menu(self, point):
@@ -648,11 +669,14 @@ class ModelChatPanel(QWidget):
 
     def _on_session_changed(self, current, _previous):
         if not current:
+            self.trim_hint.hide()
             return
         sid = current.data(Qt.ItemDataRole.UserRole)
         if sid:
             if self._is_running:
                 self._stop()
+            if sid != (self._session or {}).get('id'):
+                self._retry_image_input = None
             self._session = load_session(sid)
             self._render_messages()
             self._sync_send_enabled()
@@ -660,6 +684,7 @@ class ModelChatPanel(QWidget):
     def _new_session(self):
         if self._is_running:
             self._stop()
+        self._retry_image_input = None
         model = self._current_model()
         mid = str(model.get('id') or '') if model else ''
         mname = str(model.get('model') or '') if model else ''
@@ -695,8 +720,11 @@ class ModelChatPanel(QWidget):
             danger=True,
         ):
             return
+        if self._is_running:
+            self._stop()
         sid = self._session.get('id')
         delete_session(sid)
+        self._retry_image_input = None
         self._session = None
         self._reload_sessions()
         self._render_messages()
@@ -718,15 +746,40 @@ class ModelChatPanel(QWidget):
         bubble._panel_bound = True
         if bubble.role == 'user':
             return
-        bubble.retry_requested.connect(self._regenerate)
+        bubble.retry_requested.connect(lambda message_id=bubble.message_id: self._regenerate(message_id))
         bubble.copy_error_requested.connect(self._copy_error)
 
     def _copy_error(self, text: str) -> None:
         self._copy(redact_error(str(text or '')))
 
-    def _render_messages(self):
-        """Full rebuild only when the open session changes."""
+    def _sync_trim_hint(self, trimmed: bool | None = None):
+        if trimmed is None:
+            try:
+                _, trimmed = trim_messages_for_request((self._session or {}).get('messages') or [])
+            except ChatContextTooLargeError:
+                trimmed = False
+        self.trim_hint.setText(
+            '仅裁剪发给模型的早期轮次，本地完整记录未删除。' if self.language == 'zh' else
+            'Only earlier turns sent to the model were trimmed. Your full local history is kept.'
+        )
+        self.trim_hint.setVisible(trimmed)
 
+    def _prepare_chat_request(self, messages, *, regenerate: bool = False):
+        try:
+            payload, trimmed = trim_messages_for_request(messages, regenerate=regenerate)
+        except ChatContextTooLargeError:
+            zh = self.language == 'zh'
+            show_warning(
+                self, '本次问题过长' if zh else 'This question is too long',
+                f'问题与文本附件合计超过 {MAX_CONTEXT_CHARS:,} 字符。请缩短内容或分次发送。' if zh else
+                f'The question and text attachments exceed {MAX_CONTEXT_CHARS:,} characters. Shorten or split the message.',
+            )
+            return None
+        return payload, trimmed
+
+    def _render_messages(self, *, trimmed: bool | None = None):
+        """Rebuild the open session after a switch or an insertion in its history."""
+        self._sync_trim_hint(trimmed)
         self.controller.detach()
         messages = list((self._session or {}).get('messages') or [])
         if not self._session or not messages:
@@ -784,6 +837,13 @@ class ModelChatPanel(QWidget):
             img_tags = ', '.join(f'[{img["name"]}]' for img in self._image_attachments)
             stored_text = f"{stored_text}\n(已附加图片: {img_tags})" if stored_text else f"(已附加图片: {img_tags})"
 
+        prior = list((self._session or {}).get('messages') or [])
+        request = self._prepare_chat_request([*prior, {'role': 'user', 'content': full_text}])
+        if request is None:
+            return
+        payload, trimmed = request
+        self._sync_trim_hint(trimmed)
+
         if self._session is None:
             self._session = create_session(model_config_id=str(model.get('id') or ''), model=str(model.get('model') or ''))
 
@@ -794,32 +854,20 @@ class ModelChatPanel(QWidget):
         self._session = append_message(
             self._session.get('id'), 'user', stored_text,
             model_config_id=model.get('id'), model=model.get('model'), config_name=model.get('name'),
+            has_images=has_images,
         )
+        user_id = self._session['messages'][-1]['id']
         pending = append_message(
             self._session.get('id'), 'assistant', '',
             model_config_id=model.get('id'), model=model.get('model'),
-            config_name=model.get('name'), status='pending',
+            config_name=model.get('name'), status='pending', reply_to_id=user_id,
         )
         self._session = pending
         self._pending_id = str((pending.get('messages') or [{}])[-1].get('id') or '')
-        payload, trimmed = trim_messages_for_request(self._session.get('messages') or [])
-        self.trim_hint.setVisible(trimmed)
-        self.trim_hint.setText(
-            '早期消息已为上下文长度裁剪，本地完整记录未删除' if zh else
-            'Older messages trimmed for context; local history is kept.'
-        )
-
         # 若带图片，只在当前向 LLM 发送的请求 payload 内存中组装 multi-modal blocks
-        if has_images and supports_vision and payload:
-            for p_msg in reversed(payload):
-                if p_msg.get('role') == 'user':
-                    blocks = []
-                    if full_text:
-                        blocks.append({'type': 'text', 'text': full_text})
-                    for img in img_refs:
-                        blocks.append({'type': 'image_url', 'image_url': {'url': img['data_uri']}})
-                    p_msg['content'] = blocks
-                    break
+        if has_images:
+            payload[-1]['content'] = _vision_content(full_text, img_refs)
+            self._retry_image_input = (user_id, full_text, img_refs)
 
         self._show_chat()
         rows = list(self._session.get('messages') or [])
@@ -836,8 +884,6 @@ class ModelChatPanel(QWidget):
         cfg['enabled'] = True
         self._request_gen = int(getattr(self, '_request_gen', 0)) + 1
         gen = self._request_gen
-        if not hasattr(self, '_stale_workers'):
-            self._stale_workers = []
         self._is_running = True
         self._stop_requested = False
         self._sync_running_state()
@@ -869,10 +915,13 @@ class ModelChatPanel(QWidget):
         self._on_chat_fail(message)
 
     def _on_chat_done_for_gen(self, gen: int, worker) -> None:
-        stale = getattr(self, '_stale_workers', None)
-        if isinstance(stale, list) and worker in stale:
-            stale.remove(worker)
+        if worker in self._stale_workers:
+            self._stale_workers.remove(worker)
         if gen != getattr(self, '_request_gen', 0):
+            if self._stop_requested and not self._stale_workers and not self._is_running:
+                self._stop_requested = False
+                self.ping_status.setText('请求已停止' if self.language == 'zh' else 'The request was stopped.')
+                self._sync_running_state()
             return
         self._on_chat_done()
 
@@ -948,13 +997,8 @@ class ModelChatPanel(QWidget):
         self._stop_requested = True
         worker = self._worker
         if worker is not None:
-            worker.cancelled = True
-            stale = getattr(self, '_stale_workers', None)
-            if stale is None:
-                stale = []
-                self._stale_workers = stale
-            if worker not in stale:
-                stale.append(worker)
+            worker.cancel()
+            self._stale_workers.append(worker)
             self._worker = None
         text = ''
         bubble = self.chat.bubble(self._pending_id) if self._pending_id else None
@@ -973,40 +1017,76 @@ class ModelChatPanel(QWidget):
             )
             if updated is not None:
                 self._session = updated
-        # BUG-024: 请求代次已递增并隔离旧线程，UI 立即恢复可发送终态
+        # Keep this panel from dispatching a replacement while its old HTTP request is closing.
         self._is_running = False
-        self._stop_requested = False
+        self._stop_requested = bool(self._stale_workers)
         self._pending_id = ''
-        self.ping_status.setText('请求已停止' if zh else 'The request was stopped.')
+        if self._stop_requested:
+            self.ping_status.setText('正在关闭模型请求…' if zh else 'Closing the model request…')
+        else:
+            self.ping_status.setText('请求已停止' if zh else 'The request was stopped.')
         self._sync_running_state()
 
-    def _regenerate(self):
-        if not self._session or self._is_running:
+    def _regenerate(self, message_id: str | None = None):
+        if not self._session or self._is_running or self._stop_requested:
             return
         messages = list(self._session.get('messages') or [])
-        last_user = ''
-        for msg in reversed(messages):
-            if msg.get('role') == 'user':
-                last_user = str(msg.get('content') or '')
-                break
-        if not last_user:
+        end = len(messages)
+        reply_to_id = None
+        if message_id:
+            retry_index = next((i for i, item in enumerate(messages)
+                                if item.get('id') == message_id and item.get('role') == 'assistant'), None)
+            if retry_index is None:
+                return
+            end = retry_index
+            reply_to_id = messages[retry_index].get('reply_to_id')
+        user_index = next((i for i in range(end - 1, -1, -1) if messages[i].get('role') == 'user'
+                           and (not reply_to_id or messages[i].get('id') == reply_to_id)), None)
+        if user_index is None:
             return
+        user = messages[user_index]
+        user_id = user['id']
+        prompt = str(user.get('content') or '')
+        footer = prompt.rsplit('\n', 1)[-1]
+        had_images = user.get('has_images') is True or (
+            footer.startswith('(已附加图片: [') and footer.endswith('])')
+        )
         model = self._current_model()
         if model is None:
             return
+        images = []
+        if had_images:
+            zh = self.language == 'zh'
+            cached = self._retry_image_input
+            if cached is None or cached[0] != user_id:
+                show_warning(self, '请重新附加原图片' if zh else 'Attach the original images again',
+                             '原图片当前不可用。请重新添加图片并发送原问题。' if zh else
+                             'The original images are unavailable. Attach them and send the question again.')
+                return
+            if not model.get('supports_vision'):
+                show_warning(self, '请选择支持视觉的模型' if zh else 'Select a vision model',
+                             '重试原问题需要识别图片。' if zh else 'Retrying this question requires image input.')
+                return
+            _, prompt, images = cached
+        if not prompt and not images:
+            return
+        request = self._prepare_chat_request([*messages[:user_index], {**user, 'content': prompt}], regenerate=True)
+        if request is None:
+            return
+        payload, trimmed = request
+        if images:
+            payload[-1]['content'] = _vision_content(prompt, images)
+        pending_id = uuid.uuid4().hex
         pending = append_message(
             self._session.get('id'), 'assistant', '',
             model_config_id=model.get('id'), model=model.get('model'),
-            config_name=model.get('name'), status='pending',
+            config_name=model.get('name'), status='pending', reply_to_id=user_id, message_id=pending_id,
         )
+        if pending is None:
+            return
         self._session = pending
-        self._pending_id = str((pending.get('messages') or [{}])[-1].get('id') or '')
-        payload, trimmed = trim_messages_for_request(self._session.get('messages') or [])
-        self.trim_hint.setVisible(trimmed)
-        self._show_chat()
-        bubble = self.chat.append_message((self._session.get('messages') or [])[-1])
-        self._bind_bubble(bubble)
-        self.controller.attach(bubble)
+        self._pending_id = pending_id
+        self._render_messages(trimmed=trimmed)
         self._start_worker(payload, model)
 
     def _set_ping_state(self, state: str, label: str, tooltip: str = ''):
@@ -1077,6 +1157,10 @@ class _SkillManagerDialog(QDialog):
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(10)
 
+        self.manifest_warning = QLabel()
+        self.manifest_warning.setWordWrap(True)
+        self.manifest_warning.hide()
+        root.addWidget(self.manifest_warning)
         self.list_widget = QListWidget()
         self.list_widget.setProperty('prismDialogList', True)
         self.list_widget.currentItemChanged.connect(self._on_selection_changed)
@@ -1120,9 +1204,17 @@ class _SkillManagerDialog(QDialog):
         return data if isinstance(data, dict) else None
 
     def _reload(self):
+        warning = ''
+        try:
+            tasks = harness_project.list_tasks(strict=True)
+        except harness_project.SkillManifestError as exc:
+            tasks = []
+            warning = str(exc) if self.zh else 'The skill manifest could not be read. Repair skills.json or restore a backup.'
+        self.manifest_warning.setText(warning)
+        self.manifest_warning.setVisible(bool(warning))
+        self.add_btn.setEnabled(not warning)
         self.list_widget.blockSignals(True)
         self.list_widget.clear()
-        tasks = harness_project.list_tasks()
         for task in tasks:
             label = self._format_task(task)
             item = QListWidgetItem(label)
@@ -1136,9 +1228,10 @@ class _SkillManagerDialog(QDialog):
     def _format_task(self, task: dict) -> str:
         source = '内置' if task.get('builtin') else '用户'
         state = '启用' if task.get('enabled', True) else '停用'
+        scope = {'agent_workbench': 'Agent 工作台', 'quick_task': '快捷任务'}.get(task.get('scope'), '未知入口')
         title = task.get('title') or task.get('task') or ''
         desc = task.get('desc') or ''
-        parts = [f'{title}（{task.get("task")}）', source, state]
+        parts = [f'{title}（{task.get("task")}）', source, state, scope]
         if desc:
             parts.append(desc)
         return ' · '.join(parts)
@@ -1187,14 +1280,17 @@ class _SkillManagerDialog(QDialog):
         )
         if not ok:
             return
-        existing = {t.get('task') for t in harness_project.list_tasks()}
-        if task_name in existing:
-            show_error(self, 'skill 管理' if zh else 'Skills', 'task 已存在：' + task_name)
+        scope_options = ['快捷任务', 'Agent 工作台'] if zh else ['Quick tasks', 'Agent workbench']
+        entry, ok = QInputDialog.getItem(
+            self, '适用入口' if zh else 'Skill entry',
+            '用于' if zh else 'Use in', scope_options, 0, False,
+        )
+        if not ok:
             return
+        scope = 'agent_workbench' if entry == scope_options[1] else 'quick_task'
         try:
-            harness_project.install_skill(path)
-            harness_project.add_task(task_name, _basename(path), str(title).strip(), str(desc).strip())
-        except ValueError as exc:
+            harness_project.import_task(path, task_name, str(title).strip(), str(desc).strip(), scope=scope)
+        except (OSError, ValueError) as exc:
             show_error(self, 'skill 管理' if zh else 'Skills', str(exc))
             return
         self._reload()
@@ -1254,11 +1350,7 @@ class _SkillManagerDialog(QDialog):
             return
         try:
             harness_project.remove_task(task.get('task'), delete_file=True)
-        except ValueError as exc:
+        except (OSError, ValueError) as exc:
             show_error(self, 'skill 管理' if zh else 'Skills', str(exc))
             return
         self._reload()
-
-
-def _basename(path: str) -> str:
-    return os.path.basename(str(path or ''))
