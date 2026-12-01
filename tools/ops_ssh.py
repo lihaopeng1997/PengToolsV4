@@ -10,6 +10,7 @@ import re
 import shlex
 import socket
 import stat as stat_mod
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -54,6 +55,10 @@ SERVER_STORE_VERSION = 2
 
 class OpsSshError(Exception):
     """SSH / 日志导出业务错误。"""
+
+
+class OpsExportCancelled(OpsSshError):
+    """用户主动取消日志导出。"""
 
 
 def paramiko_available() -> bool:
@@ -737,15 +742,22 @@ def export_keyword_dir(export_dir: str, keyword: str) -> str:
     return path
 
 
+_EXTRA_REMOTE_FILE_EXTS = (
+    '.err', '.nohup', '.xml', '.json', '.csv', '.gz', '.zip',
+    '.tar', '.tgz', '.yaml', '.yml', '.conf', '.cfg', '.properties',
+)
+
+
 def looks_like_remote_file_path(path: str) -> bool:
-    """粗判是否像具体日志文件（而非目录）。"""
+    """粗判是否像具体日志文件（而非带版本号的目录名，如 app-v1.2）。"""
     p = str(path or '').rstrip('/\\')
     if not p:
         return False
     name = p.rsplit('/', 1)[-1]
     if not name or name in ('.', '..'):
         return False
-    return _looks_like_log_file(name) or ('.' in name and not name.startswith('.'))
+    lower = name.lower()
+    return _looks_like_log_file(name) or lower.endswith(_EXTRA_REMOTE_FILE_EXTS)
 
 
 def resolve_remote_log_file(client, path: str) -> str:
@@ -773,10 +785,18 @@ def extract_log_from_server(
     password_override: str | None = None,
     service_name: str = '',
     service_id: str = '',
+    cancel_event: threading.Event | None = None,
+    total_timeout_sec: int | None = None,
 ) -> dict:
     """连接单机，流式截取日志到本地。返回结果字典（可 JSON 化）。"""
     if not paramiko_available():
         raise OpsSshError('未安装 paramiko，请执行: pip install paramiko')
+
+    def _check_cancelled() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise OpsExportCancelled('已取消导出')
+
+    _check_cancelled()
 
     host = str(server.get('host') or '').strip()
     username = str(server.get('username') or '').strip()
@@ -803,16 +823,30 @@ def extract_log_from_server(
 
     port = int(server.get('port') or 22)
     timeout = max(5, min(300, int(timeout_sec or 30)))
+    total_cap = max(timeout * 4, 180) if total_timeout_sec is None else max(timeout, int(total_timeout_sec))
     started = datetime.now().isoformat(timespec='seconds')
     local_path = ''
+    total = 0
     client = None
+    channel = None
+
+    def _cleanup_empty_file(bytes_written: int) -> None:
+        if local_path and bytes_written == 0:
+            try:
+                if os.path.isfile(local_path):
+                    os.remove(local_path)
+            except OSError:
+                pass
 
     try:
+        _check_cancelled()
         # 与会话连接共用：密码 / keyboard-interactive / 私钥（含密码被禁用时的自动回退）
         client = open_ssh_client(server, password_override=password_override, timeout_sec=timeout)
+        _check_cancelled()
         # 仅当路径不是明确日志文件时，才作为目录列取最新 .log，避免对 70MB+ 大文件做多余目录枚举
         if not looks_like_remote_file_path(path):
             path = resolve_remote_log_file(client, path)
+        _check_cancelled()
         local_path = os.path.join(
             target_dir,
             local_export_filename(
@@ -833,7 +867,7 @@ def extract_log_from_server(
         except Exception:
             pass
         channel = stdout.channel
-        channel.settimeout(min(2.0, float(timeout)))
+        channel.settimeout(min(0.5, float(timeout)))
         header = (
             f'# PengTools log extract\n'
             f'# host={host} name={server.get("name")}\n'
@@ -858,7 +892,9 @@ def extract_log_from_server(
         has_non_ws = False
         truncated_cap = False
         max_bytes = 64 * 1024 * 1024  # 单机 64MB 流式落盘上限，零内存堆积
-        idle_deadline = time.monotonic() + timeout
+        now_mono = time.monotonic()
+        idle_deadline = now_mono + timeout
+        total_deadline = now_mono + total_cap
 
         def _decode_piece(raw_bytes: bytes, final: bool = False) -> str:
             nonlocal decoder, using_gbk
@@ -873,11 +909,29 @@ def extract_log_from_server(
                     return decoder.decode(raw_bytes, final=final)
             return decoder.decode(raw_bytes, final=final)
 
+        def _close_channel() -> None:
+            if channel is not None:
+                try:
+                    channel.close()
+                except Exception:
+                    pass
+
         with open(local_path, 'wb') as stream:
             stream.write(header)
             while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    _close_channel()
+                    break
+                if time.monotonic() >= total_deadline:
+                    truncated_cap = True
+                    stream.write(f'\n...[truncated: total export time exceeded {total_cap}s]...\n'.encode('utf-8'))
+                    _close_channel()
+                    break
                 drained_any = False
                 while channel.recv_ready():
+                    if cancel_event is not None and cancel_event.is_set():
+                        _close_channel()
+                        break
                     piece = channel.recv(65536)
                     if not piece:
                         break
@@ -894,6 +948,13 @@ def extract_log_from_server(
                         truncated_cap = True
                         stream.write(b'\n...[truncated: output exceeded 64MB]...\n')
                         break
+                    if time.monotonic() >= total_deadline:
+                        truncated_cap = True
+                        stream.write(f'\n...[truncated: total export time exceeded {total_cap}s]...\n'.encode('utf-8'))
+                        break
+                if cancel_event is not None and cancel_event.is_set():
+                    _close_channel()
+                    break
                 while channel.recv_stderr_ready():
                     ep = channel.recv_stderr(65536)
                     if not ep:
@@ -904,10 +965,7 @@ def extract_log_from_server(
                         err_chunks.append(ep[: 8192 - err_total])
                         err_total += len(ep)
                 if truncated_cap:
-                    try:
-                        channel.close()
-                    except Exception:
-                        pass
+                    _close_channel()
                     break
                 if channel.exit_status_ready() and not channel.recv_ready() and not channel.recv_stderr_ready():
                     break
@@ -915,10 +973,7 @@ def extract_log_from_server(
                     break
                 if not drained_any:
                     if time.monotonic() >= idle_deadline:
-                        try:
-                            channel.close()
-                        except Exception:
-                            pass
+                        _close_channel()
                         raise OpsSshError(f'读取超时（{timeout}s）')
                     try:
                         piece = channel.recv(65536)
@@ -934,28 +989,32 @@ def extract_log_from_server(
                             if total >= max_bytes:
                                 truncated_cap = True
                                 stream.write(b'\n...[truncated: output exceeded 64MB]...\n')
-                                try:
-                                    channel.close()
-                                except Exception:
-                                    pass
+                                _close_channel()
                                 break
                         elif channel.closed or channel.exit_status_ready():
                             break
                     except socket.timeout:
+                        if cancel_event is not None and cancel_event.is_set():
+                            _close_channel()
+                            break
                         if channel.exit_status_ready() or channel.closed:
                             break
                         if time.monotonic() >= idle_deadline:
-                            try:
-                                channel.close()
-                            except Exception:
-                                pass
+                            _close_channel()
                             raise OpsSshError(f'读取超时（{timeout}s）')
-            tail_text = _decode_piece(b'', final=True)
-            if tail_text:
-                line_count += tail_text.count('\n')
-                if not has_non_ws and tail_text.strip():
-                    has_non_ws = True
-                stream.write(tail_text.encode('utf-8'))
+            if cancel_event is not None and cancel_event.is_set():
+                stream.flush()
+            else:
+                tail_text = _decode_piece(b'', final=True)
+                if tail_text:
+                    line_count += tail_text.count('\n')
+                    if not has_non_ws and tail_text.strip():
+                        has_non_ws = True
+                    stream.write(tail_text.encode('utf-8'))
+
+        if cancel_event is not None and cancel_event.is_set():
+            _cleanup_empty_file(total)
+            raise OpsExportCancelled('已取消导出')
 
         exit_status = 0
         if not truncated_cap and channel.exit_status_ready():
@@ -971,11 +1030,7 @@ def extract_log_from_server(
             line_count = 1
         # grep 无命中通常 exit 1，仍算成功（0 行）
         if exit_status not in (0, 1) and total == 0:
-            try:
-                if os.path.isfile(local_path):
-                    os.remove(local_path)
-            except OSError:
-                pass
+            _cleanup_empty_file(total)
             detail = err_text or f'远端退出码 {exit_status}'
             raise OpsSshError(detail[:500])
 
@@ -995,8 +1050,10 @@ def extract_log_from_server(
             'stderr': err_text[:300] if err_text else '',
         }
     except OpsSshError:
+        _cleanup_empty_file(total)
         raise
     except Exception as exc:
+        _cleanup_empty_file(total)
         raise OpsSshError(str(exc) or exc.__class__.__name__) from exc
     finally:
         close_ssh_client(client)
@@ -1016,6 +1073,7 @@ def extract_logs_parallel(
     max_workers: int = 4,
     on_result: Callable[[dict], None] | None = None,
     selected_keys: set[str] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> list[dict]:
     """多机 × 多服务路径并行导出。优先 jobs；否则从 servers 展开。"""
     if jobs is None:
@@ -1034,6 +1092,25 @@ def extract_logs_parallel(
         svc_name = str(job.get('service_name') or '')
         svc_id = str(job.get('service_id') or '')
         path = str(job.get('log_path') or '')
+        job_key = job.get('job_key') or make_job_key(str(server.get('id') or ''), svc_id)
+        if cancel_event is not None and cancel_event.is_set():
+            return {
+                'ok': False,
+                'cancelled': True,
+                'server_id': server.get('id'),
+                'server_name': server.get('name'),
+                'service_id': svc_id,
+                'service_name': svc_name,
+                'log_path': path,
+                'host': server.get('host'),
+                'local_path': '',
+                'line_count': 0,
+                'bytes': 0,
+                'exit_status': -1,
+                'message': '已取消导出',
+                'stderr': '',
+                'job_key': job_key,
+            }
         try:
             result = extract_log_from_server(
                 server,
@@ -1046,11 +1123,28 @@ def extract_logs_parallel(
                 timeout_sec=timeout_sec,
                 service_name=svc_name,
                 service_id=svc_id,
+                cancel_event=cancel_event,
             )
-            result['job_key'] = job.get('job_key') or make_job_key(
-                str(server.get('id') or ''), svc_id,
-            )
+            result['job_key'] = job_key
             return result
+        except OpsExportCancelled as exc:
+            return {
+                'ok': False,
+                'cancelled': True,
+                'server_id': server.get('id'),
+                'server_name': server.get('name'),
+                'service_id': svc_id,
+                'service_name': svc_name,
+                'log_path': path,
+                'host': server.get('host'),
+                'local_path': '',
+                'line_count': 0,
+                'bytes': 0,
+                'exit_status': -1,
+                'message': str(exc) or '已取消导出',
+                'stderr': '',
+                'job_key': job_key,
+            }
         except OpsSshError as exc:
             log_failure(logger, 'SSH_LOG_EXTRACT_FAILED', exc, level=logging.WARNING, with_message=True)
             logger.warning(
@@ -1071,7 +1165,7 @@ def extract_logs_parallel(
                 'exit_status': -1,
                 'message': str(exc),
                 'stderr': '',
-                'job_key': job.get('job_key') or '',
+                'job_key': job_key,
             }
         except Exception as exc:  # pragma: no cover
             log_failure(logger, 'SSH_LOG_EXTRACT_UNEXPECTED', exc)
@@ -1093,19 +1187,29 @@ def extract_logs_parallel(
                 'exit_status': -1,
                 'message': str(exc) or exc.__class__.__name__,
                 'stderr': '',
-                'job_key': job.get('job_key') or '',
+                'job_key': job_key,
             }
 
-    with ThreadPoolExecutor(max_workers=min(workers, len(jobs))) as pool:
-        futures = {pool.submit(_run_one, j): j for j in jobs}
-        for fut in as_completed(futures):
-            item = fut.result()
+    if len(jobs) == 1 or workers == 1:
+        for job in jobs:
+            item = _run_one(job)
             results.append(item)
             if on_result is not None:
                 try:
                     on_result(item)
                 except Exception as exc:
                     log_failure(logger, 'SSH_RESULT_CALLBACK_FAILED', exc)
+    else:
+        with ThreadPoolExecutor(max_workers=min(workers, len(jobs))) as pool:
+            futures = {pool.submit(_run_one, j): j for j in jobs}
+            for fut in as_completed(futures):
+                item = fut.result()
+                results.append(item)
+                if on_result is not None:
+                    try:
+                        on_result(item)
+                    except Exception as exc:
+                        log_failure(logger, 'SSH_RESULT_CALLBACK_FAILED', exc)
     order = {str(j.get('job_key') or i): i for i, j in enumerate(jobs)}
     results.sort(key=lambda r: order.get(str(r.get('job_key')), 9999))
     return results

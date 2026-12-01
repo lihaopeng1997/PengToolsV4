@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -24,6 +25,18 @@ from PyQt6.QtWidgets import (
 
 # 与需求管理「文件库」一致：系统文件夹/文件类型图标
 _REMOTE_FILE_ICON_PROVIDER = QFileIconProvider()
+_PREVIEW_MAX_BYTES = 256 * 1024
+_PREVIEW_MAX_LINE_CHARS = 2000
+_PREVIEW_MAX_LINES = 2000
+_DOWNLOAD_LARGE_WARN_BYTES = 100 * 1024 * 1024
+
+
+def _ops_file_dialog_options(*, dirs_only: bool = False) -> QFileDialog.Option:
+    """Windows + QtWebEngine 进程内规避原生 IFileOpenDialog COM 确认卡死/0x8001010e。"""
+    opts = QFileDialog.Option.DontUseNativeDialog
+    if dirs_only:
+        opts |= QFileDialog.Option.ShowDirsOnly
+    return opts
 
 from tools.ops_ssh import (
     DEFAULT_CATEGORY_NAME, UNCATEGORIZED_ID, OpsSshError,
@@ -98,9 +111,9 @@ class _SshTestWorker(QThread):
 
 
 class _ExportBridge(QObject):
-    result_ready = pyqtSignal(dict)
-    finished = pyqtSignal(list)
-    failed = pyqtSignal(str)
+    result_ready = pyqtSignal(int, dict)
+    finished = pyqtSignal(int, list)
+    failed = pyqtSignal(int, str)
 
 
 class _Worker(QThread):
@@ -513,6 +526,7 @@ class ServerEditorDialog(QDialog):
         path, _filter = QFileDialog.getOpenFileName(
             self, '选择私钥文件' if self.language == 'zh' else 'Choose private key',
             start if os.path.isdir(start) else os.path.expanduser('~'), 'All files (*)',
+            options=_ops_file_dialog_options(),
         )
         if path:
             self.key_path_edit.setText(path)
@@ -1049,6 +1063,10 @@ class OpsLogPanel(QWidget):
         self._categories: list[dict] = []
         self._category_filter = 'all'  # all | category_id
         self._running = False
+        self._export_gen = 0
+        self._export_cancel_event: threading.Event | None = None
+        self._export_cancel_requested = False
+        self._pick_log_worker: _Worker | None = None
         # 会话状态全部挂在终端标签上，禁止全局共用连接
         self._active_term_index: int | None = None
         self._restoring_session = False
@@ -3684,7 +3702,7 @@ class OpsLogPanel(QWidget):
             self.download_btn, self.use_path_btn, self.remote_tree, self.focus_term_btn,
             self.run_grep_btn, self.tail_btn, self.preview_btn,
         ]
-        if hasattr(self, 'session_export_btn'):
+        if hasattr(self, 'session_export_btn') and not self._running:
             widgets.append(self.session_export_btn)
         term = self._current_terminal()
         if term is not None:
@@ -3695,6 +3713,8 @@ class OpsLogPanel(QWidget):
                     w.setEnabled(bool(connected))
                 except Exception:
                     pass
+        if self._running:
+            self._sync_export_buttons()
         self._update_connect_button_text()
         self._refresh_exec_query_button()
 
@@ -4314,16 +4334,39 @@ class OpsLogPanel(QWidget):
         if not remote:
             show_warning(self, 'PengTools', '文件路径为空' if zh else 'Empty path')
             return
+        try:
+            remote_size = int(entry.get('size') or 0)
+        except (TypeError, ValueError):
+            remote_size = 0
+        if remote_size >= _DOWNLOAD_LARGE_WARN_BYTES:
+            size_mb = remote_size / (1024 * 1024)
+            if not confirm_action(
+                self,
+                '下载较大文件' if zh else 'Download large file',
+                (
+                    f'远端文件约 {size_mb:.1f} MB，整文件下载耗时较长，下载期间当前标签目录操作需等待。\n'
+                    '如果只需要查关键字，建议直接用「导出」流式截取。\n\n确认继续整文件下载？'
+                    if zh else
+                    f'The remote file is ~{size_mb:.1f} MB. Full SFTP download may take a while.\nContinue?'
+                ),
+                confirm_text='继续下载' if zh else 'Download',
+                danger=False,
+            ):
+                return
         name = safe_download_filename(str(entry.get('name') or remote))
-        start_dir = self.export_dir_edit.text().strip() if hasattr(self, 'export_dir_edit') else ''
+        from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
+        fallback_dir = self.export_dir_edit.text().strip() if hasattr(self, 'export_dir_edit') else ''
+        start_dir = get_dialog_start_dir('ops_log_export_dir', fallback_dir)
         start = os.path.join(start_dir, name) if start_dir else name
         local, _selected = QFileDialog.getSaveFileName(
             self,
             '下载到本机' if zh else 'Download to',
             start,
+            options=_ops_file_dialog_options(),
         )
         if not local:
             return
+        remember_dialog_path('ops_log_export_dir', local, is_directory=False)
         client = self._client
 
         def job():
@@ -4612,9 +4655,30 @@ class OpsLogPanel(QWidget):
         client = open_ssh_client(server, timeout_sec=30)
         return client, True
 
+    def _find_export_service_item(self, job_key: str):
+        """按稳定 job_key 查找导出树服务节点，避免异步回调操作失效 item。"""
+        if not job_key or not hasattr(self, 'export_server_list'):
+            return None
+
+        def _walk(node):
+            for i in range(node.childCount()):
+                ch = node.child(i)
+                d = ch.data(0, Qt.ItemDataRole.UserRole)
+                if isinstance(d, dict) and d.get('type') == 'service' and str(d.get('job_key') or '') == job_key:
+                    return ch, d
+                found = _walk(ch)
+                if found is not None:
+                    return found
+            return None
+
+        return _walk(self.export_server_list.invisibleRootItem())
+
     def _pick_remote_log_file(self, item, data):
-        """连接服务器列出候选日志文件供用户选择。"""
+        """后台连接服务器列出候选日志文件，避免在 UI 主线程同步卡死。"""
         zh = self.language == 'zh'
+        if self._pick_log_worker is not None and self._pick_log_worker.isRunning():
+            show_warning(self, 'PengTools', '正在获取日志文件列表，请稍候…' if zh else 'Listing log files…')
+            return
         server = self._find_server_by_id(str(data.get('server_id') or ''))
         if not server:
             show_warning(self, 'PengTools', '未找到服务器信息' if zh else 'Server not found')
@@ -4626,66 +4690,68 @@ class OpsLogPanel(QWidget):
         if not log_path:
             show_warning(self, 'PengTools', '该服务未配置日志路径' if zh else 'No log path')
             return
-        self.status_label.setText('正在获取日志文件列表…' if zh else 'Listing log files…')
-        from PyQt6.QtWidgets import QApplication
-        QApplication.processEvents()
+        job_key = str(data.get('job_key') or '')
+        server_snapshot = dict(server)
+        self.status_label.setText('正在后台获取日志文件列表…' if zh else 'Listing log files…')
 
-        client = None
-        is_temp = False
-        try:
-            client, is_temp = self._get_ssh_client_for_server(server)
-        except Exception as exc:
-            self.status_label.setText('')
-            show_error(self, 'PengTools', f'连接失败：{exc}' if zh else f'Connect failed: {exc}')
-            return
-        try:
-            files = list_remote_log_files(client, log_path)
-        except OpsSshError as exc:
-            if is_temp:
+        def _list_job():
+            client = open_ssh_client(server_snapshot, timeout_sec=30)
+            try:
+                return list_remote_log_files(client, log_path)
+            finally:
                 close_ssh_client(client)
-            self.status_label.setText('')
-            show_error(self, 'PengTools', str(exc))
-            return
-        except Exception as exc:
-            if is_temp:
-                close_ssh_client(client)
-            self.status_label.setText('')
-            show_error(self, 'PengTools', f'获取文件列表失败：{exc}' if zh else f'List failed: {exc}')
-            return
-        if is_temp:
-            close_ssh_client(client)
-        if not files:
-            self.status_label.setText('')
-            show_warning(self, 'PengTools', '该路径下没有日志文件' if zh else 'No log files')
-            return
 
-        # 弹框选择
-        labels = []
-        for f in files:
-            name = str(f.get('name') or '')
-            mt = str(f.get('mtime_text') or '')
-            sz = str(f.get('size_text') or '')
-            labels.append(f'{name}  ({mt}  {sz})' if mt or sz else name)
-        label, ok = QInputDialog.getItem(
-            self,
-            '选择日志文件' if zh else 'Pick log file',
-            f'{server.get("name")} — {log_path}' if zh else f'{server.get("name")} — {log_path}',
-            labels,
-            0,
-            False,
-        )
-        self.status_label.setText('')
-        if not ok or not label:
-            return
-        idx = labels.index(label) if label in labels else 0
-        chosen = files[idx]
-        chosen_path = str(chosen.get('path') or '')
-        if not chosen_path:
-            return
-        data['override_log_path'] = chosen_path
-        item.setData(0, Qt.ItemDataRole.UserRole, data)
-        item.setText(2, str(chosen.get('name') or chosen_path))
-        item.setToolTip(2, chosen_path)
+        def _on_listed(files):
+            self.status_label.setText('')
+            if not files:
+                show_warning(self, 'PengTools', '该路径下没有日志文件' if zh else 'No log files')
+                return
+            labels = []
+            for f in files:
+                name = str(f.get('name') or '')
+                mt = str(f.get('mtime_text') or '')
+                sz = str(f.get('size_text') or '')
+                labels.append(f'{name}  ({mt}  {sz})' if mt or sz else name)
+            label, ok = QInputDialog.getItem(
+                self,
+                '选择日志文件' if zh else 'Pick log file',
+                f'{server_snapshot.get("name")} — {log_path}',
+                labels,
+                0,
+                False,
+            )
+            if not ok or not label:
+                return
+            idx = labels.index(label) if label in labels else 0
+            chosen = files[idx]
+            chosen_path = str(chosen.get('path') or '')
+            if not chosen_path:
+                return
+            found = self._find_export_service_item(job_key)
+            if found is None:
+                return
+            target_item, target_data = found
+            target_data['override_log_path'] = chosen_path
+            target_item.setData(0, Qt.ItemDataRole.UserRole, target_data)
+            target_item.setText(2, str(chosen.get('name') or chosen_path))
+            target_item.setToolTip(2, chosen_path)
+
+        def _on_failed(msg: str):
+            self.status_label.setText('')
+            show_error(self, 'PengTools', str(msg or ('获取文件列表失败' if zh else 'List failed')))
+
+        def _on_done():
+            w = self._pick_log_worker
+            self._pick_log_worker = None
+            if w is not None:
+                w.deleteLater()
+
+        worker = _Worker(_list_job, self)
+        self._pick_log_worker = worker
+        worker.ok.connect(_on_listed)
+        worker.fail.connect(_on_failed)
+        worker.finished.connect(_on_done)
+        worker.start()
 
     def _clear_remote_log_override(self, item, data):
         """清除服务项的指定文件覆盖，恢复默认（取最新 .log）。"""
@@ -4727,6 +4793,48 @@ class OpsLogPanel(QWidget):
         walk(tree.invisibleRootItem())
         return keys
 
+    def _sync_export_buttons(self):
+        """统一同步会话导出与多机截取按钮文案及可用态（运行中支持一键取消）。"""
+        zh = self.language == 'zh'
+        running = bool(getattr(self, '_running', False))
+        cancelling = running and bool(getattr(self, '_export_cancel_requested', False))
+        if hasattr(self, 'session_export_btn'):
+            if cancelling:
+                self.session_export_btn.setText('正在取消…' if zh else 'Cancelling…')
+                self.session_export_btn.setEnabled(False)
+            elif running:
+                self.session_export_btn.setText('取消导出' if zh else 'Cancel')
+                self.session_export_btn.setEnabled(True)
+            else:
+                self.session_export_btn.setText('导出' if zh else 'Export')
+                sess = self._current_session() if hasattr(self, '_current_session') else None
+                connected = bool(sess and sess.get('client') and sess.get('connected'))
+                self.session_export_btn.setEnabled(connected)
+        if hasattr(self, 'export_btn'):
+            if cancelling:
+                self.export_btn.setText('正在取消…' if zh else 'Cancelling…')
+                self.export_btn.setEnabled(False)
+            elif running:
+                self.export_btn.setText('取消截取' if zh else 'Cancel')
+                self.export_btn.setEnabled(True)
+            else:
+                self.export_btn.setEnabled(True)
+
+    def _cancel_export(self):
+        """向正在运行的后台日志导出发送取消信号。"""
+        if not self._running or self._export_cancel_requested:
+            return
+        zh = self.language == 'zh'
+        self._export_cancel_requested = True
+        ev = self._export_cancel_event
+        if ev is not None:
+            ev.set()
+        msg = '正在取消导出…' if zh else 'Cancelling export…'
+        self.status_label.setText(msg)
+        self.session_status.setText(msg)
+        self._session_hint(msg)
+        self._sync_export_buttons()
+
     def _refresh_export_selection(self, *_args):
         """左侧已选计数 + 主按钮文案「开始截取 · N 个目标」。"""
         if not hasattr(self, 'export_btn'):
@@ -4737,11 +4845,13 @@ class OpsLogPanel(QWidget):
         except Exception:
             count = 0
         if getattr(self, '_running', False):
-            self.export_btn.setText('截取中…' if zh else 'Capturing…')
+            self._sync_export_buttons()
         elif count:
             self.export_btn.setText(f'开始截取 · {count} 个目标' if zh else f'Capture · {count} targets')
+            self.export_btn.setEnabled(True)
         else:
             self.export_btn.setText('开始截取' if zh else 'Start capture')
+            self.export_btn.setEnabled(True)
         if hasattr(self, 'export_selected_label'):
             self.export_selected_label.setText(f'已选 {count}' if zh else f'{count} selected')
 
@@ -4751,7 +4861,7 @@ class OpsLogPanel(QWidget):
         return str(path or '')
 
     def _preview_result_row(self, row: int):
-        """右侧预览选中结果的截取内容，并高亮关键字与置顶首个业务异常栈帧。"""
+        """右侧预览选中结果的截取内容，折短超大单行报文防排版卡死，并高亮关键字与置顶首个业务异常栈帧。"""
         zh = self.language == 'zh'
         path = self._result_row_path(row)
         if not path or not os.path.isfile(path):
@@ -4762,7 +4872,7 @@ class OpsLogPanel(QWidget):
             msg_item = self.result_table.item(row, 2) if row >= 0 else None
             self.preview_title.setText(msg_item.text() if msg_item is not None else '')
             return
-        limit = 256 * 1024
+        limit = _PREVIEW_MAX_BYTES
         try:
             with open(path, 'rb') as stream:
                 raw = stream.read(limit + 1)
@@ -4773,11 +4883,43 @@ class OpsLogPanel(QWidget):
             return
         truncated = len(raw) > limit
         text = raw[:limit].decode('utf-8', errors='replace')
-        self.result_preview.setPlainText(text)
-        lines = text.count('\n') + (1 if text and not text.endswith('\n') else 0)
+        raw_lines = text.splitlines()
+        line_count = len(raw_lines)
+        folded_lines = 0
+        clipped_lines = False
+        if line_count > _PREVIEW_MAX_LINES:
+            raw_lines = raw_lines[:_PREVIEW_MAX_LINES]
+            clipped_lines = True
+        safe_lines: list[str] = []
+        for line in raw_lines:
+            if len(line) > _PREVIEW_MAX_LINE_CHARS:
+                folded_lines += 1
+                note = (
+                    f' … [单行共 {len(line)} 字符，预览已折叠，双击打开本地文件查看完整报文]'
+                    if zh else
+                    f' … [line length {len(line)} chars folded; double-click to open full file]'
+                )
+                safe_lines.append(line[:_PREVIEW_MAX_LINE_CHARS] + note)
+            else:
+                safe_lines.append(line)
+        display_text = '\n'.join(safe_lines)
+        self.result_preview.setPlainText(display_text)
         name = os.path.basename(path)
-        suffix = ('（仅预览前 256KB，完整内容双击打开本地文件）' if zh else ' (first 256KB)') if truncated else ''
-        self.preview_title.setText(f'{name} · {lines} 行{suffix}' if zh else f'{name} · {lines} lines{suffix}')
+        notes: list[str] = []
+        if truncated:
+            notes.append('仅预览前 256KB' if zh else 'first 256KB')
+        if clipped_lines:
+            notes.append(f'仅展示前 {_PREVIEW_MAX_LINES} 行' if zh else f'first {_PREVIEW_MAX_LINES} lines')
+        if folded_lines:
+            notes.append(f'已折叠 {folded_lines} 条超长报文行' if zh else f'{folded_lines} long line(s) folded')
+        if notes:
+            hint = ('；双击打开本地完整文件' if zh else '; double-click to open full file')
+            suffix = f"（{' · '.join(notes)}{hint}）" if zh else f" ({' · '.join(notes)}{hint})"
+        else:
+            suffix = ''
+        self.preview_title.setText(
+            f'{name} · {line_count} 行{suffix}' if zh else f'{name} · {line_count} lines{suffix}'
+        )
         self._update_stack_pin_banner(text)
         self._highlight_preview_terms()
 
@@ -4961,6 +5103,7 @@ class OpsLogPanel(QWidget):
             self,
             '选择导出目录' if self.language == 'zh' else 'Export folder',
             start,
+            options=_ops_file_dialog_options(dirs_only=True),
         )
         if path:
             remember_dialog_path('ops_log_export_dir', path, is_directory=True)
@@ -4991,9 +5134,10 @@ class OpsLogPanel(QWidget):
 
 
     def _export_current_session(self):
-        """会话模式：弹框选导出文件夹，再导出当前主机 + 日志文件 + 关键字。"""
+        """会话模式：弹框选导出文件夹，再导出当前主机 + 日志文件 + 关键字；运行中再次点击可取消。"""
         zh = self.language == 'zh'
         if self._running:
+            self._cancel_export()
             return
         if not paramiko_available():
             show_error(self, 'PengTools', '未安装 paramiko' if zh else 'paramiko missing')
@@ -5017,7 +5161,7 @@ class OpsLogPanel(QWidget):
         if not keyword:
             show_warning(self, 'PengTools', '请填写关键字（多个用逗号分隔）' if zh else 'Keyword required')
             return
-        # 每次会话导出都弹框选目录（默认上次目录）
+        # 每次会话导出都弹框选目录（默认上次目录），禁用原生 COM 弹窗防 Windows+WebEngine 确认卡死
         start_dir = ''
         if hasattr(self, 'export_dir_edit'):
             start_dir = self.export_dir_edit.text().strip()
@@ -5029,6 +5173,7 @@ class OpsLogPanel(QWidget):
             self,
             '选择导出文件夹' if zh else 'Choose export folder',
             start_dir,
+            options=_ops_file_dialog_options(dirs_only=True),
         )
         if not path_pick:
             return
@@ -5049,27 +5194,28 @@ class OpsLogPanel(QWidget):
         timeout = int(cap.get('timeout_sec') or 30)
         case_i = bool(cap.get('case_insensitive', True))
         self._persist_settings_from_ui()
+        self._export_gen += 1
+        gen = self._export_gen
+        cancel_event = threading.Event()
+        self._export_cancel_event = cancel_event
+        self._export_cancel_requested = False
         self._running = True
         self._capture_terms = [keyword] + [k for k in extras if k]
         self._result_rows = {}
         self._preview_has_hits = False
-        if hasattr(self, 'session_export_btn'):
-            self.session_export_btn.setEnabled(False)
-        if hasattr(self, 'export_btn'):
-            self.export_btn.setEnabled(False)
-        if hasattr(self, 'result_panel'):
-            self.result_panel.show()
         if hasattr(self, 'result_table'):
             self.result_table.setRowCount(0)
         if hasattr(self, 'send_to_ai_btn'):
             self.send_to_ai_btn.setEnabled(False)
-        busy_msg = '正在后台流式导出日志…' if zh else 'Exporting current log…'
+        self._sync_export_buttons()
+        busy_msg = '正在后台流式导出日志…（再次点击可取消）' if zh else 'Exporting current log… (click again to cancel)'
         self.status_label.setText(busy_msg)
         self.session_status.setText(busy_msg)
         self._session_hint(busy_msg)
+        self._console_append(f'[导出] 开始流式截取 {path} -> {export_dir}')
         bridge = self._bridge
         job = {
-            'server': server,
+            'server': dict(server),
             'server_id': server.get('id'),
             'service_id': 'session',
             'service_name': svc_name or 'session',
@@ -5088,17 +5234,26 @@ class OpsLogPanel(QWidget):
                     export_dir=export_dir,
                     timeout_sec=timeout,
                     max_workers=1,
-                    on_result=lambda r: bridge.result_ready.emit(r),
+                    on_result=lambda r: bridge.result_ready.emit(gen, r),
+                    cancel_event=cancel_event,
                 )
-                bridge.finished.emit(results)
+                bridge.finished.emit(gen, results)
             except Exception as exc:
-                bridge.failed.emit(str(exc) or exc.__class__.__name__)
+                bridge.failed.emit(gen, str(exc) or exc.__class__.__name__)
 
-        self._executor.submit(job_run)
+        try:
+            self._executor.submit(job_run)
+        except Exception as exc:
+            self._running = False
+            self._export_cancel_event = None
+            self._export_cancel_requested = False
+            self._sync_export_buttons()
+            show_error(self, 'PengTools', str(exc) or exc.__class__.__name__)
 
     def _start_export(self):
         zh = self.language == 'zh'
         if self._running:
+            self._cancel_export()
             return
         if not paramiko_available():
             show_error(self, 'PengTools', '未安装 paramiko' if zh else 'paramiko missing')
@@ -5148,9 +5303,13 @@ class OpsLogPanel(QWidget):
                 show_warning(self, 'PengTools', f'「{s.get("name")}」密码无效，请先编辑保存密码')
                 return
         self._persist_settings_from_ui()
+        self._export_gen += 1
+        gen = self._export_gen
+        cancel_event = threading.Event()
+        self._export_cancel_event = cancel_event
+        self._export_cancel_requested = False
         self._running = True
-        self.export_btn.setEnabled(False)
-        self._refresh_export_selection()
+        self._sync_export_buttons()
         self._capture_terms = [keyword] + [k for k in extras if k]
         self.result_table.setRowCount(0)
         if hasattr(self, 'send_to_ai_btn'):
@@ -5201,16 +5360,27 @@ class OpsLogPanel(QWidget):
                     export_dir=export_dir,
                     timeout_sec=timeout,
                     max_workers=workers,
-                    on_result=lambda r: bridge.result_ready.emit(r),
+                    on_result=lambda r: bridge.result_ready.emit(gen, r),
+                    cancel_event=cancel_event,
                 )
-                bridge.finished.emit(results)
+                bridge.finished.emit(gen, results)
             except Exception as exc:
-                bridge.failed.emit(str(exc) or exc.__class__.__name__)
+                bridge.failed.emit(gen, str(exc) or exc.__class__.__name__)
 
-        self._executor.submit(job_run)
+        try:
+            self._executor.submit(job_run)
+        except Exception as exc:
+            self._running = False
+            self._export_cancel_event = None
+            self._export_cancel_requested = False
+            self._sync_export_buttons()
+            show_error(self, 'PengTools', str(exc) or exc.__class__.__name__)
+            return
         self._set_work_mode('export')
 
-    def _on_result_row(self, result: dict):
+    def _on_result_row(self, gen: int, result: dict):
+        if gen != self._export_gen:
+            return
         key = str(result.get('job_key') or '')
         row = getattr(self, '_result_rows', {}).get(key, -1)
         if row < 0 or row >= self.result_table.rowCount():
@@ -5218,12 +5388,17 @@ class OpsLogPanel(QWidget):
             self.result_table.insertRow(row)
         name = str(result.get('server_name') or result.get('host') or '')
         ok = bool(result.get('ok'))
-        status = ('成功' if ok else '失败') if self.language == 'zh' else ('OK' if ok else 'Fail')
-        if ok and int(result.get('line_count') or 0) == 0:
-            status = '成功·0命中' if self.language == 'zh' else 'OK·0 hits'
+        cancelled = bool(result.get('cancelled'))
+        if cancelled:
+            status = '已取消' if self.language == 'zh' else 'Cancelled'
+        else:
+            status = ('成功' if ok else '失败') if self.language == 'zh' else ('OK' if ok else 'Fail')
+            if ok and int(result.get('line_count') or 0) == 0:
+                status = '成功·0命中' if self.language == 'zh' else 'OK·0 hits'
+            msg = str(result.get('message') or '')
+            if not ok and msg:
+                status = f'{status}: {msg[:40]}'
         msg = str(result.get('message') or '')
-        if not ok and msg:
-            status = f'{status}: {msg[:40]}'
         svc = str(result.get('service_name') or '')
         time_str = datetime.now().strftime('%H:%M:%S')
         values = [
@@ -5238,7 +5413,7 @@ class OpsLogPanel(QWidget):
         for col, cell in enumerate(values):
             item = QTableWidgetItem(cell)
             if col == 2:
-                item.setForeground(QColor('#059669' if ok else '#DC2626'))
+                item.setForeground(QColor('#64748B' if cancelled else ('#059669' if ok else '#DC2626')))
             if col == 4 and result.get('local_path'):
                 item.setData(Qt.ItemDataRole.UserRole, result.get('local_path'))
             self.result_table.setItem(row, col, item)
@@ -5247,35 +5422,48 @@ class OpsLogPanel(QWidget):
         # 自动预览：仅在多机截取工作区可见时渲染预览，避免在隐藏面板上做大文本排版阻塞主线程
         hits = int(result.get('line_count') or 0) if ok else 0
         if ok and result.get('local_path') and hasattr(self, 'capture_workspace') and self.capture_workspace.isVisible():
-            if not self.result_preview.toPlainText() or (hits and not getattr(self, '_preview_has_hits', False)):
+            if self.result_preview.document().isEmpty() or (hits and not getattr(self, '_preview_has_hits', False)):
                 self._preview_has_hits = bool(hits)
                 self.result_table.setCurrentCell(row, 0)
         # 同步到会话控制台摘要
         self._console_append(f"[截取] {name}/{svc}: {status}")
 
-    def _on_export_finished(self, results: list):
+    def _on_export_finished(self, gen: int, results: list):
+        if gen != self._export_gen:
+            return
+        was_cancelled = bool(self._export_cancel_requested) or any(r.get('cancelled') for r in (results or []))
         self._running = False
-        if hasattr(self, 'export_btn'):
-            self.export_btn.setEnabled(True)
-        if hasattr(self, 'session_export_btn'):
-            self.session_export_btn.setEnabled(True)
+        self._export_cancel_event = None
+        self._export_cancel_requested = False
         self._refresh_export_selection()
+        self._sync_export_buttons()
         ok_n = sum(1 for r in results if r.get('ok'))
         hits = sum(int(r.get('line_count') or 0) for r in results if r.get('ok'))
-        done_msg = f'完成：{ok_n}/{len(results)} 成功' if self.language == 'zh' else f'Done: {ok_n}/{len(results)}'
+        zh = self.language == 'zh'
+        done_msg = (
+            (f'已取消（已完成 {ok_n}/{len(results)}）' if was_cancelled else f'完成：{ok_n}/{len(results)} 成功')
+            if zh else
+            (f'Cancelled ({ok_n}/{len(results)} done)' if was_cancelled else f'Done: {ok_n}/{len(results)}')
+        )
         self.status_label.setText(done_msg)
         self._update_session_status_label()
         paths = [str(r.get('local_path') or '') for r in (results or []) if r.get('ok') and r.get('local_path')]
         if paths:
             parent = os.path.dirname(paths[0])
+            prefix = ('已取消 · 已保存' if zh else 'Cancelled · saved') if was_cancelled else ('完成' if zh else 'Done')
             summary = (
-                f'完成 {ok_n}/{len(results)} · 共 {hits} 行 · {parent}'
-                if self.language == 'zh' else
-                f'Done {ok_n}/{len(results)} · {hits} lines · {parent}'
+                f'{prefix} {ok_n}/{len(results)} · 共 {hits} 行 · {parent}'
+                if zh else
+                f'{prefix} {ok_n}/{len(results)} · {hits} lines · {parent}'
             )
             self.status_label.setText(summary)
             self._session_hint(summary)
-            QTimer.singleShot(0, lambda p=list(paths): self._offer_open_export(p))
+            if not was_cancelled:
+                QTimer.singleShot(0, lambda p=list(paths): self._offer_open_export(p))
+        elif was_cancelled:
+            cancel_msg = '已取消导出' if zh else 'Export cancelled'
+            self.status_label.setText(cancel_msg)
+            self._session_hint(cancel_msg)
         elif results:
             first_err = next((str(r.get('message') or '') for r in results if not r.get('ok') and r.get('message')), '')
             if first_err:
@@ -5351,14 +5539,16 @@ class OpsLogPanel(QWidget):
         elif choice == 'open_folder' and folder:
             QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
 
-    def _on_export_failed(self, message: str):
+    def _on_export_failed(self, gen: int, message: str):
+        if gen != self._export_gen:
+            return
         self._running = False
-        if hasattr(self, 'export_btn'):
-            self.export_btn.setEnabled(True)
-            self._refresh_export_selection()
-        if hasattr(self, 'session_export_btn'):
-            self.session_export_btn.setEnabled(True)
+        self._export_cancel_event = None
+        self._export_cancel_requested = False
+        self._refresh_export_selection()
+        self._sync_export_buttons()
         self.status_label.setText(message)
+        self._session_hint(message)
         show_error(self, 'PengTools', message)
 
     def _open_selected_result(self, *_args):
@@ -5385,6 +5575,17 @@ class OpsLogPanel(QWidget):
                     pass
 
     def closeEvent(self, event):
+        self._export_gen += 1
+        ev = getattr(self, '_export_cancel_event', None)
+        if ev is not None:
+            ev.set()
+        pick_worker = getattr(self, '_pick_log_worker', None)
+        if pick_worker is not None:
+            for sig in (pick_worker.ok, pick_worker.fail):
+                try:
+                    sig.disconnect()
+                except (TypeError, RuntimeError):
+                    pass
         self._finish_query_wait()
         set_button_busy(self.nl_query_btn, False)
         analysis = getattr(self, 'log_analysis_workspace', None)
