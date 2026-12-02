@@ -51,7 +51,14 @@ from tools.data_center.object_tree import TreeNode, TreeTarget
 from tools.data_center.completion_cache import CompletionCatalog
 from tools.data_center.result_export import ExportScope, ExportSnapshot, ExportTarget, write_result_export
 from tools.data_center.table_source import TableQuerySpec, TableSourceError, TableSourceOpenResult, build_table_query, build_table_select
-from tools.data_center.sql_script import SqlScriptError, has_procedural_block, scan_sql, selected_procedural_sql, statement_at
+from tools.data_center.sql_script import (
+    SqlScriptError,
+    has_procedural_block,
+    scan_sql,
+    selected_procedural_sql,
+    split_sql_blocks,
+    statement_at,
+)
 from tools.data_center.import_session import candidate_target_columns
 from ui.data_center.import_controller import ImportTableContext
 from ui.data_center.import_host import ImportHost
@@ -2245,7 +2252,8 @@ class ManualQueryHost(QObject):
         text = editor.toPlainText()
         try:
             script = scan_sql(text, state.choice.provider)
-            statements = tuple(segment.sql for segment in script.segments)
+            blocks = split_sql_blocks(text, state.choice.provider, script=script)
+            statements = tuple(segment.sql for segment in blocks)
             if not 1 <= len(statements) <= MAX_SCRIPT_STATEMENTS or len(text.encode("utf-8")) > MAX_SCRIPT_BYTES:
                 raise SqlScriptError("SCRIPT_LIMIT")
             if has_procedural_block(script.code):

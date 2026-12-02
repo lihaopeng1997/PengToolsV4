@@ -256,6 +256,7 @@ def _policy_failure_message(decision: Any) -> str:
         "POLICY_DENIED": "这条语句不是允许的只读 SELECT。",
         "MULTI_STATEMENT": "一次只能执行一条 SQL。",
         "DIALECT_UNSUPPORTED": "当前连接不支持这条 SQL 的方言。",
+        "CAPABILITY_UNAVAILABLE": "当前连接的 SQL 解析方言模块不可用，请检查安装包或运行环境。",
         "ARGUMENT_INVALID": "SQL 为空或参数无效。",
         "SCOPE_DENIED": "SQL 里的对象不在当前授权 schema 内。请使用元数据返回的 schema.表名。",
     }
@@ -296,7 +297,18 @@ class TargetSQLPolicy:
         sql = _unwrap_model_sql(sql)
         try:
             decision = self._base.validate(sql, dialect)
-        except Exception:
+        except ImportError as exc:
+            log_agent_event("sql_policy_error", code="CAPABILITY_UNAVAILABLE", error_type=type(exc).__name__)
+            return SQLDecision(
+                False,
+                "CAPABILITY_UNAVAILABLE",
+                "SQL 解析方言模块不可用",
+                dialect=str(dialect or ""),
+                sql=str(sql or ""),
+                evidence=("dialect_module_missing",),
+            )
+        except Exception as exc:
+            log_agent_event("sql_policy_error", code="SQL_INVALID", error_type=type(exc).__name__)
             return SQLDecision(False, "SQL_INVALID", "SQL 解析失败", dialect=str(dialect or ""), sql=str(sql or ""))
         if not isinstance(decision, SQLDecision) or not decision.allowed:
             return decision if isinstance(decision, SQLDecision) else SQLDecision(False, "POLICY_DENIED", "SQL 策略拒绝")
@@ -492,7 +504,7 @@ class ScopedResultProjector:
         if depth > self.max_depth:
             return {"type": "truncated", "reason": "depth"}, True
         normalized_key = key.casefold().replace("-", "_")
-        if key and is_sensitive_name(key):
+        if key and normalized_key not in _IDENTITY_KEYS and is_sensitive_name(key):
             return {"type": "redacted"}, False
         if normalized_key in _COMMENT_KEYS or "comment" in normalized_key or "description" in normalized_key:
             if value is None or isinstance(value, bool):
@@ -517,7 +529,12 @@ class ScopedResultProjector:
                     truncated = True
                     break
                 source_key = str(raw_key)
-                safe_key = "[redacted]" if is_sensitive_name(source_key) else source_key[:512]
+                normalized_source_key = _normalized_key_for(source_key)
+                safe_key = (
+                    "[redacted]"
+                    if normalized_source_key not in _IDENTITY_KEYS and is_sensitive_name(source_key)
+                    else source_key[:512]
+                )
                 if safe_key != source_key:
                     output[safe_key] = {"type": "redacted"}
                     continue
@@ -670,9 +687,18 @@ class RuntimeToolRegistry(DataCenterToolRegistry):
             cell = rows[0][0]
             if isinstance(cell, Mapping):
                 value = cell.get("value")
-                if cell.get("type") == "decimal" and isinstance(value, str) and re.fullmatch(r"\d{1,64}(?:\.0+)?", value):
+                cell_type = cell.get("type")
+                if cell_type == "decimal" and isinstance(value, str) and re.fullmatch(r"\d{1,64}(?:\.0+)?", value):
                     value = int(value.partition(".")[0])
-                if cell.get("type") in {"integer", "decimal"} and type(value) is int and value >= 0:
+                elif (
+                    cell_type == "number"
+                    and isinstance(value, float)
+                    and math.isfinite(value)
+                    and value.is_integer()
+                    and 0.0 <= value <= 9_007_199_254_740_992.0
+                ):
+                    value = int(value)
+                if cell_type in {"integer", "decimal", "number"} and type(value) is int and value >= 0:
                     return replace(projected, data={**projected.data, "count_value": value, "count_kind": count_kind})
         return replace(projected, ok=False, code="QUERY_FAILED", evidence_id=None,
                        data={"message": "计数结果缺失或无法完整展示，请核对查询和结果限制。"},
@@ -1279,6 +1305,7 @@ def build_data_center_system_prompt(
             "1. 先查表结构确认主键/唯一键与字段；\n"
             "2. 清晰指出报错根因；\n"
             "3. 给出可直接点击执行的 ```sql 代码块：① 查询验证 SQL；② OceanBase Oracle 兼容的安全改写（如 MERGE INTO ... USING (SELECT ... FROM DUAL)）。\n"
+            "【回答中的 SQL 格式】回复里给用户的 ```sql 代码块中，每条 SQL 语句末尾必须带英文分号 `;`，多条语句之间空一行。\n"
             "连通测试用 SELECT 1 FROM DUAL。工具失败时只转述返回的 message，不要推测连接已断开。\n"
         )
     protocol = (

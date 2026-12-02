@@ -17,7 +17,7 @@ from PyQt6.QtWidgets import (
 )
 
 from tools.data_center.sql_completion import completion_candidates, completion_items, current_token
-from tools.data_center.sql_script import SqlScriptError, scan_sql
+from tools.data_center.sql_script import SqlScriptError, scan_sql, split_sql_blocks
 
 SQL_KEYWORDS = (
     'SELECT', 'SELECT * FROM', 'SELECT COUNT(*) FROM', 'FROM', 'WHERE',
@@ -47,81 +47,10 @@ _BADGE_STYLES = {
 }
 
 
-_STATEMENT_STARTER_RE = re.compile(
-    r'^(?:SELECT|WITH|INSERT|UPDATE|DELETE|MERGE|CREATE|ALTER|DROP|EXPLAIN|SHOW|DESC|DESCRIBE|CALL|BEGIN|DECLARE)\b',
-    re.IGNORECASE,
-)
 _TABLE_REF_RE = re.compile(
     r'\b(?:FROM|JOIN|INTO|UPDATE)\s+([A-Za-z0-9_$`"]+(?:\.[A-Za-z0-9_$`"]+)?)',
     re.IGNORECASE,
 )
-
-
-def _split_blank_line_statements(text: str, seg_start: int, seg_end: int) -> list[tuple[int, int]]:
-    """Split a semicolon-free SQL segment on blank lines followed by a top-level statement starter."""
-    splits: list[int] = [seg_start]
-    i = seg_start
-    depth = 0
-    quote: str | None = None
-    while i < seg_end:
-        ch = text[i]
-        if quote is not None:
-            if ch == '\\' and quote in {"'", '`', '"'}:
-                i += 2
-                continue
-            if ch == quote:
-                if i + 1 < seg_end and text[i + 1] == quote and quote in {"'", '"'}:
-                    i += 2
-                    continue
-                quote = None
-            i += 1
-            continue
-        if ch in {"'", '"', '`'}:
-            quote = ch
-            i += 1
-            continue
-        if text.startswith('--', i):
-            nl = text.find('\n', i + 2, seg_end)
-            i = seg_end if nl < 0 else nl + 1
-            continue
-        if text.startswith('/*', i):
-            end_c = text.find('*/', i + 2, seg_end)
-            i = seg_end if end_c < 0 else end_c + 2
-            continue
-        if ch == '(':
-            depth += 1
-            i += 1
-            continue
-        if ch == ')':
-            depth = max(0, depth - 1)
-            i += 1
-            continue
-        if ch == '\n' and depth == 0:
-            j = i + 1
-            blank_seen = False
-            while j < seg_end and text[j] in ' \t\r\n':
-                if text[j] == '\n':
-                    blank_seen = True
-                j += 1
-            if blank_seen and j < seg_end and _STATEMENT_STARTER_RE.match(text[j:min(seg_end, j + 24)]):
-                # Only split when there is already non-whitespace SQL before this blank line
-                if text[splits[-1]:i].strip():
-                    splits.append(j)
-                i = j
-                continue
-        i += 1
-    splits.append(seg_end)
-    result: list[tuple[int, int]] = []
-    for k in range(len(splits) - 1):
-        s = splits[k]
-        e = splits[k + 1]
-        while s < e and text[s].isspace():
-            s += 1
-        while e > s and text[e - 1].isspace():
-            e -= 1
-        if s < e:
-            result.append((s, e))
-    return result
 
 
 class _SqlCompletionDelegate(QStyledItemDelegate):
@@ -443,15 +372,15 @@ class SqlEditor(QPlainTextEdit):
         dialect = str(self._snapshot.get('dialect') or 'generic')
         try:
             script = scan_sql(text, dialect)
-            segments = script.segments
+            stmt_segments = split_sql_blocks(text, dialect, script=script)
         except SqlScriptError:
-            segments = ()
+            stmt_segments = ()
         blocks: list[tuple[int, int, int, int]] = []
-        for seg in segments:
-            for s, e in _split_blank_line_statements(text, seg.start, seg.end):
-                start_line = text.count('\n', 0, s)
-                end_line = text.count('\n', 0, max(s, e - 1))
-                blocks.append((start_line, end_line, s, e))
+        for seg in stmt_segments:
+            s, e = seg.start, seg.end
+            start_line = text.count('\n', 0, s)
+            end_line = text.count('\n', 0, max(s, e - 1))
+            blocks.append((start_line, end_line, s, e))
         self._statement_blocks = blocks
         self._update_active_statement()
 
@@ -460,6 +389,16 @@ class SqlEditor(QPlainTextEdit):
         text = self.toPlainText()
         if 0 <= self._active_stmt_index < len(self._statement_blocks):
             _sl, _el, s, e = self._statement_blocks[self._active_stmt_index]
+            return text[s:e].strip()
+        if self._statement_blocks:
+            cur_line = self.textCursor().blockNumber()
+            nearest = 0
+            for idx, (s_line, _e_line, _s_pos, _e_pos) in enumerate(self._statement_blocks):
+                if s_line <= cur_line:
+                    nearest = idx
+                else:
+                    break
+            _sl, _el, s, e = self._statement_blocks[nearest]
             return text[s:e].strip()
         return text.strip()
 

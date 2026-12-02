@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import re
 import time
 from typing import Any, Mapping
 import uuid
@@ -34,6 +35,7 @@ from PyQt6.QtWidgets import (
 )
 
 from tools.data_center.contracts import AgentEvent
+from tools.data_center.sql_script import format_sql_with_semicolons
 from ui import layout_metrics as _lm
 from ui.chat_kit import ChatView, MessageBubble
 from ui.design_system import apply_button, apply_surface
@@ -63,12 +65,35 @@ def _event_name(value: Any) -> str:
     return str(raw or "").strip().lower()
 
 
+_SQL_FENCE_BLOCK_RE = re.compile(
+    r"(```(?:sql|oracle|mysql|plsql)[ \t]*\r?\n)([\s\S]*?)(\r?\n```)",
+    re.IGNORECASE,
+)
+
+
 def _first_select(text: str) -> str:
-    import re
     match = re.search(r"(?is)\bselect\b\s+.+?(?:;|$)", text or "")
     if match is None:
         return ""
     return match.group(0).strip()
+
+
+def _has_sql_fence(markdown_text: str) -> bool:
+    return _SQL_FENCE_BLOCK_RE.search(str(markdown_text or "")) is not None
+
+
+def _normalize_sql_fences(markdown_text: str) -> str:
+    """Ensure every SQL statement inside Markdown ```sql blocks ends with `;`."""
+    text = str(markdown_text or "")
+    if "```" not in text:
+        return text
+
+    def _replace(match: re.Match[str]) -> str:
+        body = match.group(2)
+        formatted = format_sql_with_semicolons(body)
+        return f"{match.group(1)}{formatted or body}{match.group(3)}"
+
+    return _SQL_FENCE_BLOCK_RE.sub(_replace, text)
 
 
 def _bounded_label(value: Any, limit: int = 160) -> str:
@@ -258,6 +283,7 @@ class DataCenterAgentPanel(QWidget):
         self._failure_reason = ""
         self._first_query_failure: tuple[str, str, str] | None = None
         self._count_results: dict[str, tuple[int, bool]] = {}
+        self._seen_sql_keys: set[str] = set()
         self._input_composing = False
 
         self._build_ui(target=target, model=model)
@@ -1487,23 +1513,38 @@ class DataCenterAgentPanel(QWidget):
             self._set_result_status(label, "success" if verified_now else "warning", label_en)
         self._refresh_send_availability()
 
+    def _record_sql(self, raw_sql: str) -> None:
+        formatted = format_sql_with_semicolons(raw_sql)
+        if not formatted:
+            return
+        key = " ".join(formatted.rstrip("; \t\r\n").split()).casefold()
+        if not key or key in self._seen_sql_keys:
+            return
+        self._seen_sql_keys.add(key)
+        prefix = "\n" if self._channels["sql"].value.strip() else ""
+        self._append_channel("sql", prefix + formatted + "\n", self.sql_view)
+
     def _publish_unverified_sql(self) -> None:
         """查询没有成功结果时，仍把 SQL 显示出来并允许放进编辑器。"""
 
         answer = self._channels["answer"].value.strip()
         sql = self._channels["sql"].value.strip()
         if not sql:
-            sql = _first_select(answer)
-            if sql:
-                self._append_channel("sql", sql.rstrip() + "\n", self.sql_view)
+            candidate = format_sql_with_semicolons(_first_select(answer))
+            if candidate:
+                self._record_sql(candidate)
+                sql = self._channels["sql"].value.strip()
         if not sql:
             return
-        if sql in answer:
+        if _has_sql_fence(answer) or sql in answer:
+            return
+        formatted_sql = format_sql_with_semicolons(sql)
+        if not formatted_sql:
             return
         note = (
-            "没有查到数据，生成的 SQL 如下（可点击「执行详情」应用到编辑器）：\n\n```sql\n" + sql + "\n```"
+            "没有查到数据，生成的 SQL 如下（可点击「执行详情」应用到编辑器）：\n\n```sql\n" + formatted_sql + "\n```"
             if self._display_language == "zh" else
-            "No rows were returned. Generated SQL:\n\n```sql\n" + sql + "\n```"
+            "No rows were returned. Generated SQL:\n\n```sql\n" + formatted_sql + "\n```"
         )
         if answer:
             self._append_channel("answer", "\n\n" + note, self.answer_view)
@@ -1626,7 +1667,10 @@ class DataCenterAgentPanel(QWidget):
         now = time.monotonic()
         sql = self._extract_sql(payload)
         if sql:
-            self._append_channel("sql", sql.rstrip() + "\n", self.sql_view)
+            if name not in {"redis_read", "mongo_read"}:
+                self._record_sql(sql)
+            else:
+                self._append_channel("sql", sql.rstrip() + "\n", self.sql_view)
         if event_type in {"tool_call", "tool_started"}:
             if timing_key not in self._tool_timings:
                 self._tool_step_seq += 1
@@ -1778,7 +1822,7 @@ class DataCenterAgentPanel(QWidget):
         elif markdown:
             if not body:
                 bubble.markdown.set_plain_text("")
-            bubble.mark_complete(body)
+            bubble.mark_complete(_normalize_sql_fences(body) if body else body)
         else:
             bubble.markdown.set_plain_text(body)
         self._sync_compact_rail()
@@ -1840,6 +1884,7 @@ class DataCenterAgentPanel(QWidget):
         self._evidence_ids.clear()
         self._first_query_failure = None
         self._count_results.clear()
+        self._seen_sql_keys.clear()
         for view in (
             self.reasoning_view,
             self.answer_view,
@@ -1978,7 +2023,7 @@ class DataCenterAgentPanel(QWidget):
 
     @pyqtSlot(str)
     def _on_chat_apply_sql(self, sql: str) -> None:
-        text = str(sql or "").strip()
+        text = format_sql_with_semicolons(str(sql or "").strip())
         if not text:
             return
         self.put_sql_requested.emit(text)
@@ -1986,7 +2031,7 @@ class DataCenterAgentPanel(QWidget):
 
     @pyqtSlot(str)
     def _on_chat_run_sql(self, sql: str) -> None:
-        text = str(sql or "").strip()
+        text = format_sql_with_semicolons(str(sql or "").strip())
         if not text:
             return
         self.run_sql_requested.emit(text)

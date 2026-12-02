@@ -1178,11 +1178,15 @@ class AiWorkbenchPanel(QWidget):
             'recent_error_context': '\n\n'.join(recent_parts),
         }
 
-    def _put_data_center_agent_sql(self, sql: str, *, select_inserted: bool = False):
+    def _put_data_center_agent_sql(self, sql: str, *, select_inserted: bool = False, cursor_at_start: bool = False):
         editor = self._current_editor()
-        text = str(sql or '').strip()
-        if editor is None or not text:
+        raw = str(sql or '').strip()
+        if editor is None or not raw:
             return
+        from tools.data_center.sql_script import format_sql_with_semicolons
+        item = self._current_conn()
+        dialect = str((item or {}).get('dialect') or 'generic')
+        text = format_sql_with_semicolons(raw, dialect) or raw
         existing = editor.toPlainText()
         if existing.strip():
             cur = editor.textCursor()
@@ -1198,22 +1202,38 @@ class AiWorkbenchPanel(QWidget):
                 end_pos = cur.position()
                 cur.setPosition(start_pos)
                 cur.setPosition(end_pos, cur.MoveMode.KeepAnchor)
+            elif cursor_at_start:
+                cur.setPosition(start_pos)
             editor.setTextCursor(cur)
         else:
             editor.setPlainText(text)
             cur = editor.textCursor()
             if select_inserted:
                 cur.select(cur.SelectionType.Document)
+            elif cursor_at_start:
+                cur.movePosition(cur.MoveOperation.Start)
             else:
                 cur.movePosition(cur.MoveOperation.End)
             editor.setTextCursor(cur)
         editor.setFocus()
 
     def _run_data_center_agent_sql(self, sql: str):
-        text = str(sql or '').strip()
-        if not text:
+        raw = str(sql or '').strip()
+        if not raw:
             return
-        self._put_data_center_agent_sql(text, select_inserted=True)
+        from tools.data_center.sql_script import SqlScriptError, format_sql_with_semicolons, split_sql_blocks
+        item = self._current_conn()
+        dialect = str((item or {}).get('dialect') or 'generic')
+        text = format_sql_with_semicolons(raw, dialect) or raw
+        multi = False
+        try:
+            multi = len(split_sql_blocks(text, dialect)) > 1
+        except SqlScriptError:
+            multi = False
+        if multi:
+            self._put_data_center_agent_sql(text, select_inserted=False, cursor_at_start=True)
+        else:
+            self._put_data_center_agent_sql(text, select_inserted=True)
         host = getattr(self, 'manual_query_host', None)
         if host is not None and callable(getattr(host, 'run_current', None)):
             host.run_current(skip_readonly_confirm=True)
@@ -2124,6 +2144,10 @@ class AiWorkbenchPanel(QWidget):
         selected, _pos = editor.selected_or_all()
         if selected:
             return selected
+        if hasattr(editor, 'active_statement_text'):
+            active = str(editor.active_statement_text() or '').strip()
+            if active:
+                return active
         return editor.toPlainText().strip()
 
     def _run_sql(self, *, reset: bool = True):

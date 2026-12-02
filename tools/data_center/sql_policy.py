@@ -8,6 +8,7 @@ from typing import Any
 
 import sqlglot
 from sqlglot import ErrorLevel, exp
+from sqlglot.dialects import mysql as _sqlglot_mysql, oracle as _sqlglot_oracle  # noqa: F401
 from sqlglot.errors import SqlglotError
 
 
@@ -264,6 +265,15 @@ class SQLPolicy:
                 normalized_sql,
                 read=normalized_dialect,
                 error_level=ErrorLevel.RAISE,
+            )
+        except ImportError:
+            return SQLDecision(
+                False,
+                "CAPABILITY_UNAVAILABLE",
+                "SQL 解析方言模块不可用",
+                dialect=normalized_dialect,
+                sql=normalized_sql,
+                evidence=tuple(base_evidence + ["parser=sqlglot", "dialect_module_missing"]),
             )
         except (SqlglotError, ValueError, TypeError):
             return SQLDecision(

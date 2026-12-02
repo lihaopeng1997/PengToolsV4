@@ -215,6 +215,33 @@ def _prefers_tables(code: str, token_start: int) -> bool:
     return _TABLE_CLAUSE_RE.search(before) is not None
 
 
+def _match_rank(name: str, low: str) -> tuple[int, int, int, str] | None:
+    """Rank identifier candidates: exact -> exact compact -> prefix -> compact prefix -> substring -> subsequence."""
+    name_low = name.casefold()
+    if not low:
+        return (0, 0, len(name), name_low)
+    needle = low.replace("_", "")
+    compact = name_low.replace("_", "")
+    if name_low == low:
+        return (0, 0, len(name), name_low)
+    if needle and compact == needle:
+        return (1, 0, len(name), name_low)
+    if name_low.startswith(low):
+        return (2, 0, len(name), name_low)
+    if needle and compact.startswith(needle):
+        return (3, 0, len(name), name_low)
+    pos = name_low.find(low)
+    if pos >= 0:
+        return (4, pos, len(name), name_low)
+    if len(needle) >= 2:
+        cpos = compact.find(needle)
+        if cpos >= 0:
+            return (5, cpos, len(name), name_low)
+        if _subsequence(needle, compact):
+            return (6, 0, len(name), name_low)
+    return None
+
+
 def completion_items(snapshot, sql, position, prefix, keywords):
     """Return structured completion items: list of (text, kind, detail)."""
     dialect = str((snapshot or {}).get("dialect") or "generic")
@@ -240,6 +267,7 @@ def completion_items(snapshot, sql, position, prefix, keywords):
     if split >= 0:
         qualifier = prefix[:split].strip()
         partial = prefix[split + 1:].strip().lstrip('"`')
+        partial_low = partial.casefold()
         parts = _parts(qualifier)
         aliased, table = _alias_table(objects, sql, code, position, parts[0], dialect) if len(parts) == 1 else (False, None)
         if not aliased:
@@ -248,19 +276,29 @@ def completion_items(snapshot, sql, position, prefix, keywords):
             if aliased or len(parts) != 1:
                 return []
             owner, quoted = parts[0]
-            out = []
+            ranked_objs = []
             for obj in objects:
-                if _matches(owner, quoted, str(obj.get("owner", "")), dialect) and obj["name"].casefold().startswith(partial.casefold()):
-                    detail = str(obj.get("comment") or obj.get("owner") or "")
-                    kind = "view" if str(obj.get("kind") or "").lower() == "view" else "table"
-                    out.append((qualifier + "." + _quote(obj["name"], dialect), kind, detail))
-            return out[:2000]
-        out = []
+                if not _matches(owner, quoted, str(obj.get("owner", "")), dialect):
+                    continue
+                rank = _match_rank(obj["name"], partial_low)
+                if rank is None:
+                    continue
+                detail = str(obj.get("comment") or obj.get("owner") or "")
+                kind = "view" if str(obj.get("kind") or "").lower() == "view" else "table"
+                ranked_objs.append((rank, (qualifier + "." + _quote(obj["name"], dialect), kind, detail)))
+            ranked_objs.sort(key=lambda item: item[0])
+            return [entry for _rank, entry in ranked_objs[:2000]]
+        ranked_cols = []
         for col in table.get("columns") or ():
-            if isinstance(col, dict) and isinstance(col.get("name"), str) and col["name"].casefold().startswith(partial.casefold()):
-                detail = str(col.get("type") or col.get("comment") or table.get("name") or "")
-                out.append((f"{qualifier}.{_quote(col['name'], dialect)}", "column", detail))
-        return out[:1024]
+            if not isinstance(col, dict) or not isinstance(col.get("name"), str):
+                continue
+            rank = _match_rank(col["name"], partial_low)
+            if rank is None:
+                continue
+            detail = str(col.get("type") or col.get("comment") or table.get("name") or "")
+            ranked_cols.append((rank, (f"{qualifier}.{_quote(col['name'], dialect)}", "column", detail)))
+        ranked_cols.sort(key=lambda item: item[0])
+        return [entry for _rank, entry in ranked_cols[:1024]]
 
     low = prefix.lstrip('"`').casefold()
     prefer_tables = _prefers_tables(code, position - len(prefix))
@@ -270,36 +308,37 @@ def completion_items(snapshot, sql, position, prefix, keywords):
         for kw in keywords if kw.casefold().startswith(low)
     ]
 
-    col_items = []
+    ranked_col_items = []
     for tbl in _active_tables(objects, sql, code, position, dialect):
         tname = str(tbl.get("name") or "")
         for col in tbl.get("columns") or ():
             if not isinstance(col, dict) or not isinstance(col.get("name"), str):
                 continue
             cname = col["name"]
-            if not low or cname.casefold().startswith(low):
-                detail = " · ".join(p for p in (tname, str(col.get("type") or ""), str(col.get("comment") or "")) if p)
-                col_items.append((_quote(cname, dialect), "column", detail))
+            rank = _match_rank(cname, low)
+            if rank is None:
+                continue
+            detail = " · ".join(p for p in (tname, str(col.get("type") or ""), str(col.get("comment") or "")) if p)
+            ranked_col_items.append((rank, (_quote(cname, dialect), "column", detail)))
+    ranked_col_items.sort(key=lambda item: item[0])
+    col_items = [entry for _rank, entry in ranked_col_items]
 
-    prefix_tables = []
-    fuzzy_tables = []
+    ranked_tables = []
     for obj in objects:
         name = obj["name"]
         owner = str(obj.get("owner") or "")
         comment = str(obj.get("comment") or "")
         kind = "view" if str(obj.get("kind") or "").lower() == "view" else "table"
         detail = " · ".join(p for p in (owner, comment) if p)
-        compact, needle = name.casefold().replace("_", ""), low.replace("_", "")
-        if not needle or compact.startswith(needle):
-            prefix_tables.append((_quote(name, dialect), kind, detail))
-            if owner:
-                prefix_tables.append((_quote(owner, dialect) + "." + _quote(name, dialect), kind, comment or owner))
-        elif len(needle) >= 2 and (needle in compact or _subsequence(needle, compact)):
-            fuzzy_tables.append((_quote(name, dialect), kind, detail))
-            if owner:
-                fuzzy_tables.append((_quote(owner, dialect) + "." + _quote(name, dialect), kind, comment or owner))
+        rank = _match_rank(name, low)
+        if rank is None:
+            continue
+        ranked_tables.append((rank, 0, (_quote(name, dialect), kind, detail)))
+        if owner:
+            ranked_tables.append((rank, 1, (_quote(owner, dialect) + "." + _quote(name, dialect), kind, comment or owner)))
 
-    table_items = prefix_tables + fuzzy_tables
+    ranked_tables.sort(key=lambda item: (item[0], item[1]))
+    table_items = [entry for _rank, _qual_order, entry in ranked_tables]
     if prefer_tables:
         ordered = table_items + kw_items + col_items
     else:

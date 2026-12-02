@@ -669,7 +669,13 @@ def _rows(value: Any) -> list[Any]:
 
 def _row_value(row: Any, index: int, name: str, default: Any = None) -> Any:
     if isinstance(row, Mapping):
-        return row.get(name, default)
+        if name in row:
+            return row[name]
+        folded = str(name).casefold()
+        for key, value in row.items():
+            if str(key).casefold() == folded:
+                return value
+        return default
     if isinstance(row, Sequence) and not isinstance(row, (str, bytes, bytearray)):
         return row[index] if 0 <= index < len(row) else default
     return default
