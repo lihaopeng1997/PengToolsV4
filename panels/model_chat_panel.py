@@ -482,10 +482,14 @@ class ModelChatPanel(QWidget):
     def _pick_text_file(self):
         zh = self.language == 'zh'
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
+        from tools.document_reader import MAX_DOCUMENT_FILE_SIZE, is_document_file, read_document_file
         start = get_dialog_start_dir('model_chat_attachment')
         paths, _ = QFileDialog.getOpenFileNames(
-            self, '选择文本文件' if zh else 'Pick text files',
-            start, 'Text Files (*.txt *.sql *.py *.json *.md *.csv *.log *.yaml *.yml *.xml *.sh *.conf *.env);;All Files (*)',
+            self,
+            '选择文档或文本文件' if zh else 'Pick documents or text files',
+            start,
+            'Documents & Text (*.txt *.sql *.py *.json *.md *.csv *.log *.yaml *.yml *.xml *.sh *.conf *.env *.xlsx *.xlsm *.xls *.docx *.pptx *.pdf);;All Files (*)',
+            options=QFileDialog.Option.DontUseNativeDialog,
         )
         if not paths:
             return
@@ -495,21 +499,32 @@ class ModelChatPanel(QWidget):
                 show_warning(self, '附件数量超限', f'最多添加 {MAX_ATTACHMENTS} 个附件。')
                 break
             try:
+                fname = os.path.basename(p)
+                if is_document_file(p):
+                    doc = read_document_file(p, max_file_size=MAX_DOCUMENT_FILE_SIZE, max_chars=MAX_TEXT_FILE_SIZE)
+                    if not doc.get('ok'):
+                        show_warning(
+                            self,
+                            '无法添加文档附件' if zh else 'Cannot attach document',
+                            str(doc.get('error') or f'无法读取文档「{fname}」'),
+                        )
+                        continue
+                    self._text_attachments.append({'name': fname, 'content': str(doc.get('content') or '')})
+                    continue
                 sz = os.path.getsize(p)
                 if sz > MAX_TEXT_FILE_SIZE:
-                    show_warning(self, '文件过大', f'文件「{os.path.basename(p)}」超过 {MAX_TEXT_FILE_SIZE // 1024} KB 限制。')
+                    show_warning(self, '文件过大', f'文件「{fname}」超过 {MAX_TEXT_FILE_SIZE // 1024} KB 限制。')
                     continue
                 with open(p, 'rb') as f:
                     raw_bytes = f.read()
                 from tools.text_file_codec import decode_text_bytes
-                fname = os.path.basename(p)
                 res = decode_text_bytes(raw_bytes, filename=fname)
                 if not res.get('ok') or res.get('binary'):
                     show_warning(
                         self,
                         '无法添加附件' if zh else 'Cannot attach file',
-                        f'文件「{fname}」不是可安全识别的文本，未加入模型上下文。' if zh else
-                        f'File "{fname}" is not safe text and was not attached.',
+                        f'文件「{fname}」不是可安全识别的文本或受支持文档（支持 Excel/Word/SQL/文本），未加入模型上下文。' if zh else
+                        f'File "{fname}" is not supported text or Office document and was not attached.',
                     )
                     continue
                 self._text_attachments.append({'name': fname, 'content': res.get('text', '')})
@@ -532,6 +547,7 @@ class ModelChatPanel(QWidget):
         paths, _ = QFileDialog.getOpenFileNames(
             self, '选择图片' if zh else 'Pick images',
             start, 'Image Files (*.png *.jpg *.jpeg *.webp *.gif)',
+            options=QFileDialog.Option.DontUseNativeDialog,
         )
         if not paths:
             return

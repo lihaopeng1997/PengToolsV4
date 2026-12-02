@@ -293,6 +293,10 @@ class MessageBubble(QWidget):
     copy_error_requested = pyqtSignal(str)
     apply_sql_requested = pyqtSignal(str)
     run_sql_requested = pyqtSignal(str)
+    link_clicked = pyqtSignal(str)
+    artifact_open_requested = pyqtSignal(str)
+    artifact_reveal_requested = pyqtSignal(str)
+    artifact_preview_requested = pyqtSignal(str)
 
     def __init__(self, message: dict, parent=None, *, sql_actions: bool = False):
         super().__init__(parent)
@@ -343,9 +347,16 @@ class MessageBubble(QWidget):
         self._tools_host.hide()
         self.markdown = MarkdownBody(sql_actions=sql_actions)
         self.markdown.content_changed.connect(self._sync_assistant_width)
+        self.markdown.link_clicked.connect(self.link_clicked.emit)
         if sql_actions:
             self.markdown.apply_sql_requested.connect(self.apply_sql_requested.emit)
             self.markdown.run_sql_requested.connect(self.run_sql_requested.emit)
+        self._artifacts_host = QFrame()
+        self._artifacts_host.setObjectName('chat-artifacts-host')
+        self._artifacts_layout = QVBoxLayout(self._artifacts_host)
+        self._artifacts_layout.setContentsMargins(0, 4, 0, 2)
+        self._artifacts_layout.setSpacing(4)
+        self._artifacts_host.hide()
         self.phase = PhaseLine()
         self.stopped = QLabel('已停止')
         self.stopped.setObjectName('chat-stopped')
@@ -372,6 +383,7 @@ class MessageBubble(QWidget):
             box.addWidget(self.thinking)
             box.addWidget(self._tools_host)
             box.addWidget(self.markdown)
+            box.addWidget(self._artifacts_host)
             box.addWidget(self.phase)
             box.addWidget(self.stopped)
             box.addWidget(self.error_card)
@@ -436,6 +448,7 @@ class MessageBubble(QWidget):
                 or self.error_card.isVisible()
                 or self.thinking.isVisible()
                 or self._tools_host.isVisible()
+                or self._artifacts_host.isVisible()
             )
             self.markdown.set_width(max(120, max_card - 24))
             if full_mode:
@@ -469,6 +482,89 @@ class MessageBubble(QWidget):
         self.tools.addWidget(line)
         self._sync_assistant_width()
         return line
+
+    def set_artifacts(self, artifacts: list[dict], *, zh: bool = True) -> None:
+        """Render clickable workspace artifact links produced in this assistant turn."""
+        if self.role == 'user':
+            return
+        while self._artifacts_layout.count():
+            item = self._artifacts_layout.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.hide()
+                widget.deleteLater()
+        items = [a for a in (artifacts or []) if isinstance(a, dict) and str(a.get('path') or '').strip()]
+        if not items:
+            self._artifacts_host.hide()
+            self._sync_assistant_width()
+            return
+        header = QLabel('生成 / 修改的文件' if zh else 'Generated / modified files')
+        header.setObjectName('field-hint')
+        self._artifacts_layout.addWidget(header)
+        for art in items[:12]:
+            rel_path = str(art.get('path') or '').strip()
+            action = str(art.get('action') or '').strip()
+            exists = bool(art.get('exists', True))
+            ext = rel_path.rsplit('.', 1)[-1].lower() if '.' in rel_path else ''
+            icon = {
+                'html': '🌐', 'htm': '🌐',
+                'xlsx': '📊', 'xlsm': '📊', 'xls': '📊', 'csv': '📊',
+                'docx': '📝', 'doc': '📝', 'md': '📝', 'txt': '📝',
+                'sql': '🗄',
+                'pptx': '📽', 'ppt': '📽',
+                'pdf': '📕',
+                'png': '🖼', 'jpg': '🖼', 'jpeg': '🖼', 'svg': '🖼',
+            }.get(ext, '📄')
+            row_frame = QFrame(self._artifacts_host)
+            row_frame.setObjectName('chat-artifact-row')
+            row_frame.setStyleSheet(
+                'QFrame#chat-artifact-row { background: #F7F5FD; border: 1px solid #E4DDF7; border-radius: 7px; }'
+            )
+            row_l = QHBoxLayout(row_frame)
+            row_l.setContentsMargins(8, 4, 6, 4)
+            row_l.setSpacing(6)
+
+            open_btn = QPushButton(f'{icon} {rel_path}')
+            open_btn.setObjectName('chat-artifact-link')
+            open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            open_btn.setFlat(True)
+            open_btn.setStyleSheet(
+                'QPushButton#chat-artifact-link { text-align: left; border: none; background: transparent; '
+                'color: #4D3BBD; font-weight: 600; padding: 2px 4px; }'
+                'QPushButton#chat-artifact-link:hover { text-decoration: underline; color: #37279A; }'
+            )
+            open_btn.setToolTip(
+                ('点击打开文件：' if zh else 'Click to open: ') + rel_path
+                if exists else
+                ('文件当前不存在：' if zh else 'File not found: ') + rel_path
+            )
+            open_btn.setEnabled(exists)
+            open_btn.clicked.connect(lambda _checked=False, p=rel_path: self.artifact_open_requested.emit(p))
+            row_l.addWidget(open_btn, 1)
+
+            if action:
+                badge = QLabel(action)
+                badge.setObjectName('field-hint')
+                badge.setStyleSheet('QLabel { color: #6E6885; font-size: 11px; padding: 0 4px; }')
+                row_l.addWidget(badge, 0)
+
+            preview_btn = QPushButton('预览' if zh else 'Preview')
+            preview_btn.setObjectName('chat-copy-btn')
+            preview_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            preview_btn.setEnabled(exists)
+            preview_btn.clicked.connect(lambda _checked=False, p=rel_path: self.artifact_preview_requested.emit(p))
+            row_l.addWidget(preview_btn, 0)
+
+            reveal_btn = QPushButton('定位' if zh else 'Locate')
+            reveal_btn.setObjectName('chat-copy-btn')
+            reveal_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            reveal_btn.setEnabled(exists)
+            reveal_btn.clicked.connect(lambda _checked=False, p=rel_path: self.artifact_reveal_requested.emit(p))
+            row_l.addWidget(reveal_btn, 0)
+
+            self._artifacts_layout.addWidget(row_frame)
+        self._artifacts_host.show()
+        self._sync_assistant_width()
 
     def show_error(self, reason: str, tip: str = '') -> None:
         self.thinking.hide()

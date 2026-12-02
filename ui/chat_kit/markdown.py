@@ -53,12 +53,15 @@ class OfflineDocument(QTextDocument):
 
 
 class _FittingBrowser(QTextBrowser):
+    link_clicked = pyqtSignal(str)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setDocument(OfflineDocument(self))
         self.setObjectName('chat-markdown')
         self.setOpenLinks(False)
         self.setOpenExternalLinks(False)
+        self.anchorClicked.connect(lambda url: self.link_clicked.emit(url.toString()))
         self.setFrameShape(QTextBrowser.Shape.NoFrame)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -408,6 +411,7 @@ class MarkdownBody(QWidget):
     content_changed = pyqtSignal()
     apply_sql_requested = pyqtSignal(str)
     run_sql_requested = pyqtSignal(str)
+    link_clicked = pyqtSignal(str)
 
     def __init__(self, parent=None, *, sql_actions: bool = False):
         super().__init__(parent)
@@ -527,6 +531,7 @@ class MarkdownBody(QWidget):
                 block.run_sql_requested.connect(self.run_sql_requested.emit)
         else:
             block = _FittingBrowser()
+            block.link_clicked.connect(self.link_clicked.emit)
             if kind == 'plain':
                 block.set_plain(body, self._width)
             else:

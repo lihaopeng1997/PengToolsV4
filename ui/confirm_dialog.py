@@ -15,7 +15,7 @@ from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QDesktopServices
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QDialog, QFrame, QGraphicsDropShadowEffect,
-    QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QScrollArea,
+    QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QVBoxLayout, QScrollArea,
 )
 import os
 import random
@@ -25,9 +25,24 @@ from ui.dialog_buttons import clamp_dialog_geometry, size_dialog_button
 from ui.icons import make_badge_label, apply_icon
 
 
+_MAX_CONFIRM_PREVIEW_CHARS = 32 * 1024
+_DELETE_CONFIRM_HINTS = (
+    '删除', '删掉', '清空', '移除', '销毁', '丢弃',
+    'delete', 'remove', 'clear', 'discard', 'drop', 'purge',
+)
+
+
+def _is_delete_confirmation(confirm_text, title) -> bool:
+    if confirm_text is None:
+        return True
+    combined = f'{confirm_text or ""} {title or ""}'.casefold()
+    return any(hint in combined for hint in _DELETE_CONFIRM_HINTS)
+
+
 def _add_scrollable_message(root, message, *, max_width=336, max_scroll_height=240):
     """Keep long notices readable without blowing up short 1-line notices."""
     label = QLabel(message)
+    label.setTextFormat(Qt.TextFormat.PlainText)
     label.setObjectName('confirm-message')
     label.setWordWrap(True)
     label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
@@ -154,7 +169,10 @@ class ConfirmActionDialog(_GlassPrismDialog):
         super().__init__(parent)
         self.scope_all = False
         zh = _dialog_is_zh(parent)
-        clamp_dialog_geometry(self, 424, min_width=384, min_height=188)
+        msg_text = str(message or '')
+        is_long_preview = ('\n' in msg_text) or (len(msg_text) > 220) or bool(scope_text)
+        is_delete = _is_delete_confirmation(confirm_text, title)
+        clamp_dialog_geometry(self, 560 if is_long_preview else 424, min_width=384, min_height=188)
         root = self._init_glass_shell(title, margins=(18, 14, 18, 14), spacing=10)
 
         header_band = QFrame(self)
@@ -162,15 +180,17 @@ class ConfirmActionDialog(_GlassPrismDialog):
         header = QHBoxLayout(header_band)
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(10)
-        badge = make_badge_label('danger' if danger else 'info', size=32, icon_size=17)
+        badge_kind = 'danger' if (danger and is_delete) else ('warning' if danger else 'info')
+        badge = make_badge_label(badge_kind, size=32, icon_size=17)
         header.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
         title_wrap = QVBoxLayout()
         title_wrap.setSpacing(2)
         title_label = QLabel(title)
+        title_label.setTextFormat(Qt.TextFormat.PlainText)
         title_label.setObjectName('confirm-title')
         title_label.setWordWrap(True)
         title_wrap.addWidget(title_label)
-        if danger:
+        if danger or scope_text:
             role_hint = QLabel('此操作需二次确认 · 默认焦点在「取消」' if zh else 'Confirmation required · Cancel is selected by default')
             role_hint.setObjectName('field-hint')
             title_wrap.addWidget(role_hint)
@@ -181,18 +201,47 @@ class ConfirmActionDialog(_GlassPrismDialog):
         card.setObjectName('confirm-card')
         card_layout = QVBoxLayout(card)
         card_layout.setContentsMargins(12, 10, 12, 10)
-        message_label = QLabel(message)
-        message_label.setObjectName('confirm-message')
-        message_label.setWordWrap(True)
-        message_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        card_layout.addWidget(message_label)
-        self.message_scroll = QScrollArea()
-        self.message_scroll.setWidgetResizable(True)
-        self.message_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.message_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.message_scroll.setStyleSheet('QScrollArea { background: transparent; border: none; }')
-        self.message_scroll.setWidget(card)
-        root.addWidget(self.message_scroll, 1)
+        if is_long_preview:
+            preview_text = msg_text
+            if len(preview_text) > _MAX_CONFIRM_PREVIEW_CHARS:
+                suffix = (
+                    f'\n\n……（预览已截断，完整内容共 {len(msg_text):,} 字符）'
+                    if zh else
+                    f'\n\n... (preview truncated; total {len(msg_text):,} chars)'
+                )
+                preview_text = preview_text[:_MAX_CONFIRM_PREVIEW_CHARS] + suffix
+            preview_view = QPlainTextEdit(card)
+            preview_view.setObjectName('confirm-preview')
+            preview_view.setReadOnly(True)
+            preview_view.setUndoRedoEnabled(False)
+            preview_view.setFrameShape(QFrame.Shape.NoFrame)
+            preview_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+            try:
+                from ui.design_system import mono_font
+                preview_view.setFont(mono_font())
+            except Exception:
+                pass
+            preview_view.setPlainText(preview_text)
+            preview_view.setMinimumHeight(140)
+            preview_view.setMaximumHeight(280)
+            card_layout.addWidget(preview_view)
+            self.message_scroll = preview_view
+            root.addWidget(card, 1)
+            message_label = None
+        else:
+            message_label = QLabel(msg_text)
+            message_label.setTextFormat(Qt.TextFormat.PlainText)
+            message_label.setObjectName('confirm-message')
+            message_label.setWordWrap(True)
+            message_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            card_layout.addWidget(message_label)
+            self.message_scroll = QScrollArea()
+            self.message_scroll.setWidgetResizable(True)
+            self.message_scroll.setFrameShape(QFrame.Shape.NoFrame)
+            self.message_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.message_scroll.setStyleSheet('QScrollArea { background: transparent; border: none; }')
+            self.message_scroll.setWidget(card)
+            root.addWidget(self.message_scroll, 1)
 
         footer = QFrame(self)
         footer.setObjectName('dialog-footer')
@@ -200,6 +249,7 @@ class ConfirmActionDialog(_GlassPrismDialog):
         buttons.setContentsMargins(0, 4, 0, 0)
         buttons.setSpacing(8)
         buttons.addStretch()
+        footer_buttons = []
         self.cancel_button = QPushButton('取消' if zh else 'Cancel')
         size_dialog_button(self.cancel_button, 'secondary')
         self.cancel_button.setObjectName('confirm-cancel')
@@ -207,6 +257,7 @@ class ConfirmActionDialog(_GlassPrismDialog):
         self.cancel_button.setAutoDefault(True)
         self.cancel_button.clicked.connect(self.reject)
         buttons.addWidget(self.cancel_button)
+        footer_buttons.append(self.cancel_button)
         if scope_text:
             # Optional third choice: approve every similar action this session.
             self.scope_button = QPushButton(scope_text)
@@ -216,6 +267,7 @@ class ConfirmActionDialog(_GlassPrismDialog):
             self.scope_button.setDefault(False)
             self.scope_button.clicked.connect(self._accept_scope_all)
             buttons.addWidget(self.scope_button)
+            footer_buttons.append(self.scope_button)
         self.confirm_button = QPushButton(confirm_text if confirm_text is not None else ('确认删除' if zh else 'Confirm deletion'))
         size_dialog_button(
             self.confirm_button,
@@ -223,31 +275,51 @@ class ConfirmActionDialog(_GlassPrismDialog):
         )
         if danger:
             self.confirm_button.setObjectName('btn-danger')
-            try:
-                from ui.icons import apply_icon
-                apply_icon(self.confirm_button, 'delete', 16)
-            except Exception:
-                pass
+            if is_delete:
+                try:
+                    from ui.icons import apply_icon
+                    apply_icon(self.confirm_button, 'delete', 16)
+                except Exception:
+                    pass
         else:
             self.confirm_button.setObjectName('primary-btn')
         self.confirm_button.setAutoDefault(False)
         self.confirm_button.setDefault(False)
         self.confirm_button.clicked.connect(self.accept)
         buttons.addWidget(self.confirm_button)
+        footer_buttons.append(self.confirm_button)
         root.addWidget(footer)
         self.cancel_button.setFocus()
         self.ensurePolished()
-        target_w = 420 if (len(str(message or '')) > 90 or scope_text) else 390
-        text_width = max(120, target_w - 36 - 26)
-        text_height = max(message_label.fontMetrics().height() + 2, message_label.heightForWidth(text_width) + 2)
-        message_label.setMinimumHeight(text_height)
-        card_h = text_height + 22
-        card.setMinimumHeight(card_h)
-        visible_scroll = min(240, card_h)
-        self.message_scroll.setMinimumHeight(visible_scroll)
-        self.message_scroll.setMaximumHeight(260)
-        natural_height = 30 + max(34, header_band.sizeHint().height()) + 10 + visible_scroll + 10 + 38
-        clamp_dialog_geometry(self, target_w, natural_height, min_width=360, min_height=140)
+        for btn in footer_buttons:
+            btn.ensurePolished()
+            hint_w = btn.sizeHint().width() + 12
+            if hint_w > btn.minimumWidth():
+                btn.setMinimumWidth(hint_w)
+        footer_needed = (
+            sum(btn.minimumWidth() for btn in footer_buttons)
+            + buttons.spacing() * max(0, len(footer_buttons) - 1)
+            + 72
+        )
+        base_w = 560 if is_long_preview else (420 if len(msg_text) > 90 else 390)
+        target_w = max(base_w, footer_needed)
+        if is_long_preview:
+            line_count = max(1, min(16, msg_text.count('\n') + 1))
+            preview_h = max(140, min(260, line_count * 19 + 24))
+            self.message_scroll.setMinimumHeight(preview_h)
+            self.message_scroll.setMaximumHeight(280)
+            natural_height = 88 + max(40, header_band.sizeHint().height()) + preview_h + 24 + 44
+        else:
+            text_width = max(120, target_w - 36 - 26)
+            text_height = max(message_label.fontMetrics().height() + 2, message_label.heightForWidth(text_width) + 2)
+            message_label.setMinimumHeight(text_height)
+            card_h = text_height + 22
+            card.setMinimumHeight(card_h)
+            visible_scroll = min(240, card_h)
+            self.message_scroll.setMinimumHeight(visible_scroll)
+            self.message_scroll.setMaximumHeight(260)
+            natural_height = 68 + max(34, header_band.sizeHint().height()) + 10 + visible_scroll + 10 + 44
+        clamp_dialog_geometry(self, target_w, natural_height, min_width=min(target_w, 360), min_height=160)
 
     def _accept_scope_all(self):
         self.scope_all = True

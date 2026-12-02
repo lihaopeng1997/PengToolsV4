@@ -34,6 +34,9 @@ _state = {
     'dialog_open': False,
     'dialog_at': 0.0,
 }
+_REDACTOR_LOCK = threading.Lock()
+_REDACTOR_CACHE = None
+_QT_HANDLER_GUARD = threading.local()
 
 
 class RedactingFilter(logging.Filter):
@@ -85,6 +88,9 @@ def setup_logging(log_dir=None) -> str:
     root.addHandler(handler)
     _state['handler'] = handler
     _state['path'] = path
+    # Pre-warm the redactor on the caller thread so Qt's C++ message callback
+    # never triggers a lazy module import + regex compile during GC.
+    _get_redactor()
     return path
 
 
@@ -163,10 +169,28 @@ def _usable_dir(path: str) -> str:
         return ''
 
 
+def _get_redactor():
+    global _REDACTOR_CACHE
+    cached = _REDACTOR_CACHE
+    if cached is not None:
+        return cached
+    with _REDACTOR_LOCK:
+        if _REDACTOR_CACHE is None:
+            try:
+                from tools.log_analysis.events import Redactor
+                _REDACTOR_CACHE = Redactor()
+            except Exception:
+                return None
+        return _REDACTOR_CACHE
+
+
 def redact_text(text: str) -> str:
     from tools.sql_guard import redact_error
-    from tools.log_analysis.events import Redactor
-    return Redactor().clean(redact_error(str(text or '')))
+    cleaned = redact_error(str(text or ''))
+    redactor = _get_redactor()
+    if redactor is None:
+        return cleaned
+    return redactor.clean(cleaned)
 
 
 _redact = redact_text
@@ -369,11 +393,16 @@ def _install_qt_handler():
     noisy = {QtMsgType.QtWarningMsg, QtMsgType.QtCriticalMsg, QtMsgType.QtFatalMsg}
 
     def _qt(mode, _context, message):
+        if getattr(_QT_HANDLER_GUARD, 'active', False):
+            return
+        _QT_HANDLER_GUARD.active = True
         try:
             if mode in noisy:
                 logging.getLogger('qt').warning('%s', message)
         except Exception:
             return
+        finally:
+            _QT_HANDLER_GUARD.active = False
 
     try:
         qInstallMessageHandler(_qt)

@@ -65,12 +65,13 @@ TOOL_ID_PREFIX = 'call_'
 INVALID_TOOL_ARGUMENTS = 'INVALID_TOOL_ARGUMENTS'
 UNKNOWN_TOOL = 'UNKNOWN_TOOL'
 
-# 白名单扩展名（用于目录树索引）
+# 白名单扩展名（用于目录树索引；办公文档仅支持 read_file 只读提取，禁止文本编辑覆写）
+DOCUMENT_EXTENSIONS = frozenset({'.xlsx', '.xlsm', '.xls', '.docx', '.pptx', '.pdf'})
 WHITELIST_EXTENSIONS = frozenset(
     '.py .js .jsx .ts .tsx .vue .html .css .scss .less .md .json .txt .yml .yaml .xml '
     '.toml .ini .cfg .conf .csv .svg '
     '.sql .sh .bat .ps1 .rs .go .java .c .cpp .h .hpp .properties .gradle'.split()
-)
+) | DOCUMENT_EXTENSIONS
 
 # 图片读取与多模态分析白名单扩展名
 IMAGE_EXTENSIONS = frozenset({'.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'})
@@ -195,7 +196,7 @@ TOOL_SCHEMAS = [
     },
     {
         'name': 'read_file',
-        'description': '读取工作区文本文件。支持按行号范围（start_line/end_line，带行号输出）或按字符偏移（start_offset/char_count，默认最多 12000 字符）分段读取。',
+        'description': '读取工作区文本文件（代码/.sql/.md/.json/.csv等）及只读提取办公文档（.xlsx/.xls/.docx/.pptx/.pdf）。支持按行号范围（start_line/end_line，带行号输出）或按字符偏移（start_offset/char_count，默认最多 12000 字符）分段读取。',
         'parameters': {
             'type': 'object',
             'properties': {
@@ -538,7 +539,13 @@ def _find_files_impl(
     }
 
 
-def _read_complete_file_impl(relative_path: str, workspace_dir: str, *, include_raw: bool = False) -> dict:
+def _read_complete_file_impl(
+    relative_path: str,
+    workspace_dir: str,
+    *,
+    include_raw: bool = False,
+    allow_documents: bool = False,
+) -> dict:
     """Read a complete supported text file for review or compare operations."""
     ok, resolved, err = validate_path(relative_path, workspace_dir)
     if not ok:
@@ -546,6 +553,37 @@ def _read_complete_file_impl(relative_path: str, workspace_dir: str, *, include_
 
     if not os.path.isfile(resolved):
         return {'ok': False, 'error': f'不是文件: {relative_path}'}
+
+    if allow_documents and not include_raw:
+        from tools.document_reader import is_document_file, read_document_file
+        if is_document_file(resolved):
+            extracted = read_document_file(resolved)
+            if not extracted.get('ok'):
+                return {
+                    'ok': False,
+                    'success': False,
+                    'tool': 'read_file',
+                    'error': extracted.get('error') or '文档提取失败',
+                    'data': None,
+                }
+            content = _normalize_newlines(str(extracted.get('content') or ''))
+            return {
+                'ok': True,
+                'success': True,
+                'tool': 'read_file',
+                'path': relative_path,
+                'size': int(extracted.get('size') or 0),
+                'sha256': str(extracted.get('sha256') or ''),
+                'content': content,
+                'data': content,
+                'total_chars': len(content),
+                'document_format': extracted.get('format') or '',
+                'document_truncated': bool(extracted.get('truncated')),
+                'encoding': 'document-extract',
+                'newline': '\n',
+                '_source_text': content,
+                'error': '',
+            }
 
     try:
         size = os.path.getsize(resolved)
@@ -630,7 +668,7 @@ def _read_file_impl(
     import time as _time
     started = _time.perf_counter()
     log_agent_event('read_file_start', offset=offset, char_count=limit, start_line=start_line, end_line=end_line)
-    full = _read_complete_file_impl(relative_path, workspace_dir)
+    full = _read_complete_file_impl(relative_path, workspace_dir, allow_documents=True)
     log_agent_event(
         'read_file_end',
         elapsed_ms=int((_time.perf_counter() - started) * 1000),
@@ -727,6 +765,8 @@ def _search_code_impl(pattern: str, workspace_dir: str, file_pattern: str = '') 
             dirs[:] = [d for d in dirs if not d.startswith('.') and d not in IGNORED_DIR_NAMES]
             for fname in files:
                 ext = os.path.splitext(fname)[1].lower()
+                if ext in DOCUMENT_EXTENSIONS:
+                    continue
                 if ext not in WHITELIST_EXTENSIONS and not fname.startswith('.'):
                     continue
                 # file_pattern 过滤（如 *.py）

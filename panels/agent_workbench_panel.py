@@ -9,14 +9,16 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import threading
 import uuid
+import weakref
 from collections import deque
 
 from PyQt6.QtCore import (
-    QEvent, QObject, QRect, Qt, QThread, QTimer, pyqtSignal, pyqtSlot,
+    QEvent, QObject, QRect, Qt, QThread, QTimer, QUrl, pyqtSignal, pyqtSlot,
 )
-from PyQt6.QtGui import QKeyEvent, QTextCursor, QTextOption
+from PyQt6.QtGui import QDesktopServices, QKeyEvent, QTextCursor, QTextOption
 from PyQt6.QtWidgets import (
     QApplication, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout,
     QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QPlainTextEdit, QPushButton,
@@ -76,6 +78,13 @@ _CONTEXT_BUDGET_REASONS = {
     'context_anchors_too_large', 'estimator_inconsistent',
 }
 _CONFLICT_VIEWER_MAX_CHARS = 256 * 1024
+_ARTIFACT_TOOLS = frozenset({'write_file', 'edit_file', 'create_ppt'})
+_BLOCKED_DIRECT_OPEN_EXTS = frozenset({
+    '.exe', '.bat', '.cmd', '.com', '.msi', '.ps1', '.vbs', '.vbe',
+    '.js', '.jse', '.wsf', '.wsh', '.scr', '.lnk', '.reg', '.pif',
+    '.hta', '.dll', '.sys', '.jar',
+})
+_DESTRUCTIVE_CONFIRM_HINTS = ('删除', 'delete', 'remove', '清空', 'svn 提交', 'commit')
 
 
 _ROLE_PREFIXES = ('👤', '🤖', '🔧')
@@ -228,7 +237,7 @@ class _WorkbenchBridge(QObject):
         self._pending: dict[str, dict] = {}
         self._active_request_id = ''
         self._active_request = None
-        self._active_dialog = None
+        self._active_dialog_ref = None
         self._progress = deque()
         self._progress_chars = 0
         self.confirmRequested.connect(self._show_confirmation, Qt.ConnectionType.QueuedConnection)
@@ -290,15 +299,23 @@ class _WorkbenchBridge(QObject):
             watcher.start()
             self._close_cancelled_dialog(request_id)
             zh = self._owner.language == 'zh'
+            title_text = str(request.get('title') or self._owner._title())
+            title_low = title_text.casefold()
+            is_destructive = any(hint in title_low for hint in _DESTRUCTIVE_CONFIRM_HINTS)
             scope_text = ''
             if request['file_scope']:
                 scope_text = '本次任务允许继续写入此文件' if zh else 'Allow this file for this task'
+            confirm_label = (
+                ('确认删除' if zh else 'Confirm delete')
+                if ('删除' in title_low or 'delete' in title_low)
+                else ('确认并应用' if zh else 'Confirm and apply')
+            )
             accepted, allow_continued = confirm_action_scoped(
                 self._owner,
-                request.get('title') or self._owner._title(),
+                title_text,
                 request.get('content') or '',
-                confirm_text='确认并应用' if zh else 'Confirm and apply',
-                danger=True,
+                confirm_text=confirm_label,
+                danger=is_destructive,
                 scope_text=scope_text,
             )
             accepted = bool(accepted and not request['cancellation'].is_cancelled()
@@ -307,12 +324,26 @@ class _WorkbenchBridge(QObject):
             accepted = False
         finally:
             if 'watcher' in locals():
-                watcher.stop()
-                watcher.deleteLater()
-            self._active_dialog = None
+                try:
+                    watcher.stop()
+                    watcher.deleteLater()
+                except RuntimeError:
+                    pass
+            self._active_dialog_ref = None
             self._active_request = None
             self._active_request_id = ''
         self.resolve(request_id, accepted, request['file_scope'] and allow_continued)
+
+    def _safe_reject_active_dialog(self):
+        ref = self._active_dialog_ref
+        dialog = ref() if ref is not None else None
+        if dialog is None:
+            return
+        try:
+            if dialog.isVisible():
+                dialog.reject()
+        except RuntimeError:
+            self._active_dialog_ref = None
 
     def _close_cancelled_dialog(self, request_id: str):
         request = self._active_request
@@ -323,9 +354,9 @@ class _WorkbenchBridge(QObject):
         from PyQt6.QtWidgets import QApplication
         dialog = QApplication.activeModalWidget()
         if dialog is not None and dialog.parentWidget() is self._owner:
-            self._active_dialog = dialog
+            self._active_dialog_ref = weakref.ref(dialog)
             if request['cancellation'].is_cancelled() or self._owner._closing:
-                dialog.reject()
+                self._safe_reject_active_dialog()
 
     def _cancel_dialog_if_needed(self, request_id: str):
         request = self._active_request
@@ -336,11 +367,9 @@ class _WorkbenchBridge(QObject):
         from PyQt6.QtWidgets import QApplication
         dialog = QApplication.activeModalWidget()
         if dialog is not None and dialog.parentWidget() is self._owner:
-            self._active_dialog = dialog
+            self._active_dialog_ref = weakref.ref(dialog)
         if request['cancellation'].is_cancelled() or self._owner._closing:
-            dialog = self._active_dialog
-            if dialog is not None:
-                dialog.reject()
+            self._safe_reject_active_dialog()
 
     def resolve(self, request_id: str, accepted: bool, allow_continued: bool = False):
         if not request_id:
@@ -366,8 +395,8 @@ class _WorkbenchBridge(QObject):
                 request_ids.append(active_id)
         for request_id in request_ids:
             self.resolve(request_id, False)
-        if self._active_request_id in request_ids and self._active_dialog is not None:
-            self._active_dialog.reject()
+        if self._active_request_id in request_ids:
+            self._safe_reject_active_dialog()
 
     def cancel_all(self):
         with self._lock:
@@ -378,8 +407,7 @@ class _WorkbenchBridge(QObject):
                 request_ids.append(active_id)
         for request_id in request_ids:
             self.resolve(request_id, False)
-        if self._active_dialog is not None:
-            self._active_dialog.reject()
+        self._safe_reject_active_dialog()
 
     def progress(self, task_id: str, kind: str, content: str):
         text = str(content or '')
@@ -490,6 +518,7 @@ class AgentWorkbenchPanel(QWidget):
         self._workspace_session = None   # 当前 workspace dict
         self._tool_calls = []            # 当前任务累计 tool_calls
         self._agent_worker = None        # _WorkbenchWorker 引用
+        self._stale_workers: list[_WorkbenchWorker] = []
         self._active_task = None
         self._closing = False
         self._close_pending = False
@@ -690,6 +719,10 @@ class AgentWorkbenchPanel(QWidget):
         thread_l.setSpacing(6)
 
         self.scroll = ChatView()
+        self.scroll.link_clicked.connect(self._on_chat_link_clicked)
+        self.scroll.artifact_open_requested.connect(self._open_workspace_artifact)
+        self.scroll.artifact_reveal_requested.connect(self._reveal_workspace_artifact)
+        self.scroll.artifact_preview_requested.connect(self._preview_workspace_artifact)
         # 空对话时的上手引导（有消息后自动隐藏）
         from ui.page_chrome import make_empty_state
         self.thread_empty = make_empty_state(
@@ -1255,7 +1288,10 @@ class AgentWorkbenchPanel(QWidget):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('agent_workspace', os.path.expanduser('~'))
         path = QFileDialog.getExistingDirectory(
-            self, '选择工作文件夹' if self.language == 'zh' else 'Select folder', start,
+            self,
+            '选择工作文件夹' if self.language == 'zh' else 'Select folder',
+            start,
+            QFileDialog.Option.ShowDirsOnly | QFileDialog.Option.DontUseNativeDialog,
         )
         if not path:
             return
@@ -1354,10 +1390,14 @@ class AgentWorkbenchPanel(QWidget):
             size = os.path.getsize(full)
         except OSError:
             return
-        if size > 200 * 1024:
+        from tools.document_reader import MAX_DOCUMENT_FILE_SIZE, is_document_file
+        is_doc = is_document_file(full)
+        size_cap = MAX_DOCUMENT_FILE_SIZE if is_doc else 200 * 1024
+        if size > size_cap:
+            limit_label = f'{size_cap // (1024 * 1024)}MB' if is_doc else '200KB'
             self.preview.setPlainText(
-                f'文件超过 200KB 限制（{size // 1024}KB），拒绝读取。' if self.language == 'zh'
-                else f'File exceeds the 200KB limit ({size // 1024}KB); read denied.'
+                f'文件超过 {limit_label} 限制（{size // 1024}KB），拒绝读取。' if self.language == 'zh'
+                else f'File exceeds the {limit_label} limit ({size // 1024}KB); read denied.'
             )
             return
         try:
@@ -1877,8 +1917,57 @@ class AgentWorkbenchPanel(QWidget):
             return
         pending = []
         pending_skill_title = ''
-        call_states = {str(call.get('id') or ''): ('failed' if call.get('error') else 'ok')
-                       for call in conv.get('tool_calls') or [] if isinstance(call, dict) and call.get('id')}
+        turn_artifacts: list[dict] = []
+        ws_dir = str((ws or {}).get('workspace_dir') or '')
+        call_records = {
+            str(call.get('id') or ''): call
+            for call in conv.get('tool_calls') or []
+            if isinstance(call, dict) and call.get('id')
+        }
+        call_states = {cid: ('failed' if rec.get('error') else 'ok') for cid, rec in call_records.items()}
+
+        def record_artifact(tool_name: str, arguments: dict, call_id: str) -> None:
+            if tool_name not in _ARTIFACT_TOOLS:
+                return
+            if call_id and call_states.get(call_id) != 'ok':
+                return
+            rel = str(arguments.get('path') or '').strip()
+            action = ''
+            rec = call_records.get(call_id) if call_id else None
+            if isinstance(rec, dict):
+                raw_res = rec.get('result')
+                parsed = None
+                if isinstance(raw_res, dict):
+                    parsed = raw_res
+                elif isinstance(raw_res, str) and raw_res.strip().startswith('{'):
+                    try:
+                        parsed = json.loads(raw_res)
+                    except (TypeError, ValueError):
+                        parsed = None
+                if isinstance(parsed, dict):
+                    if parsed.get('ok') is False:
+                        return
+                    rel = str(parsed.get('path') or rel).strip()
+                    action = str(parsed.get('action') or '').strip()
+            if not rel:
+                return
+            rel = rel.replace('\\', '/')
+            if not action:
+                action = (
+                    '已生成' if tool_name == 'create_ppt'
+                    else ('已修改' if tool_name == 'edit_file' else '已写入')
+                ) if self.language == 'zh' else (
+                    'Created' if tool_name == 'create_ppt' else 'Updated'
+                )
+            elif self.language == 'zh' and not action.startswith('已'):
+                action = f'已{action}'
+            exists = bool(ws_dir and self._resolve_safe_workspace_artifact(rel, ws_dir))
+            norm_key = os.path.normcase(rel)
+            for idx, old in enumerate(turn_artifacts):
+                if os.path.normcase(str(old.get('path') or '')) == norm_key:
+                    turn_artifacts[idx] = {'path': rel, 'action': action, 'exists': exists}
+                    return
+            turn_artifacts.append({'path': rel, 'action': action, 'exists': exists})
 
         def flush_steps(*, live=False):
             nonlocal pending_skill_title
@@ -1904,6 +1993,13 @@ class AgentWorkbenchPanel(QWidget):
             calls = (msg.get('tool_calls') or []) if role == 'assistant' else []
             if role == 'user':
                 flush_steps()
+                if turn_artifacts:
+                    art_bubble = self._append_message(
+                        'assistant',
+                        '本轮已更新以下文件：' if self.language == 'zh' else 'Files updated in this turn:',
+                    )
+                    art_bubble.set_artifacts(list(turn_artifacts), zh=(self.language == 'zh'))
+                    turn_artifacts.clear()
                 if content:
                     self._append_message('user', content, message=msg)
                 if msg.get('skill_id'):
@@ -1924,22 +2020,35 @@ class AgentWorkbenchPanel(QWidget):
                         arguments = json.loads(function.get('arguments') or '{}')
                     except (TypeError, ValueError):
                         arguments = {}
-                    state = call_states.get(str(call.get('id') or ''), 'recorded')
-                    pending.append(('step', (function.get('name'), arguments, state)))
+                    cid = str(call.get('id') or '')
+                    state = call_states.get(cid, 'recorded')
+                    tool_name = str(function.get('name') or '')
+                    pending.append(('step', (tool_name, arguments, state)))
+                    record_artifact(tool_name, arguments if isinstance(arguments, dict) else {}, cid)
             elif role == 'assistant' and content:
                 flush_steps()
                 reason = self._failure_messages.get(str(msg.get('id') or ''))
                 if reason:
-                    self._append_message('assistant', empty_answer_text(reason, self.language),
-                                         message=msg, status='failed')
+                    bubble = self._append_message('assistant', empty_answer_text(reason, self.language),
+                                                  message=msg, status='failed')
                 else:
                     if content.strip() == 'Agent 执行失败（MODEL_FAILED:MalformedToolCallError）。':
                         content = ('工具参数未能解析，失败原因和步骤数未知。\n\n'
                                    '技术详情：MODEL_FAILED:MalformedToolCallError') if self.language == 'zh' else (
                                        'Tool arguments could not be parsed. Cause and step count are unknown.\n\n'
                                        'Details: MODEL_FAILED:MalformedToolCallError')
-                    self._append_message('assistant', content, message=msg)
+                    bubble = self._append_message('assistant', content, message=msg)
+                if turn_artifacts:
+                    bubble.set_artifacts(list(turn_artifacts), zh=(self.language == 'zh'))
+                    turn_artifacts.clear()
         flush_steps(live=live_skill)
+        if turn_artifacts:
+            art_bubble = self._append_message(
+                'assistant',
+                '本轮已更新以下文件：' if self.language == 'zh' else 'Files updated in this turn:',
+            )
+            art_bubble.set_artifacts(list(turn_artifacts), zh=(self.language == 'zh'))
+            turn_artifacts.clear()
         self._rendering_conversation = False
         if follow_tail:
             self._scroll_to_bottom()
@@ -2009,7 +2118,10 @@ class AgentWorkbenchPanel(QWidget):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('agent_workspace', os.path.expanduser('~'))
         path = QFileDialog.getExistingDirectory(
-            self, '更换工作目录' if zh else 'Change directory', start,
+            self,
+            '更换工作目录' if zh else 'Change directory',
+            start,
+            QFileDialog.Option.ShowDirsOnly | QFileDialog.Option.DontUseNativeDialog,
         )
         if not path:
             return
@@ -2115,6 +2227,7 @@ class AgentWorkbenchPanel(QWidget):
         paths, _ = QFileDialog.getOpenFileNames(
             self, '选择工作区内文件' if zh else 'Pick workspace file',
             ws_dir, 'All Files (*)',
+            options=QFileDialog.Option.DontUseNativeDialog,
         )
         if not paths:
             return
@@ -2147,6 +2260,7 @@ class AgentWorkbenchPanel(QWidget):
             '选择工作区内图片' if zh else 'Pick workspace image',
             ws_dir,
             'Images (*.png *.jpg *.jpeg *.webp *.gif *.bmp)',
+            options=QFileDialog.Option.DontUseNativeDialog,
         )
         if not paths:
             return
@@ -2508,6 +2622,10 @@ class AgentWorkbenchPanel(QWidget):
             token.cancel(reason)
         if self._bridge is not None:
             self._bridge.cancel_task(str(task.get('id') or ''))
+        if self._agent_worker is not None:
+            if self._agent_worker not in self._stale_workers:
+                self._stale_workers.append(self._agent_worker)
+            self._agent_worker = None
         self._clear_transient_status()
         self._clear_stream_preview()
         self._sync_running_state()
@@ -2555,16 +2673,26 @@ class AgentWorkbenchPanel(QWidget):
             return
         elapsed = int(time.monotonic() - getattr(self, '_transient_started', time.monotonic()))
         text = getattr(self, '_transient_text', '')
-        self._transient_indicator.set_text(f'{text} · {elapsed}s' if elapsed >= 1 else text)
+        try:
+            self._transient_indicator.set_text(f'{text} · {elapsed}s' if elapsed >= 1 else text)
+        except RuntimeError:
+            self._transient_indicator = None
+            self._transient_holder = None
 
     def _clear_transient_status(self):
         """清理并销毁瞬态指示器。"""
         clock = getattr(self, '_transient_clock', None)
         if clock is not None:
-            clock.stop()
+            try:
+                clock.stop()
+            except RuntimeError:
+                pass
         if self._transient_holder is not None:
             if self._transient_indicator is not None:
-                self._transient_indicator.stop()
+                try:
+                    self._transient_indicator.stop()
+                except RuntimeError:
+                    pass
             self.scroll.remove_widget(self._transient_holder)
             self._transient_holder = None
             self._transient_indicator = None
@@ -2647,6 +2775,9 @@ class AgentWorkbenchPanel(QWidget):
         if self._task_is_current(task_id, allow_stopped=True):
             self._workspace_session = ws
             self._render_conversation(ws, conv)
+            ws_dir = str(ws.get('workspace_dir') or '')
+            if ws_dir and os.path.isdir(ws_dir):
+                self._refresh_tree(ws_dir)
             self._refresh_space_tree(select_ws_id=task['workspace_id'],
                                      select_conv_id=task['conversation_id'])
 
@@ -2671,13 +2802,25 @@ class AgentWorkbenchPanel(QWidget):
             worker = self.sender()
         if not task_id:
             task_id = str(getattr(worker, 'task_id', '') or '')
+        was_current = (
+            self._agent_worker is worker
+            or (self._active_task is not None and self._active_task.get('id') == task_id)
+        )
+        if worker in self._stale_workers:
+            self._stale_workers.remove(worker)
         if self._agent_worker is worker:
             self._agent_worker = None
+        if worker is not None:
+            try:
+                worker.deleteLater()
+            except RuntimeError:
+                pass
         if self._active_task and self._active_task.get('id') == task_id:
             self._active_task = None
-        self._clear_transient_status()
-        self._clear_stream_preview()
-        if self._closing:
+        if was_current or self._agent_worker is None:
+            self._clear_transient_status()
+            self._clear_stream_preview()
+        if self._closing and self._agent_worker is None and not self._stale_workers:
             if self._progress_timer is not None:
                 self._progress_timer.stop()
             if self._bridge is not None:
@@ -2690,7 +2833,7 @@ class AgentWorkbenchPanel(QWidget):
         self._sync_running_state()
 
     def agent_is_running(self) -> bool:
-        return self._agent_worker is not None
+        return self._agent_worker is not None or bool(self._stale_workers)
 
     def agent_shutdown_cleanup(self) -> bool:
         """Request cancellation and report completion without waiting on the GUI thread."""
@@ -2706,9 +2849,10 @@ class AgentWorkbenchPanel(QWidget):
             if task and task.get('cancellation') is not None:
                 task['invalidated'] = True
                 task['cancellation'].cancel('application shutdown')
-            if self._agent_worker is not None:
-                self._agent_worker.stop()
-            else:
+            active_workers = [w for w in ([self._agent_worker, *self._stale_workers]) if w is not None]
+            for worker in active_workers:
+                worker.stop()
+            if not active_workers:
                 if self._bridge is not None:
                     self._bridge.deleteLater()
                     self._bridge = None
@@ -2796,16 +2940,20 @@ class AgentWorkbenchPanel(QWidget):
         flush_deltas()
 
     def _append_stream_delta(self, kind: str, content: str):
-        if not content:
+        if not content or self._closing:
             return
         if self._stream_holder is None:
             self._stream_holder = self._append_message('assistant', '', status='pending')
-        if kind == 'reasoning_delta':
-            self._stream_holder.thinking.add_delta(content, expand=False)
-        else:
-            self._stream_body_text = (self._stream_body_text + content)[:512 * 1024]
-            self._stream_holder.markdown.set_plain_text(self._stream_body_text)
-        self.scroll.note_activity()
+        try:
+            if kind == 'reasoning_delta':
+                self._stream_holder.thinking.add_delta(content, expand=False)
+            else:
+                self._stream_body_text = (self._stream_body_text + content)[:512 * 1024]
+                self._stream_holder.markdown.set_plain_text(self._stream_body_text)
+            self.scroll.note_activity()
+        except RuntimeError:
+            self._stream_holder = None
+            self._stream_body_text = ''
 
     def _reset_stream_preview(self):
         self._clear_stream_preview()
@@ -2859,3 +3007,107 @@ class AgentWorkbenchPanel(QWidget):
         bubble.copy_error_requested.connect(QApplication.clipboard().setText)
         self._sync_thread_empty()
         return bubble
+
+    # ── 产物文件安全打开 / 定位 / 预览 ────────────────────────────────────
+
+    def _resolve_safe_workspace_artifact(self, target: str, workspace_dir: str = '') -> str:
+        """Resolve a relative path or local file:// link strictly inside the bound workspace."""
+        ws_dir = workspace_dir or str((self._workspace_session or {}).get('workspace_dir') or '')
+        if not ws_dir or not os.path.isdir(ws_dir):
+            return ''
+        raw = str(target or '').strip()
+        if not raw:
+            return ''
+        low = raw.casefold()
+        if low.startswith(('http://', 'https://', 'javascript:', 'mailto:', 'data:')):
+            return ''
+        if low.startswith('file://'):
+            url = QUrl(raw)
+            local = url.toLocalFile()
+            if not local:
+                return ''
+            raw = local
+        else:
+            raw = raw.split('#', 1)[0].split('?', 1)[0].strip()
+        if not raw:
+            return ''
+        if os.path.isabs(raw):
+            if not self._is_path_within_workspace(raw, ws_dir):
+                return ''
+            resolved = os.path.realpath(raw)
+        else:
+            ok, resolved, _err = self._validate_workspace_relative_path(raw, ws_dir)
+            if not ok or not resolved:
+                return ''
+        return resolved if os.path.isfile(resolved) else ''
+
+    def _on_chat_link_clicked(self, url_str: str):
+        resolved = self._resolve_safe_workspace_artifact(url_str)
+        if not resolved:
+            return
+        ws_dir = str((self._workspace_session or {}).get('workspace_dir') or '')
+        try:
+            rel = os.path.relpath(resolved, os.path.realpath(ws_dir)).replace('\\', '/')
+        except ValueError:
+            return
+        self._open_workspace_artifact(rel)
+
+    def _open_workspace_artifact(self, rel_path: str):
+        zh = self.language == 'zh'
+        resolved = self._resolve_safe_workspace_artifact(rel_path)
+        if not resolved:
+            show_warning(
+                self,
+                '文件不可用' if zh else 'File unavailable',
+                f'文件不存在或不在当前工作区内：{rel_path}' if zh else f'File missing or outside workspace: {rel_path}',
+            )
+            return
+        ext = os.path.splitext(resolved)[1].lower()
+        if ext in _BLOCKED_DIRECT_OPEN_EXTS:
+            # 安全保护：不直接启动可执行文件或脚本，改为在资源管理器中定位
+            self._reveal_workspace_artifact(rel_path)
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(resolved))
+
+    def _reveal_workspace_artifact(self, rel_path: str):
+        zh = self.language == 'zh'
+        resolved = self._resolve_safe_workspace_artifact(rel_path)
+        if not resolved:
+            show_warning(
+                self,
+                '文件不可用' if zh else 'File unavailable',
+                f'文件不存在或不在当前工作区内：{rel_path}' if zh else f'File missing or outside workspace: {rel_path}',
+            )
+            return
+        try:
+            if os.name == 'nt':
+                subprocess.Popen(['explorer', f'/select,{os.path.normpath(resolved)}'])
+            else:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(resolved)))
+        except OSError:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(resolved)))
+
+    def _preview_workspace_artifact(self, rel_path: str):
+        zh = self.language == 'zh'
+        resolved = self._resolve_safe_workspace_artifact(rel_path)
+        ws_dir = str((self._workspace_session or {}).get('workspace_dir') or '')
+        if not resolved or not ws_dir:
+            show_warning(
+                self,
+                '文件不可用' if zh else 'File unavailable',
+                f'文件不存在或不在当前工作区内：{rel_path}' if zh else f'File missing or outside workspace: {rel_path}',
+            )
+            return
+        self._toggle_context_panel(True)
+        try:
+            from tools.agent_runtime import execute_tool
+            rel = os.path.relpath(resolved, os.path.realpath(ws_dir)).replace('\\', '/')
+            result = execute_tool('read_file', {'path': rel}, ws_dir)
+            if result.get('ok'):
+                content = str(result.get('content') or result.get('data') or '')
+            else:
+                content = str(result.get('error') or ('读取失败' if zh else 'Read failed'))
+        except Exception as exc:
+            content = f'读取失败: {exc}' if zh else f'Read failed: {exc}'
+        self.preview_title.setText(f'预览 · {rel_path}' if zh else f'Preview · {rel_path}')
+        self.preview.setPlainText(content)

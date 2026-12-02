@@ -26,6 +26,10 @@ class ChatView(QScrollArea):
 
     apply_sql_requested = pyqtSignal(str)
     run_sql_requested = pyqtSignal(str)
+    link_clicked = pyqtSignal(str)
+    artifact_open_requested = pyqtSignal(str)
+    artifact_reveal_requested = pyqtSignal(str)
+    artifact_preview_requested = pyqtSignal(str)
 
     def __init__(self, parent=None, *, sql_actions: bool = False):
         super().__init__(parent)
@@ -83,8 +87,11 @@ class ChatView(QScrollArea):
     def _sync_all_bubble_widths(self) -> None:
         width = self._effective_viewport_width()
         self._host.setMaximumWidth(max(1, width))
-        for bubble in list(self._bubbles.values()):
-            bubble.set_viewport_width(width)
+        for msg_id, bubble in list(self._bubbles.items()):
+            try:
+                bubble.set_viewport_width(width)
+            except RuntimeError:
+                self._bubbles.pop(msg_id, None)
 
     def eventFilter(self, watched, event):  # noqa: N802
         if watched is self.viewport() and event.type() == QEvent.Type.Resize and not self._fitting:
@@ -110,6 +117,10 @@ class ChatView(QScrollArea):
         if not message.get('id'):
             message = dict(message, id=uuid4().hex)
         bubble = MessageBubble(message, sql_actions=self._sql_actions)
+        bubble.link_clicked.connect(self.link_clicked.emit)
+        bubble.artifact_open_requested.connect(self.artifact_open_requested.emit)
+        bubble.artifact_reveal_requested.connect(self.artifact_reveal_requested.emit)
+        bubble.artifact_preview_requested.connect(self.artifact_preview_requested.emit)
         if self._sql_actions:
             bubble.apply_sql_requested.connect(self.apply_sql_requested.emit)
             bubble.run_sql_requested.connect(self.run_sql_requested.emit)
@@ -134,11 +145,16 @@ class ChatView(QScrollArea):
             self.remove_widget(bubble)
 
     def remove_widget(self, widget: QWidget) -> None:
-        self._layout.removeWidget(widget)
-        if isinstance(widget, MessageBubble):
-            self._bubbles.pop(widget.message_id, None)
-        widget.hide()
-        widget.deleteLater()
+        if widget is None:
+            return
+        try:
+            self._layout.removeWidget(widget)
+            if isinstance(widget, MessageBubble):
+                self._bubbles.pop(widget.message_id, None)
+            widget.hide()
+            widget.deleteLater()
+        except RuntimeError:
+            pass
 
     def has_items(self) -> bool:
         return self._layout.count() > 1
