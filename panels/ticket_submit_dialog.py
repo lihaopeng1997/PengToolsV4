@@ -369,7 +369,7 @@ class TicketSubmitDialog(QDialog):
         self.preview.setObjectName('field-hint')
         self.preview.setWordWrap(True)
         content.addWidget(self.preview)
-        content.addWidget(QLabel('勾选要写进这份签的需求（可多条）'))
+        content.addWidget(QLabel('勾选要写进这份签的需求（多条按每需求一行写入，自动清理旧签残留行）'))
         self.req_list = QListWidget()
         self.req_list.setProperty('prismDialogList', True)
         self.req_list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)

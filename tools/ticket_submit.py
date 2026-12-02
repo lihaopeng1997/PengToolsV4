@@ -247,64 +247,348 @@ def _header_map(headers):
     return mapping
 
 
+_NOTE_PREFIX_RE = re.compile(r'^(?:\d+\s*[、.)）]|注(?:\s*[:：]|$|[^a-zA-Z0-9]))')
+
+
 def _looks_like_note(value):
     text = _clean_text(value)
-    return text.startswith('1、') or text.startswith('2、') or text.startswith('注')
+    if not text:
+        return False
+    return bool(_NOTE_PREFIX_RE.match(text))
+
+
+def _is_note_row_values(row_values, mapping):
+    """判定该行是否为底部说明/注释行（如第 1 列写有「2、功能描述不一定是…」且需求编号为空）。"""
+    code_col = mapping.get('需求编号')
+    if code_col is not None and 0 <= code_col < len(row_values):
+        code_text = _clean_text(row_values[code_col])
+        if code_text and not _looks_like_note(code_text):
+            return False
+    non_empty = [(idx, _clean_text(val)) for idx, val in enumerate(row_values) if _clean_text(val)]
+    if not non_empty:
+        return False
+    # 仅在有效文本较少（通常 1~2 列长说明）且首条为序号说明/「注」时判为注释行，避免误伤正常数据行。
+    if len(non_empty) <= 2 and _looks_like_note(non_empty[0][1]):
+        return True
+    if code_col is not None and 0 <= code_col < len(row_values) and _looks_like_note(row_values[code_col]):
+        return True
+    return False
+
+
+def _sheet_row_values(sheet, row):
+    return [sheet.cell_value(row, col) for col in range(sheet.ncols)]
 
 
 def locate_ticket_sheet(book):
+    """定位含「需求编号 / 功能描述」表头的页签与表头行（兼容表头上方带图鉴/注意事项）。"""
+    found = []
     for sheet in book.sheets():
-        for row in range(min(sheet.nrows, 8)):
+        scan_limit = min(sheet.nrows, 80)
+        for row in range(scan_limit):
             headers = [_clean_text(sheet.cell_value(row, col)) for col in range(sheet.ncols)]
             mapping = _header_map(headers)
             if '需求编号' in mapping and '功能描述' in mapping:
-                return sheet, row, mapping
+                name = str(getattr(sheet, 'name', '') or '')
+                priority = 0 if ('程序清单' in name or '需求说明' in name) else 1
+                found.append((priority, sheet, row, mapping))
+                break
+    if found:
+        found.sort(key=lambda item: item[0])
+        _, sheet, row, mapping = found[0]
+        return sheet, row, mapping
     raise ValueError('签文档里找不到「需求编号 / 功能描述」表头，无法套用最新模板。')
 
 
 def first_data_row(sheet, header_row, mapping):
-    code_col = mapping['需求编号']
     for row in range(header_row + 1, sheet.nrows):
-        value = sheet.cell_value(row, code_col)
-        if _looks_like_note(value):
-            continue
-        if _clean_text(value) or any(
-            _clean_text(sheet.cell_value(row, col))
-            for col in mapping.values()
-        ):
+        values = _sheet_row_values(sheet, row)
+        if _is_note_row_values(values, mapping):
+            return header_row + 1
+        if any(_clean_text(values[col]) for col in mapping.values() if col < len(values)):
             return row
     return header_row + 1
+
+
+def _first_note_row(sheet, data_row, mapping):
+    for row in range(data_row, sheet.nrows):
+        values = _sheet_row_values(sheet, row)
+        if _is_note_row_values(values, mapping):
+            return row
+    return None
 
 
 def detect_template_system_name(sheet, data_row, mapping):
     col = mapping.get('系统名')
     if col is None:
         return ''
-    return _clean_text(sheet.cell_value(data_row, col))
+    for row in range(data_row, sheet.nrows):
+        values = _sheet_row_values(sheet, row)
+        if _is_note_row_values(values, mapping):
+            break
+        if col < len(values):
+            text = _clean_text(values[col])
+            if text:
+                return text
+    return ''
+
+
+def _get_xlwt_cell_xf(ws, row_idx, col_idx):
+    rows = getattr(ws, '_Worksheet__rows', None)
+    if not isinstance(rows, dict):
+        return None
+    row_obj = rows.get(row_idx)
+    if row_obj is None:
+        return None
+    cells = getattr(row_obj, '_Row__cells', None)
+    if not isinstance(cells, dict):
+        return None
+    cell = cells.get(col_idx)
+    return getattr(cell, 'xf_idx', None) if cell is not None else None
+
+
+def _write_xlwt_preserving_style(ws, row_idx, col_idx, value, fallback_xf=None, *, force_xf=None):
+    xf_idx = force_xf if force_xf is not None else _get_xlwt_cell_xf(ws, row_idx, col_idx)
+    if xf_idx is None:
+        xf_idx = fallback_xf
+    ws.write(row_idx, col_idx, value)
+    if xf_idx is not None:
+        rows = getattr(ws, '_Worksheet__rows', None)
+        row_obj = rows.get(row_idx) if isinstance(rows, dict) else None
+        cells = getattr(row_obj, '_Row__cells', None) if row_obj is not None else None
+        cell = cells.get(col_idx) if isinstance(cells, dict) else None
+        if cell is not None and hasattr(cell, 'xf_idx'):
+            cell.xf_idx = xf_idx
+
+
+def _copy_xlwt_row_height(ws, src_row, dst_row):
+    rows = getattr(ws, '_Worksheet__rows', None)
+    if not isinstance(rows, dict):
+        return
+    src = rows.get(src_row)
+    dst = rows.get(dst_row)
+    if src is None or dst is None:
+        return
+    if getattr(src, 'height_mismatch', 0):
+        dst.height_mismatch = src.height_mismatch
+        dst.height = src.height
+
+
+def _shift_xlwt_note_rows(sheet, ws, note_start, shift):
+    """当勾选需求数超过数据区空位数时，将底部注释行整体下移，避免覆盖注释。"""
+    if shift <= 0 or note_start is None or note_start >= sheet.nrows:
+        return
+    snapshot = []
+    for r in range(note_start, sheet.nrows):
+        row_cells = []
+        for c in range(sheet.ncols):
+            val = sheet.cell_value(r, c)
+            xf = _get_xlwt_cell_xf(ws, r, c)
+            if val != '' or xf is not None:
+                row_cells.append((c, val, xf))
+        snapshot.append((r, row_cells))
+    # 清空原注释区域文本，保留样式给下方数据行或空白行
+    for r, row_cells in snapshot:
+        for c, _val, xf in row_cells:
+            _write_xlwt_preserving_style(ws, r, c, '', fallback_xf=xf)
+    # 写入下移后的注释行
+    for r, row_cells in snapshot:
+        dst_r = r + shift
+        for c, val, xf in row_cells:
+            _write_xlwt_preserving_style(ws, dst_r, c, val, fallback_xf=xf)
+        _copy_xlwt_row_height(ws, r, dst_r)
+    # 同步下移注释区的合并单元格
+    merged = getattr(ws, 'merged_cells', None)
+    if isinstance(merged, list):
+        updated = []
+        for r1, r2, c1, c2 in merged:
+            if r1 >= note_start:
+                updated.append((r1 + shift, r2 + shift, c1, c2))
+            else:
+                updated.append((r1, r2, c1, c2))
+        ws.merged_cells = updated
+
+
+def _normalize_row_payloads(values, default_system):
+    if isinstance(values, dict):
+        raw_rows = [values]
+    elif isinstance(values, (list, tuple)):
+        raw_rows = [item for item in values if isinstance(item, dict)]
+    else:
+        raw_rows = []
+    if not raw_rows:
+        raw_rows = [{}]
+    normalized = []
+    for index, raw in enumerate(raw_rows, 1):
+        row = dict(raw)
+        if not row.get('系统名') and default_system:
+            row['系统名'] = default_system
+        if row.get('序号') in (None, ''):
+            row['序号'] = index
+        row.setdefault('标签名称', '')
+        row.setdefault('上线时间', '')
+        row.setdefault('文件个数', '')
+        row.setdefault('升级环境地址', '')
+        normalized.append(row)
+    return normalized
+
+
+def _fill_ticket_xlsx(source_xlsx, target_xlsx, values):
+    """兼容 .xlsx 模板：一需求一行写入、清理旧签残留行、保留样式与底部注释。"""
+    from copy import copy as copy_style
+    import openpyxl
+
+    wb = openpyxl.load_workbook(source_xlsx)
+    found = []
+    for ws in wb.worksheets:
+        max_scan = min(ws.max_row or 0, 80)
+        max_col = ws.max_column or 0
+        for row in range(1, max_scan + 1):
+            headers = [_clean_text(ws.cell(row, col).value) for col in range(1, max_col + 1)]
+            mapping = _header_map(headers)
+            if '需求编号' in mapping and '功能描述' in mapping:
+                # openpyxl 列号从 1 开始
+                one_based = {key: col + 1 for key, col in mapping.items()}
+                priority = 0 if ('程序清单' in ws.title or '需求说明' in ws.title) else 1
+                found.append((priority, ws, row, one_based))
+                break
+    if not found:
+        raise ValueError('签文档里找不到「需求编号 / 功能描述」表头，无法套用最新模板。')
+    found.sort(key=lambda item: item[0])
+    _, ws, header_row, mapping = found[0]
+    zero_mapping = {key: col - 1 for key, col in mapping.items()}
+    max_col = max(ws.max_column or 0, max(mapping.values()))
+
+    def _xlsx_row_vals(r):
+        return [ws.cell(r, c).value for c in range(1, max_col + 1)]
+
+    data_row = header_row + 1
+    for r in range(header_row + 1, (ws.max_row or header_row) + 1):
+        vals = _xlsx_row_vals(r)
+        if _is_note_row_values(vals, zero_mapping):
+            break
+        if any(_clean_text(vals[c - 1]) for c in mapping.values() if c <= len(vals)):
+            data_row = r
+            break
+
+    note_row = None
+    for r in range(data_row, (ws.max_row or data_row) + 1):
+        if _is_note_row_values(_xlsx_row_vals(r), zero_mapping):
+            note_row = r
+            break
+
+    default_system = ''
+    sys_col = mapping.get('系统名')
+    if sys_col is not None:
+        end_r = note_row if note_row is not None else (ws.max_row or data_row) + 1
+        for r in range(data_row, end_r):
+            text = _clean_text(ws.cell(r, sys_col).value)
+            if text:
+                default_system = text
+                break
+
+    rows = _normalize_row_payloads(values, default_system)
+    original_note_row = note_row
+    if note_row is not None:
+        available = note_row - data_row
+        if len(rows) > available:
+            shift = len(rows) - available
+            shifted_merges = []
+            for rng in list(ws.merged_cells.ranges):
+                if rng.min_row >= note_row:
+                    shifted_merges.append((rng.min_row + shift, rng.min_col, rng.max_row + shift, rng.max_col))
+                    ws.unmerge_cells(str(rng))
+            ws.insert_rows(note_row, amount=shift)
+            for r1, c1, r2, c2 in shifted_merges:
+                ws.merge_cells(start_row=r1, start_column=c1, end_row=r2, end_column=c2)
+            note_row += shift
+
+    template_styles = {}
+    for c in range(1, max_col + 1):
+        src_cell = ws.cell(data_row, c)
+        template_styles[c] = copy_style(src_cell._style) if src_cell.has_style else None
+    src_height = ws.row_dimensions[data_row].height
+
+    clear_end = (note_row - 1) if note_row is not None else max(ws.max_row or data_row, data_row + len(rows) - 1)
+    for offset, row_payload in enumerate(rows):
+        target_r = data_row + offset
+        if src_height is not None:
+            ws.row_dimensions[target_r].height = src_height
+        force_template_style = original_note_row is not None and target_r >= original_note_row
+        for c in mapping.values():
+            cell = ws.cell(target_r, c)
+            if (force_template_style or not cell.has_style) and template_styles.get(c) is not None:
+                cell._style = copy_style(template_styles[c])
+        for key, col in mapping.items():
+            if key not in row_payload:
+                continue
+            val = row_payload[key]
+            if isinstance(val, bool):
+                val = yes_no(val)
+            ws.cell(target_r, col).value = val
+
+    for stale_r in range(data_row + len(rows), clear_end + 1):
+        for col in mapping.values():
+            ws.cell(stale_r, col).value = None
+
+    os.makedirs(os.path.dirname(os.path.abspath(target_xlsx)), exist_ok=True)
+    wb.save(target_xlsx)
+    return target_xlsx
 
 
 def fill_ticket_xls(source_xls, target_xls, values):
-    """按表头写入第一行数据，保留样式与其它页签。"""
+    """按表头写入多行需求数据（一需求一行），清空旧签残留行，保留样式、底部注释与其它页签。"""
+    if str(source_xls or '').lower().endswith('.xlsx') and str(target_xls or '').lower().endswith('.xlsx'):
+        return _fill_ticket_xlsx(source_xls, target_xls, values)
+
     import xlrd
     from xlutils.copy import copy as copy_xls
 
     book = xlrd.open_workbook(source_xls, formatting_info=True)
     sheet, header_row, mapping = locate_ticket_sheet(book)
     data_row = first_data_row(sheet, header_row, mapping)
+    note_row = _first_note_row(sheet, data_row, mapping)
+    default_system = detect_template_system_name(sheet, data_row, mapping)
+    rows = _normalize_row_payloads(values, default_system)
+
     writable = copy_xls(book)
     out = writable.get_sheet(sheet.number)
-    payload = dict(values or {})
-    if not payload.get('系统名'):
-        payload['系统名'] = detect_template_system_name(sheet, data_row, mapping)
-    if '序号' in mapping and payload.get('序号') in (None, ''):
-        payload['序号'] = 1
-    for key, column in mapping.items():
-        if key not in payload:
-            continue
-        value = payload[key]
-        if isinstance(value, bool):
-            value = yes_no(value)
-        out.write(data_row, column, value)
+
+    # 预先采样第 1 数据行的列样式，用于超出旧行数的追加行及清空旧行时保边框
+    template_xfs = {col: _get_xlwt_cell_xf(out, data_row, col) for col in mapping.values()}
+    original_note_row = note_row
+    if note_row is not None:
+        available = note_row - data_row
+        if len(rows) > available:
+            shift = len(rows) - available
+            _shift_xlwt_note_rows(sheet, out, note_row, shift)
+            note_row += shift
+
+    clear_end = (note_row - 1) if note_row is not None else max(sheet.nrows - 1, data_row + len(rows) - 1)
+
+    for offset, row_payload in enumerate(rows):
+        target_r = data_row + offset
+        reclaimed = original_note_row is not None and target_r >= original_note_row
+        for key, column in mapping.items():
+            if key not in row_payload:
+                continue
+            value = row_payload[key]
+            if isinstance(value, bool):
+                value = yes_no(value)
+            _write_xlwt_preserving_style(
+                out, target_r, column, value,
+                fallback_xf=template_xfs.get(column),
+                force_xf=template_xfs.get(column) if reclaimed else None,
+            )
+        if offset > 0:
+            _copy_xlwt_row_height(out, data_row, target_r)
+
+    # 清空旧模板遗留的多余数据行（仅清数据列文本，保留边框样式与底部注释行）
+    for stale_r in range(data_row + len(rows), clear_end + 1):
+        for column in mapping.values():
+            _write_xlwt_preserving_style(
+                out, stale_r, column, '', fallback_xf=template_xfs.get(column),
+            )
+
     os.makedirs(os.path.dirname(os.path.abspath(target_xls)), exist_ok=True)
     writable.save(target_xls)
     return target_xls
@@ -322,6 +606,37 @@ def find_ticket_xls(root):
     return (preferred or matches)[0]
 
 
+def build_ticket_rows(requirements, *, owner, host='', program_list='', remark='', has_jar=False, has_sql=None):
+    """按「一需求一行」（方式 B）构造提签数据行列表。"""
+    items = list(requirements or [])
+    if has_sql is None:
+        has_sql = False
+    clean_owner = _clean_text(owner)
+    clean_program = _clean_text(program_list)
+    clean_remark = _clean_text(remark)
+    jar_text = yes_no(has_jar)
+    sql_text = yes_no(has_sql)
+    rows = []
+    for index, item in enumerate(items, 1):
+        code = _clean_text(item.get('code') or item.get('title'))
+        title = _clean_text(item.get('title') or item.get('code'))
+        rows.append({
+            '序号': index,
+            '标签名称': '',
+            '上线时间': '',
+            '需求编号': code,
+            '功能描述': title,
+            '责任人': clean_owner,
+            '升级环境地址': '',
+            '程序清单': clean_program,
+            '备注': clean_remark,
+            '是否有jar包': jar_text,
+            '是否有SQL': sql_text,
+            '文件个数': '',
+        })
+    return rows
+
+
 def build_ticket_payload(requirements, *, owner, host='', program_list='', remark='', has_jar=False, has_sql=None):
     items = list(requirements or [])
     codes = [item.get('code') or item.get('title') or '' for item in items]
@@ -329,6 +644,8 @@ def build_ticket_payload(requirements, *, owner, host='', program_list='', remar
     if has_sql is None:
         has_sql = False
     return {
+        '标签名称': '',
+        '上线时间': '',
         '需求编号': format_numbered_cell(codes),
         '功能描述': format_numbered_cell(titles),
         '责任人': _clean_text(owner),
@@ -405,7 +722,7 @@ def submit_ticket(
     work = tempfile.mkdtemp(prefix='pengtools-ticket-')
     try:
         template_xls = _resolve_template_xls(ops, year_url, latest, seed, work)
-        payload = build_ticket_payload(
+        rows = build_ticket_rows(
             items,
             owner=person,
             host=host if host is not None else env_conf.get('host', ''),
@@ -419,7 +736,7 @@ def submit_ticket(
         xls_dir = os.path.join(ticket_root, rel_dir) if rel_dir else ticket_root
         os.makedirs(xls_dir, exist_ok=True)
         target_xls = os.path.join(xls_dir, xls_name)
-        fill_ticket_xls(template_xls, target_xls, payload)
+        fill_ticket_xls(template_xls, target_xls, rows)
         dest_url = join_svn_url(year_url, folder_name)
         imported = ops['import'](ticket_root, dest_url, f'一键提签 {folder_name}')
         keep = os.path.join(tempfile.mkdtemp(prefix='pengtools-ticket-keep-'), os.path.basename(target_xls))
