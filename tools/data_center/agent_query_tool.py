@@ -265,6 +265,16 @@ def _as_tool_result(value: Any, query_id: str) -> ToolResult:
         else:
             msg = str(getattr(value, "error_message", "") or "").strip()
             code = value.code
+            if code == "QUERY_FAILED" and msg.startswith("SAFE_DIAG:"):
+                safe_msg = msg[len("SAFE_DIAG:"):].strip()
+                if safe_msg:
+                    return _failure(
+                        code,
+                        safe_msg,
+                        query_id=value.query_id or query_id,
+                        stage="driver",
+                        safe_diagnostic=True,
+                    )
             if code == "QUERY_FAILED":
                 known = msg.removeprefix("SQL 执行报错：").strip()
                 if known in _CONNECTION_FAILURES or known in _DRIVER_FAILURES:
@@ -308,9 +318,19 @@ def _as_tool_result(value: Any, query_id: str) -> ToolResult:
     )
 
 
-def _failure(code: str, message: str, *, query_id: str | None = None,
-             stage: str | None = None) -> ToolResult:
-    limits = {"failure_stage": stage} if stage else {}
+def _failure(
+    code: str,
+    message: str,
+    *,
+    query_id: str | None = None,
+    stage: str | None = None,
+    safe_diagnostic: bool = False,
+) -> ToolResult:
+    limits: dict[str, Any] = {}
+    if stage:
+        limits["failure_stage"] = stage
+    if safe_diagnostic:
+        limits["safe_diagnostic"] = True
     return ToolResult(ok=False, code=code, data={"message": message}, query_id=query_id, limits=limits)
 
 

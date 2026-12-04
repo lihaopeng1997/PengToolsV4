@@ -204,25 +204,120 @@ class ContextPlanner:
         if full_estimate is None:
             return self._blocked("invalid_estimate", source_count)
         if full_estimate.tokens <= budget:
+            # Even within budget, ensure adjacent unprotected `user -> user` messages
+            # (e.g. from abandoned or re-submitted turns) never violate strict role alternation.
+            latest_u = next(
+                (idx for idx in range(len(message_copy) - 1, -1, -1) if _role(message_copy[idx]) == "user"),
+                None,
+            )
+            protected_in_budget: set[int] = set(pinned_indexes)
+            if latest_u is not None:
+                protected_in_budget.add(latest_u)
+            dropped_adj: set[int] = set()
+            changed = True
+            while changed:
+                changed = False
+                kept_idx = [i for i in range(len(message_copy)) if i not in dropped_adj]
+                for pos in range(len(kept_idx) - 1):
+                    left_i, right_i = kept_idx[pos], kept_idx[pos + 1]
+                    if _role(message_copy[left_i]) == "user" and _role(message_copy[right_i]) == "user":
+                        if left_i not in protected_in_budget:
+                            dropped_adj.add(left_i)
+                            changed = True
+                            break
+            if dropped_adj:
+                sanitized = [msg for idx, msg in enumerate(message_copy) if idx not in dropped_adj]
+                adj_est = self._estimate(prompt_copy, sanitized, tools_copy)
+                if adj_est is not None:
+                    return self._ready(sanitized, adj_est, len(dropped_adj))
             return self._ready(message_copy, full_estimate, 0)
 
-        # All system/user messages are pinned. Also preserve both the newest
-        # unit and the newest complete tool exchange, even when newer ordinary
-        # messages have been appended after that exchange.
-        protected_indexes = set(pinned_indexes)
+        # Pin system messages, the LATEST user message, explicit pinned_indexes,
+        # the newest unit, and the newest complete tool exchange.
+        # Historical user turns are paired with their assistant/tool replies so
+        # archiving old turns never leaves consecutive `user -> user` blocks.
+        protected_indexes: set[int] = set(pinned_indexes)
+        latest_user_idx = next(
+            (idx for idx in range(len(message_copy) - 1, -1, -1) if _role(message_copy[idx]) == "user"),
+            None,
+        )
+        for idx, msg in enumerate(message_copy):
+            if _role(msg) == "system":
+                protected_indexes.add(idx)
+        if latest_user_idx is not None:
+            protected_indexes.add(latest_user_idx)
         if units:
             protected_indexes.update(units[-1].indexes)
         for unit in reversed(units):
             if unit.kind == "tool_exchange":
                 protected_indexes.update(unit.indexes)
                 break
-        removable_units = [
-            unit
-            for unit in units
-            if unit.kind in {"assistant", "tool_exchange"}
-            and not any(index in protected_indexes for index in unit.indexes)
-        ]
+
+        # Build ordered removable chunks from oldest to newest:
+        # - Before latest_user_idx, group each historical `user` message with its
+        #   immediately following assistant/tool units into one paired turn when
+        #   none of those indexes are protected.
+        # - If a historical turn contains a protected reply (e.g. newest tool_exchange
+        #   or pinned memory overlay), keep its leading user anchor and allow its
+        #   other unprotected assistant/tool units to be dropped individually.
+        # - After latest_user_idx, unprotected assistant/tool units remain removable.
+        removable_units: list[_Unit] = []
+        u_idx = 0
+        while u_idx < len(units):
+            unit = units[u_idx]
+            first_msg_idx = unit.indexes[0]
+            first_role = _role(message_copy[first_msg_idx])
+            if (
+                first_role == "user"
+                and latest_user_idx is not None
+                and first_msg_idx < latest_user_idx
+                and first_msg_idx not in protected_indexes
+            ):
+                # Collect this historical user + all following non-user/non-system units up to next user/system
+                turn_units = [unit]
+                scan = u_idx + 1
+                while scan < len(units):
+                    nxt_role = _role(message_copy[units[scan].indexes[0]])
+                    if nxt_role in {"user", "system"}:
+                        break
+                    turn_units.append(units[scan])
+                    scan += 1
+                turn_indexes = tuple(i for tu in turn_units for i in tu.indexes)
+                if not any(i in protected_indexes for i in turn_indexes):
+                    removable_units.append(_Unit(turn_indexes, "tool_exchange"))
+                else:
+                    # Keep the historical user only if at least one reply after it stays protected;
+                    # otherwise the individual unprotected units can still be pruned.
+                    for sub in turn_units[1:]:
+                        if sub.kind in {"assistant", "tool_exchange"} and not any(
+                            i in protected_indexes for i in sub.indexes
+                        ):
+                            removable_units.append(sub)
+                u_idx = scan
+                continue
+            if unit.kind in {"assistant", "tool_exchange"} and not any(
+                i in protected_indexes for i in unit.indexes
+            ):
+                removable_units.append(unit)
+            u_idx += 1
+
         removable_indexes = {index for unit in removable_units for index in unit.indexes}
+
+        def _drop_adjacent_unprotected_users(removed: set[int]) -> set[int]:
+            """Guarantee zero adjacent `user -> user` messages after pruning."""
+            updated = set(removed)
+            changed = True
+            while changed:
+                changed = False
+                kept = [i for i in range(len(message_copy)) if i not in updated]
+                for pos in range(len(kept) - 1):
+                    left_i, right_i = kept[pos], kept[pos + 1]
+                    if _role(message_copy[left_i]) == "user" and _role(message_copy[right_i]) == "user":
+                        if left_i not in protected_indexes:
+                            updated.add(left_i)
+                            changed = True
+                            break
+            return updated
 
         if type(self.estimator) is ConservativeTokenEstimator:
             # The default estimator is an exact deterministic serialization
@@ -230,23 +325,21 @@ class ContextPlanner:
             # This avoids serializing the entire remaining history per unit.
             predicted_tokens = full_estimate.tokens
             removed_indexes: set[int] = set()
-            removed_count = 0
             try:
                 for unit in removable_units:
                     for index in unit.indexes:
+                        if index in removed_indexes:
+                            continue
                         message_cost = len(_strict_json_bytes(message_copy[index]))
                         # The newest unit remains pinned, so a comma always
                         # remains in the messages array after each removal.
                         predicted_tokens -= message_cost + 1 + _MESSAGE_OVERHEAD
                         removed_indexes.add(index)
-                        removed_count += 1
                     if predicted_tokens <= budget:
                         break
             except Exception:
                 return self._blocked("estimator_error", source_count)
-            if predicted_tokens > budget:
-                return self._blocked("context_anchors_too_large", source_count)
-
+            removed_indexes = _drop_adjacent_unprotected_users(removed_indexes)
             candidate = [
                 message for index, message in enumerate(message_copy) if index not in removed_indexes
             ]
@@ -256,9 +349,9 @@ class ContextPlanner:
                 return self._blocked("estimator_error", source_count)
             if verified_estimate is None:
                 return self._blocked("invalid_estimate", source_count)
-            if verified_estimate.tokens != predicted_tokens or verified_estimate.tokens > budget:
-                return self._blocked("estimator_inconsistent", source_count)
-            return self._ready(candidate, verified_estimate, removed_count)
+            if verified_estimate.tokens > budget:
+                return self._blocked("context_anchors_too_large", source_count)
+            return self._ready(candidate, verified_estimate, len(removed_indexes))
 
         anchor_indexes = set(range(len(message_copy))) - removable_indexes
         anchors = [message for index, message in enumerate(message_copy) if index in anchor_indexes]
@@ -272,14 +365,15 @@ class ContextPlanner:
         if anchor_estimate.tokens > budget:
             return self._blocked("context_anchors_too_large", source_count)
 
-        kept_indexes = set(range(len(message_copy)))
-        removed_count = 0
+        removed_set: set[int] = set()
         candidate_estimate = full_estimate
         for unit in removable_units:
             for index in unit.indexes:
-                kept_indexes.discard(index)
-                removed_count += 1
-            candidate = [message for index, message in enumerate(message_copy) if index in kept_indexes]
+                removed_set.add(index)
+            cleaned_removed = _drop_adjacent_unprotected_users(removed_set)
+            candidate = [
+                message for index, message in enumerate(message_copy) if index not in cleaned_removed
+            ]
             try:
                 candidate_estimate = self._estimate(prompt_copy, candidate, tools_copy)
             except Exception:
@@ -287,7 +381,7 @@ class ContextPlanner:
             if candidate_estimate is None:
                 return self._blocked("invalid_estimate", source_count)
             if candidate_estimate.tokens <= budget:
-                return self._ready(candidate, candidate_estimate, removed_count)
+                return self._ready(candidate, candidate_estimate, len(cleaned_removed))
 
         # A valid estimator should agree with the anchor estimate. Keep a
         # defensive block if an injected estimator is inconsistent.

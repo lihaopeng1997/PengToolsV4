@@ -80,19 +80,19 @@ def effective_capability(value: Any) -> AgentModelCapability:
 
 def _default_max_tokens() -> int:
     """Mode-sensitive default; an explicit configured value always wins."""
+    from tools.llm_transport import AGENT_DEFAULT_MAX_TOKENS, CHAT_DEFAULT_MAX_TOKENS
+
     try:
         from tools.intranet_mode import is_intranet_open
-        return 16384 if is_intranet_open() else 4096
+        return AGENT_DEFAULT_MAX_TOKENS if is_intranet_open() else CHAT_DEFAULT_MAX_TOKENS
     except Exception:
-        return 4096
+        return CHAT_DEFAULT_MAX_TOKENS
 
 
 def _max_tokens_ceiling() -> int:
-    try:
-        from tools.intranet_mode import is_intranet_open
-        return 32768 if is_intranet_open() else 4096
-    except Exception:
-        return 4096
+    from tools.llm_transport import AGENT_MAX_TOKENS_CEILING
+
+    return AGENT_MAX_TOKENS_CEILING
 
 
 def _safe_int(value: Any, *, default: int, minimum: int, maximum: int) -> int:
@@ -127,7 +127,7 @@ class AgentModelSnapshot:
 
     Deliberately absent: base URL, token, cookies, proxy credentials and any
     other endpoint secret.  The private transport configuration is held only
-    by :class:`tools.data_center.host_model_adapter.AgentModelHostAdapter`.
+    by :class:`tools.agent_core.host_model_adapter.AgentModelHostAdapter`.
     """
 
     model_config_id: str
@@ -339,6 +339,14 @@ def _profile_from_raw(model_config_id: str, raw: Mapping[str, Any], *, require_e
         if deadline_key in data:
             configured_deadline = data.get(deadline_key)
             break
+    # Honor explicit agent_max_tokens or explicit max_tokens up to 32768; when
+    # normalize_ai_local supplied the legacy 8192 chat default in intranet mode,
+    # pass 0 so Agent mode upgrades to _default_max_tokens() (16384).
+    if data.get("agent_max_tokens") not in (None, "", 0):
+        raw_max_tokens = data.get("agent_max_tokens")
+    else:
+        configured_mt = data.get("max_tokens", 0)
+        raw_max_tokens = 0 if (configured_mt == 8192 and _default_max_tokens() > 8192) else configured_mt
     snapshot = AgentModelSnapshot(
         model_config_id=selected_id,
         model=model,
@@ -351,7 +359,7 @@ def _profile_from_raw(model_config_id: str, raw: Mapping[str, Any], *, require_e
         deadline_seconds=configured_deadline,
         ssl_verify=data.get("ssl_verify", True),
         app_tag="" if provider == "deepseek" else data.get("app_tag", ""),
-        max_tokens=data.get("max_tokens", 0),
+        max_tokens=raw_max_tokens,
         include_usage=data.get("include_usage", True),
         reasoning_fields=tuple(reasoning_fields),
         max_reasoning_bytes=data.get(

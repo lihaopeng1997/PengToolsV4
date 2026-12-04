@@ -120,7 +120,29 @@ class _FittingBrowser(QTextBrowser):
         cursor = self.textCursor()
         cursor.movePosition(cursor.MoveOperation.End)
         cursor.insertText(delta)
-        self._fit(width)
+        self._fit_incremental(width)
+
+    def _fit_incremental(self, width: int) -> None:
+        """O(1)-layout incremental height update for streaming plain text."""
+        cm = self.contentsMargins()
+        frame = self.frameWidth()
+        pad_x = cm.left() + cm.right() + frame * 2
+        avail = max(80, int(width) - pad_x)
+        doc = self.document()
+        if self._last_fit_width != avail:
+            self._fit(width)
+            return
+        if self._natural_width < avail:
+            # Short first-line bubble still growing horizontally: measure once.
+            self._fit(width)
+            return
+        doc_h = math.ceil(doc.size().height())
+        line_h = max(20, self.fontMetrics().lineSpacing())
+        height = max(line_h + 4, doc_h + cm.top() + cm.bottom() + frame * 2 + 4)
+        if height != self._fitted_height:
+            self._fitted_height = height
+            self.setFixedHeight(height)
+            self.updateGeometry()
 
     def _fit(self, width: int) -> None:
         cm = self.contentsMargins()
@@ -456,6 +478,22 @@ class MarkdownBody(QWidget):
             self._block_specs = [('plain', '', self._source)]
             self.content_changed.emit()
             return
+        self._plain = True
+        self._rebuild()
+        self.content_changed.emit()
+
+    def append_plain_delta(self, delta: str) -> None:
+        """Incrementally append plain streaming text via QTextCursor.insertText."""
+        chunk = str(delta or '')
+        if not chunk:
+            return
+        if self._plain and self._blocks and isinstance(self._blocks[0], _FittingBrowser):
+            self._source += chunk
+            self._blocks[0].append_plain(chunk, self._width)
+            self._block_specs = [('plain', '', self._source)]
+            self.content_changed.emit()
+            return
+        self._source += chunk
         self._plain = True
         self._rebuild()
         self.content_changed.emit()

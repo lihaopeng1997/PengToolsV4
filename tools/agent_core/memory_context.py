@@ -57,10 +57,18 @@ class MemoryContextPlanner:
             self.memory = None
         if (not base.messages_dropped and base.reason != 'auto_compacted') or self.memory is None:
             return base
-        # The first user remains an anchor, and this boundary cannot split a
-        # tool exchange. Memory stays an assistant data message, not a policy.
-        index = next((i + 1 for i, item in enumerate(messages)
-                      if item.get('role') == 'user'), 0)
+        # Insert the bounded memory summary at a safe boundary that never splits
+        # a tool exchange or produces adjacent user->user blocks: right before
+        # the latest user turn on multi-turn histories, or right after the single
+        # user message on single-turn tool loops.
+        latest_user = next((i for i in range(len(messages) - 1, -1, -1)
+                            if messages[i].get('role') == 'user'), None)
+        if latest_user is None:
+            index = 0
+        elif latest_user > 0:
+            index = latest_user
+        else:
+            index = 1
         augmented = list(messages)
         augmented.insert(index, self.memory.to_message())
         try:
@@ -71,4 +79,4 @@ class MemoryContextPlanner:
         if plan.status != 'ready':
             return replace(base, reason='memory_omitted')
         return replace(plan, reason=('auto_compacted' if base.reason == 'auto_compacted' else 'memory_compacted'),
-                       messages_dropped=len(messages) - len(plan.messages) + 1)
+                       messages_dropped=max(0, len(messages) - len(plan.messages) + 1))

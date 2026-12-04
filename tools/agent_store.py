@@ -228,6 +228,16 @@ def _clean_message(raw) -> dict | None:
             value = raw.get(key)
             if isinstance(value, str) and value.strip():
                 cleaned[key] = value.strip()
+    if role == 'assistant':
+        cp_run_id = raw.get('checkpoint_run_id')
+        if isinstance(cp_run_id, str) and cp_run_id.strip():
+            cleaned['checkpoint_run_id'] = cp_run_id.strip()[:64]
+            try:
+                cnt = int(raw.get('checkpoint_file_count') or 0)
+            except (TypeError, ValueError):
+                cnt = 0
+            if cnt > 0:
+                cleaned['checkpoint_file_count'] = cnt
     if role == 'assistant' and 'tool_calls' in raw:
         native_calls = _clean_native_tool_calls(raw.get('tool_calls'))
         if native_calls:

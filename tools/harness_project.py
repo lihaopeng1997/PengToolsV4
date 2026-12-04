@@ -36,12 +36,13 @@ _SKIP_TABLES = frozenset({'dual', 'xml', 'select', 'where'})
 DEFAULT_TASKS = [
     {'task': 'sql.draft', 'file': 'sql.md', 'title': '生成 SQL 草案', 'desc': '自然语言转 SQL', 'enabled': True, 'builtin': True},
     {'task': 'sql.optimize', 'file': 'sql_optimize.md', 'title': '优化 SQL', 'desc': '优化已有 SQL', 'enabled': True, 'builtin': True},
+    {'task': 'sql.rollback', 'file': 'sql_rollback.md', 'title': '生成回滚 SQL', 'desc': '根据升级 SQL 智能生成回滚脚本', 'enabled': True, 'builtin': True},
     {'task': 'linux.query', 'file': 'log_query.md', 'title': 'Linux 只读查询', 'desc': '自然语言转只读命令', 'enabled': True, 'builtin': True},
     {'task': 'mongo.query', 'file': 'mongo_query.md', 'title': 'Mongo 查询', 'desc': '自然语言查 Mongo', 'enabled': True, 'builtin': True},
     {'task': 'redis.query', 'file': 'redis_query.md', 'title': 'Redis 查询', 'desc': '自然语言查 Redis', 'enabled': True, 'builtin': True},
     {'task': 'business_flow_html', 'file': 'business_flow_html.md', 'title': '业务流程 HTML',
      'desc': '根据工作区源码生成离线业务流程页', 'enabled': True, 'builtin': True,
-     'scope': 'agent_workbench'},
+     'scope': 'agent_workbench', 'verifier_id': 'html_document_v2'},
 ]
 
 MAX_SKILL_BYTES = 32 * 1024
@@ -59,6 +60,10 @@ class SkillSnapshot:
     title: str
     version_hash: str
     content: str
+    allowed_tools: frozenset[str] | None = None
+    verifier_id: str | None = None
+    skill_dir: str = ''
+    has_assets: bool = False
 
 
 def _builtin_root() -> str:
@@ -107,19 +112,22 @@ def list_projects() -> list[dict]:
 
 
 def load_project(project_id: str) -> dict:
-    wanted = str(project_id or '').strip() or 'prpcar'
+    """加载显式指定的项目配置；空字符串表示未绑定项目（返回空字典），未知 ID 显式 Fail-Closed 抛错。"""
+    wanted = str(project_id or '').strip()
+    if not wanted:
+        return {}
     for item in list_projects():
         if item.get('id') == wanted:
             return item
-    items = list_projects()
-    return items[0] if items else {'id': wanted, 'name': wanted, '_folder': ''}
+    raise ValueError(f'未知项目配置：{wanted}')
 
 
 def active_project_id(cfg=None) -> str:
-    if isinstance(cfg, dict) and cfg.get('project_id'):
-        return str(cfg.get('project_id') or 'prpcar')
+    """返回当前显式绑定的项目 ID；未配置时返回空字符串，不再静默默认绑定 prpcar。"""
+    if isinstance(cfg, dict):
+        return str(cfg.get('project_id') or '').strip()
     from tools.intranet_llm import load_ai_local
-    return str(load_ai_local().get('project_id') or 'prpcar')
+    return str(load_ai_local().get('project_id') or '').strip()
 
 
 def _inside(path: str, root: str) -> bool:
@@ -153,10 +161,9 @@ def _read_skill(path: str) -> str:
     return text
 
 
-def load_skill_text(filename: str, fallback: str, project: dict | None = None) -> str:
-    project = project if isinstance(project, dict) else load_project(active_project_id())
+def _skill_search_roots(project: dict | None = None) -> list[str]:
     roots = [HARNESS_SKILLS_DIR]
-    folder = str(project.get('_folder') or '')
+    folder = str(project.get('_folder') or '') if isinstance(project, dict) else ''
     if folder:
         project_skills = os.path.join(folder, 'skills')
         if not any(_inside(project_skills, root) and _inside(project_skills, folder)
@@ -167,10 +174,22 @@ def load_skill_text(filename: str, fallback: str, project: dict | None = None) -
     if bundle:
         roots.append(os.path.join(bundle, 'resources', 'ai_skills'))
     roots.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'resources', 'ai_skills'))
+    return roots
+
+
+def load_skill_text(filename: str, fallback: str, project: dict | None = None) -> str:
+    from tools.skill_pack.catalog import parse_skill_frontmatter
+
+    if project is None:
+        pid = active_project_id()
+        project = load_project(pid) if pid else {}
+    roots = _skill_search_roots(project)
     for root in roots:
         path = _skill_path(root, filename)
         try:
-            return _read_skill(path)
+            raw = _read_skill(path)
+            _meta, body = parse_skill_frontmatter(raw)
+            return body or raw
         except FileNotFoundError:
             continue
         except OSError:
@@ -178,20 +197,59 @@ def load_skill_text(filename: str, fallback: str, project: dict | None = None) -
     return fallback
 
 
+def list_skill_catalog(*, scope: str | None = None, strict: bool = False, project: dict | None = None):
+    """Return Level-1 progressive SkillCatalogEntry metadata without eagerly reading full bodies."""
+    from tools.skill_pack.catalog import scan_skill_catalog
+
+    if project is None:
+        pid = active_project_id()
+        project = load_project(pid) if pid else {}
+    tasks = list_tasks(scope=scope, strict=strict)
+    return scan_skill_catalog(_skill_search_roots(project), manifest_entries=tasks, scope=scope)
+
+
 def load_workbench_skill(task: str, cfg: dict) -> SkillSnapshot:
+    from tools.skill_pack.catalog import normalize_allowed_tools, normalize_verifier_id
+    from tools.skill_pack.loader import load_skill
+
     item = next((item for item in list_tasks(scope='agent_workbench', strict=True) if item['task'] == task), None)
     if item is None or not item['enabled']:
         raise ValueError('所选技能已停用、被删除或不适用于 Agent 工作台')
-    content = load_skill_text(item['file'], '', load_project(active_project_id(cfg)))
-    if not content:
-        raise ValueError('找不到所选技能的正文文件')
-    version = hashlib.sha256(content.encode('utf-8')).hexdigest()
-    return SkillSnapshot(task, item['title'], version, content)
+    pid = active_project_id(cfg)
+    project = load_project(pid) if pid else {}
+    roots = _skill_search_roots(project)
+    try:
+        loaded = load_skill(
+            task,
+            roots=roots,
+            file_hint=str(item.get('file') or ''),
+            scope='agent_workbench',
+            title=str(item.get('title') or task),
+            description=str(item.get('desc') or ''),
+            allowed_tools=normalize_allowed_tools(item.get('allowed_tools')),
+            verifier_id=normalize_verifier_id(item.get('verifier_id')),
+            builtin=bool(item.get('builtin', False)),
+            enabled=True,
+        )
+    except FileNotFoundError:
+        raise ValueError('找不到所选技能的正文文件') from None
+    return SkillSnapshot(
+        id=task,
+        title=loaded.entry.title or item['title'],
+        version_hash=loaded.version_hash,
+        content=loaded.body,
+        allowed_tools=loaded.entry.allowed_tools,
+        verifier_id=loaded.entry.verifier_id,
+        skill_dir=loaded.skill_dir,
+        has_assets=loaded.entry.has_assets,
+    )
 
 
 def project_context(project: dict | None = None) -> str:
-    project = project if isinstance(project, dict) else load_project(active_project_id())
-    if not project:
+    if project is None:
+        pid = active_project_id()
+        project = load_project(pid) if pid else {}
+    if not isinstance(project, dict) or not project.get('id'):
         return ''
     lines = [
         f"当前项目：{project.get('name') or project.get('id')}（{project.get('id')}）",
@@ -453,12 +511,15 @@ def scan_mybatis_tables(folder: str, limit: int = 80) -> list[str]:
 
 
 def save_project_tables(project_id: str, tables: list[str]) -> str:
+    pid = str(project_id or '').strip()
+    if not pid:
+        raise ValueError('请先选择目标项目配置')
     _ensure_user_dirs()
-    folder = os.path.join(HARNESS_PROJECTS_DIR, str(project_id or 'prpcar'))
+    folder = os.path.join(HARNESS_PROJECTS_DIR, pid)
     os.makedirs(os.path.join(folder, 'skills'), exist_ok=True)
-    base = load_project(project_id)
+    base = next((item for item in list_projects() if item.get('id') == pid), {'id': pid, 'name': pid})
     profile = {key: value for key, value in base.items() if not str(key).startswith('_')}
-    profile['id'] = str(project_id or 'prpcar')
+    profile['id'] = pid
     path = os.path.join(folder, 'profile.json')
     if not os.path.isfile(path):
         with open(path, 'w', encoding='utf-8') as stream:

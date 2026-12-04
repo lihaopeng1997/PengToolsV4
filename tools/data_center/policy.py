@@ -19,6 +19,13 @@ import math
 from typing import Any
 
 from .contracts import RunContext, ToolCall, ToolResult
+from .nosql_policy import (
+    MONGO_FORBIDDEN_OPERATORS,
+    MONGO_PIPELINE_STAGES,
+    MONGO_READ_OPERATIONS,
+    MONGO_SAFE_OPERATORS,
+    REDIS_READ_OPERATIONS,
+)
 
 
 POLICY_VERSION = "dc-01"
@@ -46,122 +53,11 @@ TOOL_ARGUMENTS: dict[str, frozenset[str]] = {
     "request_clarification": frozenset({"question", "candidate_ids"}),
 }
 
-REDIS_READ_OPERATIONS: frozenset[str] = frozenset(
-    {
-        "SCAN",
-        "TYPE",
-        "TTL",
-        "PTTL",
-        "GET",
-        "STRLEN",
-        "HGET",
-        "HSCAN",
-        "LLEN",
-        "LRANGE",
-        "SCARD",
-        "SSCAN",
-        "ZCARD",
-        "ZRANGE",
-        "ZSCAN",
-        "XLEN",
-        "XRANGE",
-    }
-)
-MONGO_READ_OPERATIONS: frozenset[str] = frozenset({"find", "count", "aggregate"})
-MONGO_PIPELINE_STAGES: frozenset[str] = frozenset(
-    {"$match", "$project", "$group", "$sort", "$limit", "$skip", "$unwind", "$count", "$addfields", "$set", "$unset"}
-)
-MONGO_FORBIDDEN_OPERATORS: frozenset[str] = frozenset(
-    {
-        "$out",
-        "$merge",
-        "$where",
-        "$function",
-        "$accumulator",
-        "$lookup",
-        "$unionwith",
-        "$graphlookup",
-        "$facet",
-    }
-)
-MONGO_SAFE_OPERATORS: frozenset[str] = frozenset(
-    {
-        # Query predicates and expression operators used by the read-only
-        # subset.  Unknown dollar-prefixed operators fail closed below.
-        "$and",
-        "$or",
-        "$nor",
-        "$not",
-        "$eq",
-        "$ne",
-        "$gt",
-        "$gte",
-        "$lt",
-        "$lte",
-        "$in",
-        "$nin",
-        "$exists",
-        "$regex",
-        "$options",
-        "$elemMatch",
-        "$size",
-        "$all",
-        "$type",
-        "$expr",
-        "$text",
-        "$mod",
-        "$bitsAllSet",
-        "$bitsAnySet",
-        "$bitsAllClear",
-        "$bitsAnyClear",
-        "$literal",
-        "$cond",
-        "$ifNull",
-        "$ifNull",
-        "$concat",
-        "$toString",
-        "$toInt",
-        "$toLong",
-        "$toDecimal",
-        "$toDate",
-        "$add",
-        "$subtract",
-        "$multiply",
-        "$divide",
-        "$sum",
-        "$avg",
-        "$min",
-        "$max",
-        "$first",
-        "$last",
-        "$push",
-        "$addToSet",
-        "$arrayElemAt",
-        "$dateToString",
-        "$substr",
-        "$substrBytes",
-        "$substrCP",
-        "$trim",
-        "$ltrim",
-        "$rtrim",
-        "$toLower",
-        "$toUpper",
-        "$setField",
-        "$getField",
-        "$map",
-        "$filter",
-        "$reduce",
-        # Pipeline stage names are checked separately, but are included so a
-        # recursive walk over a complete stage object remains closed.
-        *MONGO_PIPELINE_STAGES,
-    }
-)
-
 _MISSING = object()
 _MAX_ID_CHARS = 512
 _MAX_TEXT_CHARS = 24_000
 _MAX_LIST_ITEMS = 100
-_MAX_JSON_DEPTH = 8
+_MAX_JSON_DEPTH = 12
 
 # A model must never be able to smuggle an execution target through a tool's
 # argument object.  Unknown names are rejected too, but these names get a
@@ -584,6 +480,10 @@ def _validate_mongo_read(args: dict[str, Any], allowed_ids: frozenset[str]) -> d
     return result
 
 
+_MONGO_FORBIDDEN_FOLD: frozenset[str] = frozenset(op.casefold() for op in MONGO_FORBIDDEN_OPERATORS)
+_MONGO_SAFE_FOLD: frozenset[str] = frozenset(op.casefold() for op in MONGO_SAFE_OPERATORS)
+
+
 def _reject_mongo_forbidden(value: Any, path: str, *, depth: int = 0) -> None:
     """Reject write/script and unknown Mongo operators at every nesting level."""
 
@@ -593,9 +493,9 @@ def _reject_mongo_forbidden(value: Any, path: str, *, depth: int = 0) -> None:
         for key, item in value.items():
             if isinstance(key, str) and key.startswith("$"):
                 lowered = key.casefold()
-                if lowered in MONGO_FORBIDDEN_OPERATORS:
+                if lowered in _MONGO_FORBIDDEN_FOLD:
                     raise _ValidationError("POLICY_DENIED", "Mongo 参数包含被禁止的写入或脚本操作")
-                if lowered not in {operator.casefold() for operator in MONGO_SAFE_OPERATORS}:
+                if lowered not in _MONGO_SAFE_FOLD:
                     raise _ValidationError("POLICY_DENIED", "Mongo 参数包含未登记的表达式")
             _reject_mongo_forbidden(item, f"{path}.{key}", depth=depth + 1)
     elif isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):

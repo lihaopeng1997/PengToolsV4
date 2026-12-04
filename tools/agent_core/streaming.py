@@ -382,7 +382,10 @@ class ModelStreamParser:
         max_reasoning_bytes: int = DEFAULT_MAX_REASONING_BYTES,
         max_text_bytes: int = DEFAULT_MAX_TEXT_BYTES,
         max_tool_argument_bytes: int = DEFAULT_MAX_TOOL_ARGUMENT_BYTES,
+        split_think_tags: bool = True,
     ) -> None:
+        from tools.llm_transport import ThinkTagStreamFilter
+
         self.max_reasoning_bytes = _positive_limit("max_reasoning_bytes", max_reasoning_bytes)
         self.max_text_bytes = _positive_limit("max_text_bytes", max_text_bytes)
         self.max_tool_argument_bytes = _positive_limit(
@@ -398,6 +401,8 @@ class ModelStreamParser:
         self._private_reasoning_parts: list[str] = []
         self._private_reasoning_bytes = 0
         self._private_reasoning_seen = False
+        self._reasoning_truncated = False
+        self._think_filter = ThinkTagStreamFilter() if split_think_tags else None
         self.sse = IncrementalSSEDecoder(
             max_event_chars=max_event_chars,
             max_event_bytes=max_event_bytes,
@@ -435,6 +440,37 @@ class ModelStreamParser:
     @property
     def done(self) -> bool:
         return self._done
+
+    @property
+    def reasoning_truncated(self) -> bool:
+        return self._reasoning_truncated
+
+    def _emit_bounded_reasoning(self, reasoning: str, out: list[dict[str, Any]]) -> None:
+        """Emit reasoning deltas up to ``max_reasoning_bytes`` and gracefully truncate."""
+        if not reasoning:
+            return
+        if self._reasoning_bytes >= self.max_reasoning_bytes:
+            self._reasoning_truncated = True
+            return
+        chunk_bytes = _utf8_size(reasoning)
+        remaining = self.max_reasoning_bytes - self._reasoning_bytes
+        if chunk_bytes > remaining:
+            self._reasoning_truncated = True
+            clipped = reasoning.encode("utf-8")[:remaining].decode("utf-8", errors="ignore")
+            if clipped:
+                self._reasoning_bytes += _utf8_size(clipped)
+                out.append({"kind": "reasoning_delta", "text": clipped})
+            return
+        self._reasoning_bytes += chunk_bytes
+        out.append({"kind": "reasoning_delta", "text": reasoning})
+
+    def _emit_bounded_text(self, text: str, out: list[dict[str, Any]]) -> None:
+        if not text:
+            return
+        self._text_bytes += _utf8_size(text)
+        if self._text_bytes > self.max_text_bytes:
+            raise StreamingLimitError("text stream exceeds the configured byte limit")
+        out.append({"kind": "text_delta", "text": text})
 
     def _private_reasoning_content(self) -> tuple[bool, str, int]:
         """Return the bounded raw continuation only to the owning adapter."""
@@ -559,26 +595,37 @@ class ModelStreamParser:
                 raw_reasoning = delta.get("reasoning_content")
                 if isinstance(raw_reasoning, str):
                     self._private_reasoning_seen = True
-                    self._private_reasoning_bytes += _utf8_size(raw_reasoning)
-                    if self._private_reasoning_bytes > self.max_reasoning_bytes:
-                        raise StreamingLimitError(
-                            "private reasoning continuation exceeds the configured byte limit"
-                        )
-                    self._private_reasoning_parts.append(raw_reasoning)
+                    remaining_priv = self.max_reasoning_bytes - self._private_reasoning_bytes
+                    if remaining_priv <= 0:
+                        self._reasoning_truncated = True
+                    else:
+                        raw_bytes = _utf8_size(raw_reasoning)
+                        if raw_bytes > remaining_priv:
+                            self._reasoning_truncated = True
+                            clipped_priv = raw_reasoning.encode("utf-8")[:remaining_priv].decode(
+                                "utf-8", errors="ignore"
+                            )
+                            if clipped_priv:
+                                self._private_reasoning_bytes += _utf8_size(clipped_priv)
+                                self._private_reasoning_parts.append(clipped_priv)
+                        else:
+                            self._private_reasoning_bytes += raw_bytes
+                            self._private_reasoning_parts.append(raw_reasoning)
 
             reasoning = _reasoning_content(delta, self.reasoning_fields)
             if reasoning:
-                self._reasoning_bytes += _utf8_size(reasoning)
-                if self._reasoning_bytes > self.max_reasoning_bytes:
-                    raise StreamingLimitError("reasoning stream exceeds the configured byte limit")
-                result.append({"kind": "reasoning_delta", "text": reasoning})
+                self._emit_bounded_reasoning(reasoning, result)
 
             text = _text_content(delta.get("content"))
             if text:
-                self._text_bytes += _utf8_size(text)
-                if self._text_bytes > self.max_text_bytes:
-                    raise StreamingLimitError("text stream exceeds the configured byte limit")
-                result.append({"kind": "text_delta", "text": text})
+                if self._think_filter is not None:
+                    for part_kind, part_text in self._think_filter.feed(text):
+                        if part_kind == "reasoning":
+                            self._emit_bounded_reasoning(part_text, result)
+                        else:
+                            self._emit_bounded_text(part_text, result)
+                else:
+                    self._emit_bounded_text(text, result)
 
             calls = delta.get("tool_calls")
             if isinstance(calls, list):
@@ -671,9 +718,21 @@ class ModelStreamParser:
             if not state.name:
                 state.name = name
             elif state.name != name:
-                # OpenAI-compatible gateways may stream `function.name` in token
-                # chunks before `arguments` starts (e.g. "query" + "_readonly").
-                state.name += name
+                if name.startswith(state.name):
+                    # Cumulative name updates (e.g. "read" -> "read_file") replace rather than concatenate.
+                    state.name = name
+                elif not state.arguments.strip():
+                    # OpenAI-compatible gateways may stream `function.name` in token
+                    # chunks before `arguments` starts (e.g. "query" + "_readonly").
+                    state.name += name
+                else:
+                    # Arguments already arrived for the prior call; open a fresh slot
+                    # rather than corrupting the previous tool name.
+                    state = self._new_tool_accumulator(index)
+                    state.name = name
+                    if call_id:
+                        state.call_id = call_id
+                        self._tools_by_id[call_id] = state
 
         fragment = function.get("arguments", call.get("arguments"))
         if fragment is None:
@@ -728,6 +787,12 @@ class ModelStreamParser:
             # Still close the underlying decoder; late bytes are ignored at
             # the model layer but the UTF-8 state must be released.
             self.sse.finish()
+        if self._think_filter is not None:
+            for part_kind, part_text in self._think_filter.finish():
+                if part_kind == "reasoning":
+                    self._emit_bounded_reasoning(part_text, result)
+                else:
+                    self._emit_bounded_text(part_text, result)
         self._finished = True
         return result
 
@@ -795,7 +860,10 @@ class ModelStreamParser:
         allow_empty = self.finish_reason in {"tool_calls", "function_call", "stop"} or (
             self.done and self.finish_reason is None
         )
+        from tools.llm_transport import is_dummy_tool_call_id, normalize_tool_call_id
+
         by_id: dict[str, str] = {}
+        seen_raw_exact: dict[str, set[str]] = {}
         accumulators = self._tool_list if self._tool_list else sorted(self._tools.values(), key=lambda item: item.order)
         for state in accumulators:
             clean_name = state.name.strip()
@@ -807,7 +875,12 @@ class ModelStreamParser:
                 raise ToolArgumentsError(
                     "tool call is missing a name", argument_bytes=argument_bytes, reason="missing_tool_name",
                 )
-            base_call_id = state.call_id or f"{self._generated_id_prefix}{state.order + 1}"
+            raw_id = state.call_id.strip()
+            # Re-scope dummy gateway IDs (e.g. "call_0") per turn so Turn 2
+            # never collides with Turn 1 in AgentRunner's cross-turn call_cache.
+            base_call_id, _synthesized = normalize_tool_call_id(
+                raw_id, turn_prefix=self._generated_id_prefix, order=state.order,
+            )
             try:
                 arg_objects = self._decode_tool_arguments(raw, base_call_id, allow_empty=allow_empty)
             except ToolArgumentsError as exc:
@@ -823,6 +896,12 @@ class ModelStreamParser:
                     sort_keys=True,
                     separators=(",", ":"),
                 )
+                if raw_id and is_dummy_tool_call_id(raw_id):
+                    # Preserve intra-turn exact replay dedup for gateways that repeat dummy IDs.
+                    seen_set = seen_raw_exact.setdefault(raw_id, set())
+                    if canonical in seen_set:
+                        continue
+                    seen_set.add(canonical)
                 previous = by_id.get(effective_id)
                 if previous is not None:
                     if previous == canonical:

@@ -408,9 +408,11 @@ def analyze(snapshot, question, model_id, cancellation, *, history=(), progress=
         if progress:
             progress(kind, text)
 
+    from tools.agent_core.hooks import LegacyCallbackHookAdapter
+
     runner = AgentRunner(TextCalls(adapter, delta_sink=delta_sink), tools, system_prompt=prompt, cancellation=cancellation,
                          context_planner=planner, on_event=event_sink,
-                         answer_validator=log_answer_gap,
+                         hooks=LegacyCallbackHookAdapter(answer_validator=log_answer_gap),
                          budget_limits=BudgetLimits(max_model_turns=12, max_tool_calls=32,
                             max_duration_s=600, max_input_chars=2 * 1024 * 1024, max_output_tokens=32768))
     # Always obtain evidence first, even when the model chooses a plain-text answer.

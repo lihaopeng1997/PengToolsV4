@@ -1,7 +1,7 @@
 """Shared masked editor with explicit credential update intent."""
 
 from PyQt6.QtCore import QEvent, Qt
-from PyQt6.QtWidgets import QHBoxLayout, QLineEdit, QPushButton, QWidget
+from PyQt6.QtWidgets import QHBoxLayout, QLineEdit, QPushButton, QSizePolicy, QWidget
 
 from ui.design_system import apply_button
 from ui.field_metrics import FIELD_H, size_line
@@ -16,6 +16,7 @@ class PasswordField(QWidget):
         self.edit = QLineEdit(self)
         self.edit.setEchoMode(QLineEdit.EchoMode.Password)
         size_line(self.edit, "path")
+        self.edit.setMinimumWidth(110)
         self.edit.setInputMethodHints(
             Qt.InputMethodHint.ImhHiddenText
             | Qt.InputMethodHint.ImhSensitiveData
@@ -24,26 +25,27 @@ class PasswordField(QWidget):
         )
         self.eye = QPushButton(self)
         apply_button(self.eye, "ghost", compact=True)
-        self.eye.setStyleSheet("padding: 0px; min-height: 0px; max-height: 28px;")
-        self.eye.setFixedSize(FIELD_H, FIELD_H)
+        self.eye.setStyleSheet("padding: 0px; min-height: 0px; max-height: 30px;")
+        self.eye.setFixedSize(30, 30)
         self.eye.setCheckable(True)
         self.eye.setAutoDefault(False)
         self.eye.setCursor(Qt.CursorShape.PointingHandCursor)
         self.clear_btn = QPushButton(self)
         apply_button(self.clear_btn, "ghost", compact=True)
-        self.clear_btn.setFixedHeight(FIELD_H)
+        self.clear_btn.setFixedHeight(30)
         self.clear_btn.setCheckable(True)
         self.clear_btn.setAutoDefault(False)
         self.clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.clear_btn.setVisible(False)
         self._explicit_clear = False
-        self.setFixedHeight(FIELD_H)
+        # 不硬编码固定高度，避免 comfortable/compact 密度下 QSS 拉高 QLineEdit 时底部被父容器裁切
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
-        layout.addWidget(self.edit, 1)
-        layout.addWidget(self.eye)
-        layout.addWidget(self.clear_btn)
+        layout.setSpacing(6)
+        layout.addWidget(self.edit, 1, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self.eye, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self.clear_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         self.eye.toggled.connect(self._sync_eye)
         self.clear_btn.toggled.connect(self._sync_clear)
         self.edit.textEdited.connect(self._mark_edited)
@@ -116,6 +118,13 @@ class PasswordField(QWidget):
             )
         )
         self._sync_eye(self.eye.isChecked())
+
+    def set_plain_value(self, value):
+        """Programmatically fill a credential (e.g., URL import) and mark it as edited."""
+        text = str(value or "")
+        self.eye.setChecked(False)
+        self.edit.setText(text)
+        self._mark_edited(text)
 
     def _mark_edited(self, text):
         self._edited = True

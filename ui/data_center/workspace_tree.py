@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QRectF, QRegularExpression, QSize, QSortFilterProxyModel, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter, QStandardItem, QStandardItemModel
+from PyQt6.QtCore import QPointF, QRectF, QRegularExpression, QSize, QSortFilterProxyModel, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap, QStandardItem, QStandardItemModel
 from PyQt6.QtWidgets import QMenu, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QTreeView, QWidget
 
 from tools.data_center.workspace_catalog import ConnectionSummary
@@ -29,9 +29,128 @@ ENVIRONMENT_LABEL_ROLE = int(Qt.ItemDataRole.UserRole) + 16
 CONNECTION_OPEN_ROLE = int(Qt.ItemDataRole.UserRole) + 17
 SEARCH_TEXT_ROLE = int(Qt.ItemDataRole.UserRole) + 18
 SECTION_COUNT_ROLE = int(Qt.ItemDataRole.UserRole) + 19
+CONNECTION_CONNECTED_ROLE = int(Qt.ItemDataRole.UserRole) + 20
 
 _TREE_ITEM_LIMIT = 2048
-_TREE_PAGE_LIMIT = 50
+_TREE_PAGE_LIMIT = 150
+
+_CATEGORY_LABELS = {
+    "table": ("表", "Tables"),
+    "view": ("视图", "Views"),
+    "materialized_view": ("物化视图", "Materialized Views"),
+    "procedure": ("存储过程", "Procedures"),
+    "function": ("函数", "Functions"),
+    "sequence": ("序列", "Sequences"),
+    "package": ("包", "Packages"),
+}
+
+_ICON_CACHE: dict[str, QIcon] = {}
+
+
+def _build_tree_icon(icon_key: str) -> QIcon:
+    """绘制 DBX 风格的 16×16 矢量目录图标（2x HiDPI，无外部图片依赖）。"""
+    cached = _ICON_CACHE.get(icon_key)
+    if cached is not None:
+        return cached
+    dpr = 2
+    size = 16
+    pix = QPixmap(size * dpr, size * dpr)
+    pix.setDevicePixelRatio(dpr)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+    if icon_key in {"schema", "database", "group"}:
+        # 琥珀色文件夹（空间 / Schema）
+        color = QColor("#F59E0B")
+        fill = QColor("#FEF3C7")
+        p.setPen(QPen(color, 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(fill)
+        path = QPainterPath()
+        path.moveTo(2.0, 4.5)
+        path.lineTo(6.2, 4.5)
+        path.lineTo(7.4, 6.0)
+        path.lineTo(14.0, 6.0)
+        path.lineTo(14.0, 12.8)
+        path.lineTo(2.0, 12.8)
+        path.closeSubpath()
+        p.drawPath(path)
+    elif icon_key == "table":
+        # 翠绿色表格网格（表）
+        color = QColor("#16A34A")
+        p.setPen(QPen(color, 1.25))
+        p.setBrush(QColor(34, 197, 94, 28))
+        p.drawRoundedRect(QRectF(2.2, 2.8, 11.6, 10.4), 1.8, 1.8)
+        p.drawLine(QPointF(2.2, 6.2), QPointF(13.8, 6.2))
+        p.drawLine(QPointF(2.2, 9.7), QPointF(13.8, 9.7))
+        p.drawLine(QPointF(6.8, 6.2), QPointF(6.8, 13.2))
+    elif icon_key in {"view", "materialized_view"}:
+        # 紫色/蓝色眼睛（视图 / 物化视图）
+        color = QColor("#9333EA" if icon_key == "view" else "#3B82F6")
+        p.setPen(QPen(color, 1.35))
+        p.setBrush(QColor(color.red(), color.green(), color.blue(), 24))
+        eye = QPainterPath()
+        eye.moveTo(1.8, 8.0)
+        eye.quadTo(8.0, 2.6, 14.2, 8.0)
+        eye.quadTo(8.0, 13.4, 1.8, 8.0)
+        p.drawPath(eye)
+        p.setBrush(color if icon_key == "materialized_view" else Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QPointF(8.0, 8.0), 2.1, 2.1)
+    elif icon_key == "procedure":
+        # 蓝色文档/卷轴（存储过程）
+        color = QColor("#3B82F6")
+        p.setPen(QPen(color, 1.25))
+        p.setBrush(QColor(59, 130, 246, 26))
+        p.drawRoundedRect(QRectF(3.0, 2.2, 10.0, 11.6), 2.0, 2.0)
+        p.drawLine(QPointF(5.2, 5.6), QPointF(10.8, 5.6))
+        p.drawLine(QPointF(5.2, 8.2), QPointF(10.8, 8.2))
+        p.drawLine(QPointF(5.2, 10.8), QPointF(8.6, 10.8))
+    elif icon_key == "function":
+        # 橙色花括号 {}（函数）
+        color = QColor("#F59E0B")
+        font = QFont()
+        font.setBold(True)
+        font.setPointSizeF(9.5)
+        p.setFont(font)
+        p.setPen(color)
+        p.drawText(QRectF(0, 0, 16, 16), Qt.AlignmentFlag.AlignCenter, "{}")
+    elif icon_key == "sequence":
+        # 青绿色序列图标（序列）
+        color = QColor("#10B981")
+        p.setPen(QPen(color, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(3.0, 4.5), QPointF(3.0, 11.5))
+        p.drawLine(QPointF(3.0, 4.5), QPointF(5.4, 4.5))
+        p.drawLine(QPointF(3.0, 11.5), QPointF(5.4, 11.5))
+        p.drawLine(QPointF(7.2, 4.8), QPointF(13.2, 4.8))
+        p.drawLine(QPointF(7.2, 8.0), QPointF(13.2, 8.0))
+        p.drawLine(QPointF(7.2, 11.2), QPointF(11.4, 11.2))
+    elif icon_key == "package":
+        # 天蓝色立方体（包）
+        color = QColor("#06B6D4")
+        p.setPen(QPen(color, 1.25, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(QColor(6, 182, 212, 28))
+        cube = QPainterPath()
+        cube.moveTo(8.0, 2.2)
+        cube.lineTo(13.4, 5.1)
+        cube.lineTo(13.4, 11.0)
+        cube.lineTo(8.0, 13.8)
+        cube.lineTo(2.6, 11.0)
+        cube.lineTo(2.6, 5.1)
+        cube.closeSubpath()
+        p.drawPath(cube)
+        p.drawLine(QPointF(8.0, 8.0), QPointF(8.0, 13.8))
+        p.drawLine(QPointF(2.6, 5.1), QPointF(8.0, 8.0))
+        p.drawLine(QPointF(13.4, 5.1), QPointF(8.0, 8.0))
+    else:
+        color = QColor("#64748B")
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(color)
+        p.drawEllipse(QPointF(8.0, 8.0), 3.0, 3.0)
+
+    p.end()
+    icon = QIcon(pix)
+    _ICON_CACHE[icon_key] = icon
+    return icon
 
 
 class _RecursiveFilterProxy(QSortFilterProxyModel):
@@ -205,9 +324,9 @@ class _CatalogRowDelegate(QStyledItemDelegate):
             painter.setPen(env_color)
             painter.drawText(tag, Qt.AlignmentFlag.AlignCenter, label)
             right = tag.left() - 6
-        if index.data(CONNECTION_OPEN_ROLE):
+        if index.data(CONNECTION_CONNECTED_ROLE) or index.data(CONNECTION_OPEN_ROLE):
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(token("SUCCESS"))
+            painter.setBrush(QColor("#22C55E") if index.data(CONNECTION_CONNECTED_ROLE) else token("SUCCESS"))
             painter.drawEllipse(QRectF(right - 7, rect.center().y() - 3.5, 7, 7))
             right -= 13
 
@@ -256,6 +375,7 @@ class WorkspaceTree(QTreeView):
     directory_node_structure_requested = pyqtSignal(str, object, object, int)
     directory_node_select_sql_requested = pyqtSignal(str, object, object, int)
     directory_node_export_requested = pyqtSignal(str, object, object, int)
+    directory_node_refresh_requested = pyqtSignal(str, object, object, int)
 
     def __init__(self, *, language: str = "zh", parent: QWidget | None = None):
         super().__init__(parent)
@@ -264,6 +384,7 @@ class WorkspaceTree(QTreeView):
         self.setHeaderHidden(True)
         # 连接行是双行卡片，对象目录行是单行，行高不统一
         self.setUniformRowHeights(False)
+        self.setIconSize(QSize(16, 16))
         self.setMouseTracking(True)
         self.setItemDelegate(_CatalogRowDelegate(self))
         self.setExpandsOnDoubleClick(False)
@@ -276,6 +397,7 @@ class WorkspaceTree(QTreeView):
         self.proxy_model.setFilterCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self.setModel(self.proxy_model)
         self.selectionModel().currentChanged.connect(self._on_current_changed)
+        self.clicked.connect(self._on_clicked)
         self.doubleClicked.connect(self._on_double_clicked)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._on_context_menu)
@@ -300,9 +422,11 @@ class WorkspaceTree(QTreeView):
         ambiguous_ids: tuple[str, ...] | list[str] = (),
         record_errors: tuple[str, ...] | list[str] = (),
         open_connection_ids: tuple[str, ...] | set[str] = (),
+        connected_connection_ids: tuple[str, ...] | set[str] = (),
     ) -> None:
         selected = self.selected_connection_id()
         ambiguous = {str(value) for value in ambiguous_ids}
+        connected_set = {str(value) for value in connected_connection_ids}
         preserved: dict[str, tuple[dict[int, object], list[list[QStandardItem]]]] = {}
         expanded_connections: set[str] = set()
         expanded_nodes: set[tuple[str, str]] = set()
@@ -323,6 +447,7 @@ class WorkspaceTree(QTreeView):
                     TREE_LOADED_ROLE,
                     TREE_CLOSING_ROLE,
                     TREE_REQUESTED_DATABASE_ROLE,
+                    CONNECTION_CONNECTED_ROLE,
                 )
             }
             rows = []
@@ -337,35 +462,26 @@ class WorkspaceTree(QTreeView):
         self._connection_items.clear()
         path_nodes: dict[tuple[str, ...], QStandardItem] = {(): self.source_model.invisibleRootItem()}
         # 数据中心专注 OceanBase：仅展示 OceanBase 连接（不改动磁盘上的其他连接配置）
-        ob_summaries = [
+        summaries = [
             item for item in summaries
             if "oceanbase" in str(item.dialect or "").casefold()
         ]
-        if ob_summaries:
-            summaries = ob_summaries
-        # 同类型数据库排在一起（按引擎清单顺序，未知类型靠后），类型内保持原顺序
-        engine_order = {key: rank for rank, key in enumerate(_ENGINE_BADGES)}
-        summaries = sorted(summaries, key=lambda item: engine_order.get(item.dialect, len(engine_order)))
         for summary in summaries:
-            path: tuple[str, ...] = (f"engine:{summary.dialect}",)
-            if path not in path_nodes:
-                section = self._folder(summary.engine_label, "engine")
-                section.setData(summary.dialect, ENGINE_ROLE)
-                section.setData(0, SECTION_COUNT_ROLE)
-                path_nodes[()].appendRow(section)
-                path_nodes[path] = section
-            section = path_nodes[path]
-            section.setData(int(section.data(SECTION_COUNT_ROLE) or 0) + 1, SECTION_COUNT_ROLE)
+            path: tuple[str, ...] = ()
             for segment in summary.group_path or ():
                 path += (f"group:{segment}",)
                 if path not in path_nodes:
                     node = self._folder(segment, "group")
+                    node.setIcon(_build_tree_icon("group"))
                     parent_key = path[:-1]
                     path_nodes[parent_key].appendRow(node)
                     path_nodes[path] = node
 
             favorite_mark = "★ " if summary.favorite else ""
             is_open = summary.connection_id in open_connection_ids
+            prior = preserved.get(summary.connection_id)
+            prior_connected = bool(prior[0].get(CONNECTION_CONNECTED_ROLE)) if prior is not None else False
+            is_connected = (summary.connection_id in connected_set) or prior_connected
             visual_env = _environment_visual_key(summary.environment_key, summary.environment_raw)
             env_tag = (
                 self._environment_label(summary.environment_key)
@@ -381,28 +497,32 @@ class WorkspaceTree(QTreeView):
             connection.setData(subtitle, CONNECTION_SUBTITLE_ROLE)
             connection.setData(env_tag, ENVIRONMENT_LABEL_ROLE)
             connection.setData(is_open, CONNECTION_OPEN_ROLE)
+            connection.setData(is_connected, CONNECTION_CONNECTED_ROLE)
             connection.setData(
                 " ".join((summary.engine_label, env_tag, summary.host, summary.database)),
                 SEARCH_TEXT_ROLE,
             )
             tooltip = self._connection_tooltip(summary)
+            if is_connected:
+                tooltip += " · " + ("已连接" if self.language == "zh" else "Connected")
             if is_open:
                 tooltip += " · " + ("工作区已打开" if self.language == "zh" else "Workspace open")
             connection.setToolTip(tooltip)
             path_nodes[path].appendRow(connection)
             self._connection_indices[summary.connection_id] = connection.index()
             self._connection_items[summary.connection_id] = connection
-            prior = preserved.get(summary.connection_id)
             if prior is not None:
                 roles, child_rows = prior
                 for role, value in roles.items():
+                    if role == CONNECTION_CONNECTED_ROLE:
+                        continue
                     if value is not None:
                         connection.setData(value, role)
                 for row in child_rows:
                     connection.appendRow(row)
             if connection.rowCount() == 0:
                 connection.appendRow(self._state_item(
-                    "展开以浏览对象目录" if self.language == "zh" else "Expand to browse the object directory",
+                    "右键「连接数据库」或展开以扫描空间与表" if self.language == "zh" else "Right-click Connect or expand to browse",
                     "expand",
                 ))
 
@@ -474,6 +594,59 @@ class WorkspaceTree(QTreeView):
         """Return the current source item for UI wiring and behavior tests."""
         return self._connection_items.get(str(connection_id or ""))
 
+    def set_connection_connected(self, connection_id: str, connected: bool) -> None:
+        item = self._connection_items.get(str(connection_id or ""))
+        if item is None:
+            return
+        item.setData(bool(connected), CONNECTION_CONNECTED_ROLE)
+        self.viewport().update()
+
+    def expand_connection(self, connection_id: str, *, trigger_load: bool = False) -> bool:
+        item = self._connection_items.get(str(connection_id or ""))
+        if item is None:
+            return False
+        proxy_index = self.proxy_model.mapFromSource(item.index())
+        if not proxy_index.isValid():
+            return False
+        if not trigger_load:
+            prev = self._suppress_directory_expansion
+            self._suppress_directory_expansion = True
+            try:
+                self.expand(proxy_index)
+            finally:
+                self._suppress_directory_expansion = prev
+        else:
+            self.expand(proxy_index)
+        return True
+
+    def collapse_connection(self, connection_id: str) -> bool:
+        item = self._connection_items.get(str(connection_id or ""))
+        if item is None:
+            return False
+        proxy_index = self.proxy_model.mapFromSource(item.index())
+        if not proxy_index.isValid():
+            return False
+        self.collapse(proxy_index)
+        return True
+
+    def expand_node_by_ref(self, connection_id: str, node_ref: str, *, trigger_load: bool = False) -> bool:
+        item = self._find_directory_item_by_ref(connection_id, node_ref)
+        if item is None:
+            return False
+        proxy_index = self.proxy_model.mapFromSource(item.index())
+        if not proxy_index.isValid():
+            return False
+        if not trigger_load:
+            prev = self._suppress_directory_expansion
+            self._suppress_directory_expansion = True
+            try:
+                self.expand(proxy_index)
+            finally:
+                self._suppress_directory_expansion = prev
+        else:
+            self.expand(proxy_index)
+        return True
+
     def set_directory_root(self, connection_id: str, target, root, generation: int) -> bool:
         item = self._connection_items.get(str(connection_id or ""))
         if item is None or item.data(CONNECTION_ID_ROLE) != str(connection_id):
@@ -498,9 +671,12 @@ class WorkspaceTree(QTreeView):
         if item is None or int(item.data(TREE_GENERATION_ROLE) or 0) != int(generation):
             return False
         item.setData(bool(loading), TREE_LOADING_ROLE)
-        if loading and not bool(item.data(TREE_LOADED_ROLE)) and item.rowCount() == 0:
-            label = "加载中…" if self.language == "zh" else "Loading…"
-            item.appendRow(self._state_item(label, "loading"))
+        if loading and not bool(item.data(TREE_LOADED_ROLE)):
+            # 清理占位空行并展示“加载中…”
+            self._remove_placeholder_rows(item)
+            if item.rowCount() == 0:
+                label = "加载中…" if self.language == "zh" else "Loading…"
+                item.appendRow(self._state_item(label, "loading"))
         elif not loading:
             self._remove_state_rows(item, {"loading"})
         return True
@@ -516,7 +692,8 @@ class WorkspaceTree(QTreeView):
         if getattr(parent_node, "node_ref", None) != parent_ref:
             return False
         nodes = tuple(getattr(page, "nodes", ()) or ())
-        old_descendants = self._count_signed_descendants(parent_item)
+        is_append = bool(request_cursor)
+        old_descendants = 0 if is_append else self._count_signed_descendants(parent_item)
         owner_root = self._connection_items.get(str(connection_id or ""))
         current_count = self._count_signed_nodes(owner_root) if owner_root is not None else 0
         if (
@@ -534,12 +711,16 @@ class WorkspaceTree(QTreeView):
             parent_item.setData(False, TREE_LOADING_ROLE)
             return False
 
-        self._clear_children(parent_item)
+        if is_append:
+            self._remove_state_rows(parent_item, {"more", "loading", "empty", "error"})
+        else:
+            self._clear_children(parent_item)
         parent_item.setData(False, TREE_LOADING_ROLE)
         parent_item.setData(True, TREE_LOADED_ROLE)
         for node in nodes:
             child = QStandardItem(self._node_label(node))
             child.setEditable(False)
+            child.setIcon(self._node_icon(node))
             child.setData(str(node.kind), NODE_KIND_ROLE)
             child.setData(target, TREE_TARGET_ROLE)
             child.setData(node, TREE_NODE_ROLE)
@@ -556,20 +737,26 @@ class WorkspaceTree(QTreeView):
         next_cursor = getattr(page, "next_cursor", None)
         if isinstance(next_cursor, str) and next_cursor:
             more = self._state_item(
-                "更多…" if self.language == "zh" else "More…",
+                "加载更多…" if self.language == "zh" else "Load more…",
                 "more",
             )
             more.setData(target, TREE_TARGET_ROLE)
             more.setData(parent_node, TREE_NODE_ROLE)
             more.setData(next_cursor, TREE_CURSOR_ROLE)
             more.setData(int(generation), TREE_GENERATION_ROLE)
-            more.appendRow(QStandardItem(""))
             parent_item.appendRow(more)
 
+        # 若父节点为分类文件夹（表/视图/存储过程等），更新已扫描对象数量提示
+        if str(getattr(parent_node, "kind", "")) == "category":
+            total_loaded = self._count_signed_descendants(parent_item)
+            base_label = self._node_label(parent_node)
+            suffix = f" ({total_loaded}+)" if next_cursor else f" ({total_loaded})"
+            parent_item.setText(f"{base_label}{suffix}")
+
         capability_notice = str(getattr(page, "capability_notice", "") or "")
-        if not nodes and not next_cursor:
+        if not nodes and not next_cursor and not is_append:
             empty = self._capability_notice(page) or (self._notice_text(capability_notice) if capability_notice else "") or (
-                "没有可显示的目录项。" if self.language == "zh" else "No directory items to display."
+                "（无对象）" if self.language == "zh" else "(Empty)"
             )
             parent_item.appendRow(self._state_item(empty, "empty"))
         return True
@@ -644,10 +831,47 @@ class WorkspaceTree(QTreeView):
             TREE_REQUESTED_DATABASE_ROLE,
         ):
             item.setData(None, role)
+        item.setData(False, CONNECTION_CONNECTED_ROLE)
         item.appendRow(self._state_item(
-            "展开以浏览对象目录" if self.language == "zh" else "Expand to browse the object directory",
+            "右键「连接数据库」或展开以扫描空间与表" if self.language == "zh" else "Right-click Connect or expand to browse",
             "expand",
         ))
+        self.collapse_connection(connection_id)
+        self.viewport().update()
+
+    def _request_more_for_item(self, item: QStandardItem) -> None:
+        connection_id = self._connection_id_for_item(item)
+        if not connection_id:
+            return
+        connection_item = self._connection_items.get(connection_id)
+        if connection_item is None or bool(connection_item.data(TREE_CLOSING_ROLE)):
+            return
+        parent = item.data(TREE_NODE_ROLE)
+        target = item.data(TREE_TARGET_ROLE)
+        cursor = item.data(TREE_CURSOR_ROLE)
+        generation = int(item.data(TREE_GENERATION_ROLE) or 0)
+        parent_item = self._find_directory_parent(connection_id, target, parent)
+        if (
+            parent_item is not None
+            and target is not None
+            and cursor
+            and not bool(parent_item.data(TREE_LOADING_ROLE))
+        ):
+            parent_item.setData(True, TREE_LOADING_ROLE)
+            self.directory_more_requested.emit(connection_id, target, parent, str(cursor), generation)
+
+    def _on_clicked(self, proxy_index) -> None:
+        if not proxy_index.isValid():
+            return
+        source_index = self.proxy_model.mapToSource(proxy_index)
+        item = self.source_model.itemFromIndex(source_index)
+        if item is None:
+            return
+        if (
+            str(item.data(NODE_KIND_ROLE) or "") == "tree-state"
+            and str(item.data(TREE_STATE_ROLE) or "") == "more"
+        ):
+            self._request_more_for_item(item)
 
     def _on_expanded(self, proxy_index) -> None:
         if self._suppress_directory_expansion or not proxy_index.isValid():
@@ -668,18 +892,7 @@ class WorkspaceTree(QTreeView):
             self.directory_connection_expanded.emit(connection_id)
             return
         if kind == "tree-state" and state == "more":
-            parent = item.data(TREE_NODE_ROLE)
-            target = item.data(TREE_TARGET_ROLE)
-            cursor = item.data(TREE_CURSOR_ROLE)
-            generation = int(item.data(TREE_GENERATION_ROLE) or 0)
-            parent_item = self._find_directory_parent(connection_id, target, parent)
-            if (
-                parent_item is not None
-                and target is not None
-                and cursor
-                and not bool(parent_item.data(TREE_LOADING_ROLE))
-            ):
-                self.directory_more_requested.emit(connection_id, target, parent, str(cursor), generation)
+            self._request_more_for_item(item)
             return
         target = item.data(TREE_TARGET_ROLE)
         node = item.data(TREE_NODE_ROLE)
@@ -704,6 +917,12 @@ class WorkspaceTree(QTreeView):
         if str(item.data(NODE_KIND_ROLE) or "") == "connection":
             self.connection_activated.emit(connection_id)
             return
+        if (
+            str(item.data(NODE_KIND_ROLE) or "") == "tree-state"
+            and str(item.data(TREE_STATE_ROLE) or "") == "more"
+        ):
+            self._request_more_for_item(item)
+            return
         target = item.data(TREE_TARGET_ROLE)
         node = item.data(TREE_NODE_ROLE)
         if (
@@ -713,6 +932,13 @@ class WorkspaceTree(QTreeView):
             and bool(getattr(node, "actionable", False))
             and not bool(self._connection_items.get(connection_id).data(TREE_CLOSING_ROLE))
         ):
+            node_kind = str(getattr(node, "kind", ""))
+            if self._is_expandable_kind(node_kind):
+                if self.isExpanded(index):
+                    self.collapse(index)
+                else:
+                    self.expand(index)
+                return
             self.directory_node_activated.emit(
                 connection_id,
                 target,
@@ -721,7 +947,7 @@ class WorkspaceTree(QTreeView):
             )
 
     def _on_context_menu(self, pos) -> None:
-        """Table/view rows expose structure directly instead of a deep menu."""
+        """Directory node context menu (schema/category/table/view/other DB objects)."""
         index = self.indexAt(pos)
         source = self.proxy_model.mapToSource(index) if index.isValid() else index
         item = self.source_model.itemFromIndex(source) if source.isValid() else None
@@ -730,11 +956,12 @@ class WorkspaceTree(QTreeView):
         connection_id = self._connection_id_for_item(item)
         node = item.data(TREE_NODE_ROLE)
         target = item.data(TREE_TARGET_ROLE)
+        node_kind = str(getattr(node, "kind", "")) if node is not None else ""
         if (
             not connection_id
             or node is None
             or target is None
-            or str(getattr(node, "kind", "")) not in {"table", "view"}
+            or node_kind == "root"
             or not bool(getattr(node, "actionable", False))
         ):
             return
@@ -743,37 +970,68 @@ class WorkspaceTree(QTreeView):
             return
         gen = int(item.data(TREE_GENERATION_ROLE) or 0)
         zh = self.language == "zh"
-        tbl_name = str(getattr(node, "name", "") or getattr(node, "label", "") or "").strip()
+        obj_name = str(getattr(node, "name", "") or getattr(node, "label", "") or "").strip()
         schema_name = str(getattr(node, "schema", "") or getattr(node, "database", "") or "").strip()
-        qualified = f"{schema_name}.{tbl_name}" if schema_name and tbl_name else tbl_name
+        qualified = f"{schema_name}.{obj_name}" if schema_name and obj_name else obj_name
 
-        menu = QMenu(self)
-        act_query = menu.addAction("查询前 200 行" if zh else "Query top 200 rows")
-        act_query.triggered.connect(
-            lambda: self.directory_node_activated.emit(connection_id, target, node, gen)
-        )
-        action = menu.addAction("查看表结构" if zh else "View structure")
-        action.triggered.connect(
-            lambda: self.directory_node_structure_requested.emit(connection_id, target, node, gen)
-        )
-        act_sql = menu.addAction("生成 SELECT 语句" if zh else "Generate SELECT SQL")
-        act_sql.triggered.connect(
-            lambda: self.directory_node_select_sql_requested.emit(connection_id, target, node, gen)
-        )
-        menu.addSeparator()
-        if tbl_name:
-            from PyQt6.QtWidgets import QApplication
-            act_copy = menu.addAction("复制表名" if zh else "Copy table name")
-            act_copy.triggered.connect(lambda: QApplication.clipboard().setText(tbl_name))
-            if qualified and qualified != tbl_name:
+        from PyQt6.QtWidgets import QApplication
+
+        if node_kind in {"schema", "database", "category"}:
+            menu = QMenu(self)
+            act_refresh = menu.addAction("刷新" if zh else "Refresh")
+            act_refresh.triggered.connect(
+                lambda: self.directory_node_refresh_requested.emit(connection_id, target, node, gen)
+            )
+            if node_kind in {"schema", "database"} and obj_name:
+                menu.addSeparator()
+                act_copy = menu.addAction("复制空间/库名" if zh else "Copy schema name")
+                act_copy.triggered.connect(lambda: QApplication.clipboard().setText(obj_name))
+            menu.exec(self.viewport().mapToGlobal(pos))
+            return
+
+        if node_kind in {"table", "view"}:
+            menu = QMenu(self)
+            act_query = menu.addAction("查询前 200 行" if zh else "Query top 200 rows")
+            act_query.triggered.connect(
+                lambda: self.directory_node_activated.emit(connection_id, target, node, gen)
+            )
+            action = menu.addAction("查看表结构" if zh else "View structure")
+            action.triggered.connect(
+                lambda: self.directory_node_structure_requested.emit(connection_id, target, node, gen)
+            )
+            act_sql = menu.addAction("生成 SELECT 语句" if zh else "Generate SELECT SQL")
+            act_sql.triggered.connect(
+                lambda: self.directory_node_select_sql_requested.emit(connection_id, target, node, gen)
+            )
+            menu.addSeparator()
+            if obj_name:
+                act_copy = menu.addAction("复制表名" if zh else "Copy table name")
+                act_copy.triggered.connect(lambda: QApplication.clipboard().setText(obj_name))
+                if qualified and qualified != obj_name:
+                    act_copy_q = menu.addAction("复制全限定名" if zh else "Copy qualified name")
+                    act_copy_q.triggered.connect(lambda: QApplication.clipboard().setText(qualified))
+                menu.addSeparator()
+            export = menu.addAction("导出表数据…" if zh else "Export table data…")
+            export.triggered.connect(
+                lambda: self.directory_node_export_requested.emit(connection_id, target, node, gen)
+            )
+            menu.exec(self.viewport().mapToGlobal(pos))
+            return
+
+        if node_kind in {"materialized_view", "procedure", "function", "sequence", "package"} and obj_name:
+            menu = QMenu(self)
+            if node_kind == "materialized_view":
+                act_sql = menu.addAction("生成 SELECT 语句" if zh else "Generate SELECT SQL")
+                act_sql.triggered.connect(
+                    lambda: self.directory_node_select_sql_requested.emit(connection_id, target, node, gen)
+                )
+                menu.addSeparator()
+            act_copy = menu.addAction("复制名称" if zh else "Copy name")
+            act_copy.triggered.connect(lambda: QApplication.clipboard().setText(obj_name))
+            if qualified and qualified != obj_name:
                 act_copy_q = menu.addAction("复制全限定名" if zh else "Copy qualified name")
                 act_copy_q.triggered.connect(lambda: QApplication.clipboard().setText(qualified))
-            menu.addSeparator()
-        export = menu.addAction("导出表数据…" if zh else "Export table data…")
-        export.triggered.connect(
-            lambda: self.directory_node_export_requested.emit(connection_id, target, node, gen)
-        )
-        menu.exec(self.viewport().mapToGlobal(pos))
+            menu.exec(self.viewport().mapToGlobal(pos))
 
     def _find_directory_parent(self, connection_id: str, target, node) -> QStandardItem | None:
         if node is None:
@@ -924,6 +1182,13 @@ class WorkspaceTree(QTreeView):
                 parent.removeRow(row)
 
     @staticmethod
+    def _remove_placeholder_rows(parent: QStandardItem) -> None:
+        for row in range(parent.rowCount() - 1, -1, -1):
+            child = parent.child(row)
+            if child.data(NODE_KIND_ROLE) is None and not str(child.text() or ""):
+                parent.removeRow(row)
+
+    @staticmethod
     def _clear_children(parent: QStandardItem) -> None:
         while parent.rowCount():
             parent.removeRow(parent.rowCount() - 1)
@@ -954,20 +1219,40 @@ class WorkspaceTree(QTreeView):
 
     @staticmethod
     def _is_expandable_kind(kind: str) -> bool:
-        return kind in {"root", "database", "schema", "mongo_database"}
+        return kind in {"root", "database", "schema", "category", "mongo_database"}
+
+    def _node_icon(self, node) -> QIcon:
+        kind = str(getattr(node, "kind", "") or "")
+        if kind == "category":
+            return _build_tree_icon(str(getattr(node, "name", "") or "").strip().lower())
+        return _build_tree_icon(kind)
 
     def _node_label(self, node) -> str:
         name = str(getattr(node, "name", "") or "")
+        kind = str(getattr(node, "kind", "") or "")
+        if kind == "category":
+            pair = _CATEGORY_LABELS.get(name.strip().lower())
+            if pair is not None:
+                return pair[0 if self.language == "zh" else 1]
+            return name
+        if kind in {
+            "database",
+            "schema",
+            "table",
+            "view",
+            "materialized_view",
+            "procedure",
+            "function",
+            "sequence",
+            "package",
+        }:
+            return name
         labels = {
-            "database": ("数据库", "Database"),
-            "schema": ("模式", "Schema"),
-            "table": ("表", "Table"),
-            "view": ("视图", "View"),
             "redis_key": ("键", "Key"),
             "mongo_database": ("数据库", "Database"),
             "mongo_collection": ("集合", "Collection"),
         }
-        pair = labels.get(str(getattr(node, "kind", "")))
+        pair = labels.get(kind)
         if pair is None:
             return name
         prefix = pair[0 if self.language == "zh" else 1]
@@ -1119,5 +1404,6 @@ __all__ = [
     "AMBIGUOUS_ID_ROLE", "TREE_TARGET_ROLE", "TREE_NODE_ROLE", "TREE_CURSOR_ROLE",
     "TREE_GENERATION_ROLE", "TREE_LOADING_ROLE", "TREE_LOADED_ROLE", "TREE_STATE_ROLE",
     "TREE_CLOSING_ROLE", "TREE_REQUESTED_DATABASE_ROLE", "CONNECTION_SUBTITLE_ROLE",
-    "ENVIRONMENT_LABEL_ROLE", "CONNECTION_OPEN_ROLE", "SEARCH_TEXT_ROLE", "SECTION_COUNT_ROLE",
+    "ENVIRONMENT_LABEL_ROLE", "CONNECTION_OPEN_ROLE", "CONNECTION_CONNECTED_ROLE",
+    "SEARCH_TEXT_ROLE", "SECTION_COUNT_ROLE",
 ]

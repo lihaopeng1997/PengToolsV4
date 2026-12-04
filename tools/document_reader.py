@@ -9,8 +9,10 @@ and output-character limits so large spreadsheets cannot freeze or OOM.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import os
+import threading
 from typing import Any
 
 DOCUMENT_EXTENSIONS = frozenset({'.xlsx', '.xlsm', '.xls', '.docx', '.pptx', '.pdf'})
@@ -26,6 +28,16 @@ MAX_DOCX_PARAGRAPHS = 2000
 MAX_DOCX_TABLES = 60
 MAX_DOCX_TABLE_ROWS = 200
 MAX_PDF_PAGES = 60
+
+_DOC_CACHE_SLOTS = 8
+_DOC_CACHE_LOCK = threading.Lock()
+_DOC_CACHE: OrderedDict[tuple[str, int, int, int, int], dict[str, Any]] = OrderedDict()
+
+
+def clear_document_cache() -> None:
+    """Clear the bounded in-memory document extraction LRU cache."""
+    with _DOC_CACHE_LOCK:
+        _DOC_CACHE.clear()
 
 
 def is_document_file(path: str) -> bool:
@@ -152,6 +164,33 @@ def _read_xls(path: str, max_chars: int) -> tuple[str, bool, str]:
         return '', False, f'读取 Excel (.xls) 失败: {type(exc).__name__}'
 
 
+def _iter_docx_blocks(document: Any):
+    """Yield ('paragraph', Paragraph) and ('table', Table) in exact XML body order."""
+    body = getattr(getattr(document, 'element', None), 'body', None)
+    if body is not None:
+        try:
+            from docx.table import Table
+            from docx.text.paragraph import Paragraph
+
+            yielded = False
+            for child in body.iterchildren():
+                tag = str(getattr(child, 'tag', '') or '')
+                if tag.endswith('}p') or tag == 'p':
+                    yielded = True
+                    yield 'paragraph', Paragraph(child, document)
+                elif tag.endswith('}tbl') or tag == 'tbl':
+                    yielded = True
+                    yield 'table', Table(child, document)
+            if yielded:
+                return
+        except Exception:
+            pass
+    for para in getattr(document, 'paragraphs', ()) or ():
+        yield 'paragraph', para
+    for table in getattr(document, 'tables', ()) or ():
+        yield 'table', table
+
+
 def _read_docx(path: str, max_chars: int) -> tuple[str, bool, str]:
     try:
         import docx
@@ -163,43 +202,48 @@ def _read_docx(path: str, max_chars: int) -> tuple[str, bool, str]:
         total_chars = len(lines[0])
         truncated = False
         para_count = 0
-        for para in document.paragraphs:
-            text = str(para.text or '').strip()
-            if not text:
-                continue
-            para_count += 1
-            if para_count > MAX_DOCX_PARAGRAPHS:
-                lines.append(f'\n> （段落超过 {MAX_DOCX_PARAGRAPHS} 段，后续段落已截断）')
-                truncated = True
-                break
-            style_name = str(getattr(getattr(para, 'style', None), 'name', '') or '').lower()
-            prefix = ''
-            if style_name.startswith('heading 1'):
-                prefix = '# '
-            elif style_name.startswith('heading 2'):
-                prefix = '## '
-            elif style_name.startswith('heading 3'):
-                prefix = '### '
-            line = prefix + text
-            if total_chars + len(line) + 1 > max_chars:
-                lines.append('\n> （文档提取内容已达字符上限，后续已截断）')
-                truncated = True
-                break
-            lines.append(line)
-            total_chars += len(line) + 1
-
-        if not truncated and document.tables:
-            for t_idx, table in enumerate(document.tables):
-                if t_idx >= MAX_DOCX_TABLES:
+        table_count = 0
+        for kind, block in _iter_docx_blocks(document):
+            if kind == 'paragraph':
+                text = str(getattr(block, 'text', '') or '').strip()
+                if not text:
+                    continue
+                para_count += 1
+                if para_count > MAX_DOCX_PARAGRAPHS:
+                    lines.append(f'\n> （段落超过 {MAX_DOCX_PARAGRAPHS} 段，后续段落已截断）')
+                    truncated = True
+                    break
+                style_name = str(getattr(getattr(block, 'style', None), 'name', '') or '').lower()
+                prefix = ''
+                if style_name.startswith('heading 1'):
+                    prefix = '# '
+                elif style_name.startswith('heading 2'):
+                    prefix = '## '
+                elif style_name.startswith('heading 3'):
+                    prefix = '### '
+                line = prefix + text
+                if total_chars + len(line) + 1 > max_chars:
+                    lines.append('\n> （文档提取内容已达字符上限，后续已截断）')
+                    truncated = True
+                    break
+                lines.append(line)
+                total_chars += len(line) + 1
+            elif kind == 'table':
+                table_count += 1
+                if table_count > MAX_DOCX_TABLES:
                     lines.append(f'\n> （仅展示前 {MAX_DOCX_TABLES} 个表格，其余已省略）')
                     truncated = True
                     break
-                header = f'\n## 表格 {t_idx + 1}'
+                header = f'\n## 表格 {table_count}'
+                if total_chars + len(header) + 1 > max_chars:
+                    lines.append('\n> （文档提取内容已达字符上限，后续已截断）')
+                    truncated = True
+                    break
                 lines.append(header)
                 total_chars += len(header) + 1
-                for r_idx, row in enumerate(table.rows):
+                for r_idx, row in enumerate(block.rows):
                     if r_idx >= MAX_DOCX_TABLE_ROWS:
-                        lines.append(f'> （表格 {t_idx + 1} 仅展示前 {MAX_DOCX_TABLE_ROWS} 行）')
+                        lines.append(f'> （表格 {table_count} 仅展示前 {MAX_DOCX_TABLE_ROWS} 行）')
                         truncated = True
                         break
                     cells = [_clean_cell(cell.text) for cell in row.cells[:MAX_EXCEL_COLS_PER_ROW]]
@@ -306,7 +350,10 @@ def read_document_file(
     if ext not in DOCUMENT_EXTENSIONS:
         return {'ok': False, 'error': f'不支持的文档格式: {ext or "未知"}', 'content': ''}
     try:
-        size = os.path.getsize(path)
+        st = os.stat(path)
+        size = int(st.st_size)
+        mtime_ns = int(st.st_mtime_ns)
+        real_path = os.path.realpath(path)
     except OSError as exc:
         return {'ok': False, 'error': f'无法访问文件: {type(exc).__name__}', 'content': ''}
     if size <= 0:
@@ -314,6 +361,14 @@ def read_document_file(
     if size > max_file_size:
         limit_mb = max(1, max_file_size // (1024 * 1024))
         return {'ok': False, 'error': f'文档超过 {limit_mb} MB 读取上限，拒绝读取', 'content': ''}
+
+    eff_max_chars = max(1000, int(max_chars))
+    cache_key = (real_path, mtime_ns, size, int(max_file_size), eff_max_chars)
+    with _DOC_CACHE_LOCK:
+        cached = _DOC_CACHE.get(cache_key)
+        if cached is not None:
+            _DOC_CACHE.move_to_end(cache_key)
+            return dict(cached)
 
     digest = hashlib.sha256()
     try:
@@ -331,10 +386,10 @@ def read_document_file(
         '.pptx': _read_pptx,
         '.pdf': _read_pdf,
     }
-    text, truncated, error = readers[ext](path, max(1000, int(max_chars)))
+    text, truncated, error = readers[ext](path, eff_max_chars)
     if error:
         return {'ok': False, 'error': error, 'content': ''}
-    return {
+    result = {
         'ok': True,
         'content': text,
         'size': size,
@@ -343,6 +398,12 @@ def read_document_file(
         'truncated': bool(truncated),
         'error': '',
     }
+    with _DOC_CACHE_LOCK:
+        _DOC_CACHE[cache_key] = dict(result)
+        _DOC_CACHE.move_to_end(cache_key)
+        while len(_DOC_CACHE) > _DOC_CACHE_SLOTS:
+            _DOC_CACHE.popitem(last=False)
+    return result
 
 
 __all__ = [
@@ -350,6 +411,7 @@ __all__ = [
     'MAX_DOCUMENT_FILE_SIZE',
     'MAX_DOCUMENT_TEXT_CHARS',
     'OFFICE_GUARANTEED_EXTENSIONS',
+    'clear_document_cache',
     'is_document_file',
     'read_document_file',
 ]

@@ -31,8 +31,13 @@ _PARAM_BLOCK = re.compile(
 )
 _TEXT_CALL_BLOCK = re.compile(f"{_TOOL_CALL_BLOCK.pattern}|{_FUNCTION_BLOCK.pattern}", re.I | re.S)
 _TOOL_MARKER = re.compile(r"</?(?:tool_call|function_call)\b|<(?:function|invoke)(?=[=\s])", re.I)
-_STREAM_TAG_PREFIXES = ("<tool_call", "</tool_call", "<function_call", "</function_call",
+_STREAM_TAG_PREFIXES = ("<think", "</think", "<tool_call", "</tool_call", "<function_call", "</function_call",
                         "<function=", "<invoke=", "<parameter")
+_PARAM_OPEN = re.compile(
+    r"<parameter(?:=|\s+name=)\s*(?P<quote>[\"']?)(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?P=quote)\s*>",
+    re.I,
+)
+_PARAM_CLOSE = re.compile(r"</parameter\s*>", re.I)
 _PARAM_MARKER = re.compile(r"</?parameter\b", re.I)
 _JSON_TOOL_ENVELOPE = re.compile(r'^\{\s*"(?:tool_calls|final_answer)"\s*:')
 
@@ -103,23 +108,79 @@ def _looks_like_json_literal(text: str) -> bool:
     return bool(body) and body[0].isdigit()
 
 
-def coerce_tool_value(raw: str) -> Any:
-    """Keep plain text as text. Parse JSON objects, arrays, numbers and booleans."""
+def coerce_tool_value(raw: str, param_schema: Any = None) -> Any:
+    """Schema-driven coercion: keep string parameters verbatim, parse typed JSON literals."""
+    from tools.llm_transport import coerce_value_with_schema
 
-    text = str(raw or "").strip()
-    if not text:
-        return ""
-    if not _looks_like_json_literal(text):
-        return text
-    try:
-        value = json.loads(text)
-    except json.JSONDecodeError:
-        return text
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    if value is None:
-        return ""
-    return value
+    return coerce_value_with_schema(raw, param_schema)
+
+
+def _schema_map_from_tools(tools: Any) -> dict[str, dict[str, Any]]:
+    """Build ``{tool_name: {param_name: property_schema}}`` from OpenAI tool definitions."""
+    mapping: dict[str, dict[str, Any]] = {}
+    if isinstance(tools, dict):
+        # Already a {tool_name: properties} mapping
+        for key, val in tools.items():
+            if isinstance(val, dict):
+                mapping[str(key)] = val
+        return mapping
+    if not isinstance(tools, (list, tuple)):
+        return mapping
+    for entry in tools:
+        if not isinstance(entry, dict):
+            continue
+        fn = entry.get("function") if isinstance(entry.get("function"), dict) else entry
+        name = str(fn.get("name") or "").strip()
+        params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
+        props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+        if name and props:
+            mapping[name] = props
+    return mapping
+
+
+def _extract_param_pairs(stripped: str) -> list[tuple[str, str]] | None:
+    """Parse sequential ``<parameter=name>value</parameter>`` blocks safely.
+
+    Tolerates literal ``<parameter ...>`` text inside file content (e.g. XML/MyBatis
+    or HTML templates) by matching each opening parameter tag against a closing
+    ``</parameter>`` whose remainder continues cleanly to the next parameter or EOF.
+    Still rejects unclosed tags, trailing garbage, or duplicate parameter names.
+    """
+    n = len(stripped)
+
+    def _parse_from(pos: int, seen: frozenset[str]) -> list[tuple[str, str]] | None:
+        while pos < n and stripped[pos].isspace():
+            pos += 1
+        if pos >= n:
+            return []
+        open_match = _PARAM_OPEN.match(stripped, pos)
+        if open_match is None:
+            return None
+        name = open_match.group("name")
+        if name in seen:
+            return None
+        value_start = open_match.end()
+        next_seen = seen | {name}
+        # Prefer closing tags that lead cleanly to the next <parameter=...> or EOF.
+        for close_match in _PARAM_CLOSE.finditer(stripped, value_start):
+            after = close_match.end()
+            after_ws = after
+            while after_ws < n and stripped[after_ws].isspace():
+                after_ws += 1
+            if after_ws >= n:
+                return [(name, stripped[value_start:close_match.start()])]
+            next_open = _PARAM_OPEN.match(stripped, after_ws)
+            if next_open is not None:
+                next_name = next_open.group("name")
+                if next_name in next_seen and "<parameter=" not in stripped[value_start:close_match.start()].lower():
+                    return None
+                rest = _parse_from(after_ws, next_seen)
+                if rest is not None:
+                    return [(name, stripped[value_start:close_match.start()]), *rest]
+        return None
+
+    pairs = _parse_from(0, frozenset())
+    return pairs if pairs else None
 
 
 def _strip_embedded_fence(text: str) -> str:
@@ -220,7 +281,11 @@ def _calls_from_json_payload(body: str) -> Any:
     return calls
 
 
-def _arguments_from_function_body(body: str) -> dict[str, Any] | None:
+def _arguments_from_function_body(
+    body: str,
+    *,
+    param_schemas: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     """Accept only a complete sequence of parameter tags or a JSON object."""
 
     stripped = _strip_embedded_fence(body)
@@ -231,24 +296,30 @@ def _arguments_from_function_body(body: str) -> dict[str, Any] | None:
         if coerced is _INVALID:
             return None
         return coerced
+    pairs = _extract_param_pairs(stripped)
+    if pairs is None:
+        return None
+    schemas = param_schemas if isinstance(param_schemas, dict) else {}
     arguments: dict[str, Any] = {}
-    end = 0
-    for match in _PARAM_BLOCK.finditer(stripped):
-        name, value = match.group('name', 'value')
-        if stripped[end:match.start()].strip() or name in arguments or _PARAM_MARKER.search(value):
-            return None
-        arguments[name] = coerce_tool_value(value)
-        end = match.end()
-    return arguments if end and not stripped[end:].strip() else None
+    for name, value in pairs:
+        arguments[name] = coerce_tool_value(value, schemas.get(name))
+    return arguments
 
 
 def _has_tool_marker(text: str) -> bool:
     return _TOOL_MARKER.search(text) is not None
 
 
-def _parse_call_blocks(raw: str, pattern: re.Pattern[str], *, allow_prose: bool) -> list[dict[str, Any]]:
+def _parse_call_blocks(
+    raw: str,
+    pattern: re.Pattern[str],
+    *,
+    allow_prose: bool,
+    tool_schemas: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     calls: list[dict[str, Any]] = []
     end = 0
+    schema_lookup = tool_schemas if isinstance(tool_schemas, dict) else {}
     for block in pattern.finditer(raw):
         gap = raw[end:block.start()]
         if _has_tool_marker(gap) or (not allow_prose and gap.strip()):
@@ -258,15 +329,20 @@ def _parse_call_blocks(raw: str, pattern: re.Pattern[str], *, allow_prose: bool)
             body = fields["payload"]
             parsed = _calls_from_json_payload(body)
             if parsed is None:
-                parsed = _parse_call_blocks(body, _FUNCTION_BLOCK, allow_prose=False)
+                parsed = _parse_call_blocks(
+                    body, _FUNCTION_BLOCK, allow_prose=False, tool_schemas=schema_lookup,
+                )
             if parsed is _INVALID or not parsed:
                 return []
             calls.extend(parsed)
         else:
-            arguments = _arguments_from_function_body(fields["body"])
+            fn_name = fields["name"]
+            canonical_name = TOOL_NAME_ALIASES.get(fn_name, fn_name)
+            param_schemas = schema_lookup.get(fn_name) or schema_lookup.get(canonical_name)
+            arguments = _arguments_from_function_body(fields["body"], param_schemas=param_schemas)
             if arguments is None:
                 return []
-            calls.append({"name": fields["name"], "arguments": arguments})
+            calls.append({"name": fn_name, "arguments": arguments})
         end = block.end()
     tail = raw[end:]
     if _has_tool_marker(tail) or (not allow_prose and tail.strip()):
@@ -281,22 +357,105 @@ def _parse_call_blocks(raw: str, pattern: re.Pattern[str], *, allow_prose: bool)
     return calls
 
 
-def has_text_tool_syntax(text: str) -> bool:
-    return _has_tool_marker(text) or bool(_JSON_TOOL_ENVELOPE.match(_strip_embedded_fence(text)))
+_FENCED_CODE_BLOCK_RE = re.compile(r"```[^\n]*\n[\s\S]*?```", re.MULTILINE)
 
 
-def parse_qwen_tool_calls(text: str) -> list[dict[str, Any]] | None:
-    """Return parsed calls, [] when markup is present but unusable, or None when absent.
+def _mask_fenced_code_blocks(text: str) -> str:
+    """Mask Markdown fenced code examples when scanning prose for tool call tags.
 
-    Accepts the parameter-tag form, ``<tool_call>{name, arguments}</tool_call>``
-    (several tags, surrounding prose, a ```json fence, arguments as a JSON
-    string) and ``<function=name>{json}</function>``.
+    If the entire message is itself one fenced block (e.g. a weak model wrapping
+    a ``<tool_call>`` block inside ```xml ... ```), leave it unmasked so the
+    genuine tool call still parses.
     """
+    stripped = str(text or "").strip()
+    if stripped.startswith("```") and stripped.endswith("```") and stripped.count("```") == 2:
+        return text
+    return _FENCED_CODE_BLOCK_RE.sub(lambda m: " " * len(m.group(0)), text)
 
-    raw = str(text or "")
-    if not _has_tool_marker(raw):
+
+_STANDALONE_TAG_PREFIX_RE = re.compile(
+    r"^\s*<(?:tool_call|function_call|function\s*=)",
+    re.IGNORECASE,
+)
+
+
+def _unwrap_standalone_protocol_message(visible: str) -> str:
+    """Return unwrapped text if the entire visible message is one fenced block, else original."""
+    stripped = str(visible or "").strip()
+    if stripped.startswith("```") and stripped.endswith("```") and stripped.count("```") == 2:
+        return _strip_embedded_fence(stripped)
+    return visible
+
+
+def _is_standalone_markup_message(visible: str) -> bool:
+    """Return True iff the visible message starts as a standalone protocol message (no leading prose)."""
+    candidate = _unwrap_standalone_protocol_message(visible).strip()
+    if not candidate:
+        return False
+    if _JSON_TOOL_ENVELOPE.match(candidate):
+        return True
+    return bool(_STANDALONE_TAG_PREFIX_RE.match(candidate))
+
+
+def has_text_tool_syntax(text: str) -> bool:
+    """True only for standalone protocol messages (never prose, inline citations, or examples)."""
+    from tools.llm_transport import strip_think_blocks
+
+    visible, _reasoning, _unclosed = strip_think_blocks(str(text or ""))
+    candidate = _unwrap_standalone_protocol_message(visible).strip()
+    if not candidate:
+        return False
+    if _JSON_TOOL_ENVELOPE.match(candidate):
+        return True
+    if not _STANDALONE_TAG_PREFIX_RE.match(candidate):
+        return False
+    # If complete blocks exist followed by ordinary trailing prose (not another tool tag), treat as prose/example
+    blocks = list(_TEXT_CALL_BLOCK.finditer(candidate))
+    if blocks:
+        end = 0
+        for blk in blocks:
+            if candidate[end:blk.start()].strip():
+                return False
+            end = blk.end()
+        tail = candidate[end:].strip()
+        if tail and not _has_tool_marker(tail) and not tail.lower().startswith(("<tool_", "<function_")):
+            return False
+    return _has_tool_marker(candidate)
+
+
+def parse_qwen_tool_calls(
+    text: str,
+    *,
+    tool_schemas: Any = None,
+) -> list[dict[str, Any]] | None:
+    """Return parsed calls for standalone protocol messages, [] when standalone markup is malformed, or None for prose/examples.
+
+    R4 rule: Explanatory text, inline references, and un-fenced or fenced examples
+    with surrounding prose MUST return ``None`` (zero tool calls, no repair loop).
+    Only standalone protocol messages (after stripping ``<think>...</think>`` and
+    optional whole-message fence) may dispatch tool calls.
+    """
+    from tools.llm_transport import strip_think_blocks
+
+    raw, _reasoning, _unclosed = strip_think_blocks(str(text or ""))
+    candidate = _unwrap_standalone_protocol_message(raw).strip()
+    if not candidate or not _STANDALONE_TAG_PREFIX_RE.match(candidate):
         return None
-    return _parse_call_blocks(raw, _TEXT_CALL_BLOCK, allow_prose=True)
+    if not _has_tool_marker(candidate):
+        return None
+    # Distinguish trailing prose after an example tag from genuinely malformed standalone markup
+    blocks = list(_TEXT_CALL_BLOCK.finditer(candidate))
+    if blocks:
+        end = 0
+        for blk in blocks:
+            if candidate[end:blk.start()].strip():
+                return None
+            end = blk.end()
+        tail = candidate[end:].strip()
+        if tail and not _has_tool_marker(tail) and not tail.lower().startswith(("<tool_", "<function_")):
+            return None
+    schema_lookup = _schema_map_from_tools(tool_schemas) if tool_schemas is not None else {}
+    return _parse_call_blocks(candidate, _TEXT_CALL_BLOCK, allow_prose=False, tool_schemas=schema_lookup)
 
 
 def resolve_tool_alias(name: str, allowed: Collection[str]) -> str:
@@ -315,6 +474,8 @@ def resolve_tool_alias(name: str, allowed: Collection[str]) -> str:
 def prepare_text_tool_calls(
     text: str,
     allowed: Collection[str],
+    *,
+    tool_schemas: Any = None,
 ) -> tuple[list[dict[str, Any]] | None, str | None]:
     """``(calls, None)`` when markup maps onto allowed tools.
 
@@ -322,8 +483,10 @@ def prepare_text_tool_calls(
     ``(None, "parse_failed"|"tool_rejected")`` when markup cannot be executed.
     A rejected alias is never rewritten onto a tool outside ``allowed``.
     """
+    from tools.llm_transport import strip_think_blocks
 
-    stripped = _strip_embedded_fence(text)
+    visible_text, _reasoning, _unclosed = strip_think_blocks(str(text or ""))
+    stripped = _strip_embedded_fence(visible_text)
     if _JSON_TOOL_ENVELOPE.match(stripped):
         try:
             envelope = json.loads(stripped)
@@ -340,7 +503,7 @@ def prepare_text_tool_calls(
         if not parsed:
             return None, None
     else:
-        parsed = parse_qwen_tool_calls(text)
+        parsed = parse_qwen_tool_calls(visible_text, tool_schemas=tool_schemas)
     if parsed is None:
         return None, None
     if not parsed:
@@ -401,10 +564,13 @@ def strip_tool_markup(text: str) -> str:
 
 
 def visible_model_text(text: str, *, streaming: bool = False) -> str:
-    """去掉工具标记和只含 tool_calls/final_answer 的 JSON，留给界面的正文。"""
+    """去掉思考标签、工具标记和只含 tool_calls/final_answer 的 JSON，留给界面的正文。"""
+    from tools.llm_transport import ThinkTagStreamFilter, strip_think_blocks
 
     raw = str(text or "")
     if streaming:
+        flt = ThinkTagStreamFilter()
+        raw = "".join(part for kind, part in flt.feed(raw) if kind == "text")
         # A transport chunk may end in the middle of a tag or protocol key.
         # This function expects the accumulated turn, never an isolated delta.
         tag_start = raw.rfind("<")
@@ -417,6 +583,8 @@ def visible_model_text(text: str, *, streaming: bool = False) -> str:
             tail = re.sub(r"\s+", "", raw[json_start:])
             if any(marker.startswith(tail) for marker in ('{"tool_calls":', '{"final_answer":')):
                 raw = raw[:json_start]
+    else:
+        raw, _reasoning, _unclosed = strip_think_blocks(raw)
     cleaned = strip_tool_markup(raw)
     pieces: list[str] = []
     index = 0
@@ -539,10 +707,12 @@ class UnifiedTextProtocolAdapter:
         allowed_names: Collection[str],
         *,
         fallback_recovery: Any = None,
+        tool_schemas: Any = None,
     ) -> None:
         self._inner = inner
         self._allowed = frozenset(str(item) for item in allowed_names if str(item))
         self._fallback_recovery = fallback_recovery
+        self._tool_schemas = tool_schemas
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -577,7 +747,8 @@ class UnifiedTextProtocolAdapter:
             return turn
 
         text = str(turn.text or "")
-        prepared, failure = prepare_text_tool_calls(text, self._allowed)
+        req_tools = getattr(request, "tools", None) or self._tool_schemas
+        prepared, failure = prepare_text_tool_calls(text, self._allowed, tool_schemas=req_tools)
         if prepared is None and not failure:
             stripped = _strip_embedded_fence(text.strip())
             if _JSON_TOOL_ENVELOPE.match(stripped):

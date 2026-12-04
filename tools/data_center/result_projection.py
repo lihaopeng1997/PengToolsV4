@@ -21,6 +21,11 @@ import re
 from typing import Any
 
 from tools.app_logging import mask_private_ipv4, mask_private_ipv6
+from tools.security_redaction import (
+    SENSITIVE_FIELD_NAMES as _SENSITIVE_NAMES,
+    is_sensitive_name as _is_sensitive_name,
+    normalize_field_name as _normalize_name,
+)
 from tools.sql_guard import redact_error
 
 from .contracts import QueryResult, ToolResult
@@ -610,21 +615,6 @@ def _project_value(value: Any, *, sensitive: bool, max_cell_chars: int, depth: i
     # importing a driver.  Their textual representation is still bounded.
     text, truncated = _project_text(str(value), max_cell_chars)
     return {"type": value.__class__.__name__.casefold(), "value": text, "truncated": truncated}
-
-
-def _normalize_name(value: Any) -> str:
-    raw = str(value or "")
-    raw = _CAMEL_SPLIT_2.sub(r"\1_\2", raw)
-    raw = _CAMEL_SPLIT_1.sub(r"\1_\2", raw)
-    return re.sub(r"[^a-z0-9]+", "_", raw.casefold()).strip("_")
-
-
-def _is_sensitive_name(name: Any, extra: frozenset[str]) -> bool:
-    raw = str(name or "")
-    if _SENSITIVE_CJK.search(raw):
-        return True
-    normalized = _normalize_name(raw)
-    return normalized in _SENSITIVE_NAMES or normalized in extra or bool(_SENSITIVE_PART.search(normalized))
 
 
 def _safe_scope(scope: Any) -> Any:

@@ -52,7 +52,7 @@ class _WorkspaceConnectionDialog(ConnectionDialog):
     """Add Data Center grouping metadata without changing the shared dialog."""
 
     def __init__(self, language: str, item: dict | None = None, parent=None):
-        super().__init__(language, item, parent)
+        super().__init__(language, item, parent, locked_dialect="oceanbase")
         zh = language == "zh"
         self.group_path = QLineEdit(str((item or {}).get("group_path") or ""))
         self.group_path.setPlaceholderText("项目/子项目" if zh else "Project/subproject")
@@ -663,6 +663,9 @@ class DataCenterPanel(QWidget):
         self._tree_owner_close_futures: dict[str, object] = {}
         self._tree_owner_poll_scheduled: set[str] = set()
         self._tree_capture_refresh: dict[str, bool] = {}
+        self._connected_tree_ids: set[str] = set()
+        self._auto_expand_after_connect: set[str] = set()
+        self._auto_scan_schema_refs: dict[str, set[str]] = {}
         self._agent_return_tabs: dict[str, int] = {}
         self._pending_close_ids: set[str] = set()
         # 编辑已打开连接后，关闭完成时自动重新打开工作区以套用新配置
@@ -809,6 +812,7 @@ class DataCenterPanel(QWidget):
         self.tree.directory_node_structure_requested.connect(self._on_tree_node_structure)
         self.tree.directory_node_select_sql_requested.connect(self._on_tree_node_select_sql)
         self.tree.directory_node_export_requested.connect(self._on_tree_node_export)
+        self.tree.directory_node_refresh_requested.connect(self._on_tree_node_refresh)
         catalog_layout.addWidget(self.tree, 1)
         directory_actions = QFrame(self.catalog_pane)
         directory_action_row = WrapLayout(directory_actions, spacing=6)
@@ -908,17 +912,17 @@ class DataCenterPanel(QWidget):
         steps = [
             (
                 self.new_btn,
-                "新建数据库连接" if zh else "Create a database connection",
-                "点击这里新增 Oracle / MySQL / OceanBase / 达梦 / Redis / MongoDB 连接配置。"
+                "新建 OceanBase 连接" if zh else "Create an OceanBase connection",
+                "点击这里新增 OceanBase（Oracle / MySQL 模式）连接，支持粘贴 JDBC 连接串一键解析。"
                 if zh else
-                "Add Oracle, MySQL, OceanBase, Dameng, Redis, or MongoDB connection profiles here.",
+                "Add OceanBase (Oracle / MySQL mode) connection profiles here, including JDBC URL import.",
             ),
             (
                 self.catalog_pane,
-                "目录检索与分组管理" if zh else "Browse & search catalog",
-                "左侧可按关键词筛选或分组管理所有连接；双击任意连接即可在右侧打开专属标签页。"
+                "右键连接与对象浏览" if zh else "Connect & browse objects",
+                "右键任意 OceanBase 连接选择「连接数据库」，自动扫描空间与表/视图/存储过程等对象；双击连接可打开专属工作区。"
                 if zh else
-                "Filter and organize connections on the left; double-click any item to open a dedicated tab.",
+                "Right-click any OceanBase connection to connect and scan schemas/tables; double-click to open a workspace tab.",
             ),
             (
                 self.workspace_tabs,
@@ -956,6 +960,12 @@ class DataCenterPanel(QWidget):
             return fixed_panel_type(language, connection_id=connection_id)
         raise ValueError(f"Unsupported database engine: {dialect or 'unknown'}")
 
+    def _visible_summaries(self) -> tuple:
+        return tuple(
+            item for item in self.catalog.summaries
+            if "oceanbase" in str(item.dialect or "").casefold()
+        )
+
     def refresh_catalog(self, *_args) -> None:
         selected = self.tree.selected_connection_id() if hasattr(self, "tree") else ""
         self.catalog.refresh()
@@ -964,7 +974,7 @@ class DataCenterPanel(QWidget):
         self._show_catalog_diagnostics()
         if selected and not self.tree.select_connection(selected):
             self._on_connection_selected("")
-        elif not selected and self.catalog.summaries:
+        elif not selected and self._visible_summaries():
             self._on_connection_selected("")
         self._sync_actions()
 
@@ -974,6 +984,7 @@ class DataCenterPanel(QWidget):
             ambiguous_ids=self.catalog.ambiguous_ids,
             record_errors=self.catalog.record_errors,
             open_connection_ids=set(self._workspaces),
+            connected_connection_ids=set(self._connected_tree_ids),
         )
 
     def _retire_missing_tree_owners(self) -> None:
@@ -1023,6 +1034,60 @@ class DataCenterPanel(QWidget):
         self._tree_owners[wanted] = owner
         return owner
 
+    def _is_connection_connected(self, connection_id: str) -> bool:
+        wanted = str(connection_id or "")
+        if not wanted:
+            return False
+        owner = self._tree_owners.get(wanted)
+        return (
+            wanted in self._connected_tree_ids
+            and owner is not None
+            and not owner.is_closing
+            and owner.target is not None
+        )
+
+    def connect_connection(self, connection_id: str, *, refresh: bool = False) -> None:
+        """连接数据库并自动扫描空间/库与表结构，展开树节点展示。"""
+        wanted = str(connection_id or "")
+        if not wanted or self._manual_shutdown_gated or self._tree_shutdown_started:
+            return
+        summary = self.catalog.get_summary(wanted)
+        if summary is None or wanted in set(self.catalog.ambiguous_ids):
+            return
+        self.tree.select_connection(wanted)
+        owner = self._tree_owner(wanted, create=True)
+        if owner is None or owner.is_closing or owner.capture_pending:
+            return
+        self._auto_expand_after_connect.add(wanted)
+        self.tree.expand_connection(wanted, trigger_load=False)
+        if refresh or owner.target is None:
+            self._start_tree_capture(wanted, owner, refresh=bool(refresh and owner.target is not None))
+            return
+        root = owner.root_node
+        if root is not None:
+            connection_item = self.tree.connection_source_item(wanted)
+            if connection_item is not None and not bool(connection_item.data(TREE_LOADED_ROLE)):
+                self.tree.set_directory_loading(wanted, owner.target, root, owner.generation, True)
+                owner.load_children(owner.target, root, generation=owner.generation)
+            else:
+                self._connected_tree_ids.add(wanted)
+                self.tree.set_connection_connected(wanted, True)
+                self.tree.expand_connection(wanted, trigger_load=False)
+
+    def _disconnect_tree_connection(self, connection_id: str) -> None:
+        wanted = str(connection_id or "")
+        if not wanted:
+            return
+        self._connected_tree_ids.discard(wanted)
+        self._auto_expand_after_connect.discard(wanted)
+        self._auto_scan_schema_refs.pop(wanted, None)
+        self.tree.set_connection_connected(wanted, False)
+        if wanted in self._tree_owners:
+            self._begin_tree_owner_close(wanted)
+            self._schedule_tree_owner_poll(wanted)
+        else:
+            self.tree.clear_directory(wanted)
+
     def _on_tree_connection_expanded(self, connection_id: str) -> None:
         if self._manual_shutdown_gated or self._tree_shutdown_started:
             return
@@ -1033,12 +1098,14 @@ class DataCenterPanel(QWidget):
         if owner is None or owner.is_closing or owner.capture_pending:
             return
         if owner.target is None:
+            self._auto_expand_after_connect.add(connection_id)
             self._start_tree_capture(connection_id, owner)
             return
         root = owner.root_node
         if root is not None:
             connection_item = self.tree.connection_source_item(connection_id)
             if connection_item is not None and not bool(connection_item.data(TREE_LOADED_ROLE)):
+                self._auto_expand_after_connect.add(connection_id)
                 self.tree.set_directory_loading(connection_id, owner.target, root, owner.generation, True)
                 owner.load_children(owner.target, root, generation=owner.generation)
 
@@ -1083,7 +1150,7 @@ class DataCenterPanel(QWidget):
         self._tree_capture_refresh[connection_id] = bool(refresh)
         self.tree.set_connection_status(
             connection_id,
-            "正在读取连接快照…" if self.language == "zh" else "Reading connection snapshot…",
+            "正在连接数据库并扫描空间与对象…" if self.language == "zh" else "Connecting & scanning schemas…",
             state="loading",
         )
         if refresh and owner.target is not None:
@@ -1149,6 +1216,32 @@ class DataCenterPanel(QWidget):
             self.loading.start_busy("正在读取数据库目录…" if self.language == "zh" else "Loading database catalog…")
         owner.load_children(target, root, refresh=refresh, generation=generation)
 
+    def _pick_default_schema_node(self, connection_id: str, nodes: tuple) -> TreeNode | None:
+        """优先匹配连接配置的默认 Schema/库名，再匹配用户名，最后在单空间时自动选中。"""
+        candidates = [node for node in nodes if getattr(node, "kind", "") in {"schema", "database"}]
+        if not candidates:
+            return None
+        profile = self.catalog.get_profile(connection_id) or {}
+        summary = self.catalog.get_summary(connection_id)
+        preferred: list[str] = []
+        raw_db = str(profile.get("database") or getattr(summary, "database", "") or "").strip()
+        if raw_db:
+            preferred.append(raw_db)
+        raw_user = str(profile.get("username") or "").strip()
+        if raw_user:
+            # OceanBase 用户名常为 user@tenant#cluster，取 @ 前部分匹配默认 Schema
+            base_user = raw_user.split("@", 1)[0].strip()
+            if base_user:
+                preferred.append(base_user)
+        by_folded = {str(getattr(node, "name", "") or "").casefold(): node for node in candidates}
+        for name in preferred:
+            matched = by_folded.get(name.casefold())
+            if matched is not None:
+                return matched
+        if len(candidates) == 1:
+            return candidates[0]
+        return None
+
     def _on_tree_page_ready(self, connection_id: str, page, request_cursor: str | None, _generation: int) -> None:
         if hasattr(self, "loading") and self.loading is not None:
             self.loading.finish("目录已加载" if self.language == "zh" else "Catalog loaded")
@@ -1158,6 +1251,36 @@ class DataCenterPanel(QWidget):
         catalog = self._completion_catalogs.get(connection_id)
         if owner is None or owner.is_closing or catalog is None:
             return
+        # 1) 根空间列表加载完成：标记连接已就绪（绿色状态点）并自动展开，同时自动展开默认空间
+        if owner.root_node is not None and page.parent_ref == owner.root_node.node_ref and not request_cursor:
+            self._connected_tree_ids.add(connection_id)
+            self.tree.set_connection_connected(connection_id, True)
+            self.tree.expand_connection(connection_id, trigger_load=False)
+            self._sync_actions()
+            if connection_id in self._auto_expand_after_connect:
+                self._auto_expand_after_connect.discard(connection_id)
+                default_schema = self._pick_default_schema_node(connection_id, page.nodes)
+                if default_schema is not None:
+                    self._auto_scan_schema_refs.setdefault(connection_id, set()).add(default_schema.node_ref)
+                    self.tree.expand_node_by_ref(connection_id, default_schema.node_ref, trigger_load=True)
+        # 2) 默认空间展开后分类文件夹（表/视图/物化视图/存储过程/函数/序列/包）到达：自动扫描「表」
+        pending_schemas = self._auto_scan_schema_refs.get(connection_id)
+        if pending_schemas and page.parent_ref in pending_schemas and not request_cursor:
+            pending_schemas.discard(page.parent_ref)
+            if not pending_schemas:
+                self._auto_scan_schema_refs.pop(connection_id, None)
+            self.tree.expand_node_by_ref(connection_id, page.parent_ref, trigger_load=False)
+            table_category = next(
+                (
+                    node for node in page.nodes
+                    if getattr(node, "kind", "") == "category"
+                    and str(getattr(node, "name", "") or "").strip().casefold() == "table"
+                ),
+                None,
+            )
+            if table_category is not None:
+                self.tree.set_directory_loading(connection_id, page.target, table_category, page.generation, True)
+                owner.load_children(page.target, table_category, generation=page.generation)
         if getattr(page.target, "provider", "") == "mongodb":
             workspace = self._workspaces.get(connection_id)
             host = getattr(workspace, "host", None)
@@ -1250,8 +1373,15 @@ class DataCenterPanel(QWidget):
         parent_ref = str(getattr(failure, "parent_ref", "") or "")
         message = self._tree_failure_text(failure)
         self.tree.set_directory_status(connection_id, target, parent_ref, message)
-        if not parent_ref:
+        root_ref = str(getattr(getattr(owner, "root_node", None), "node_ref", "") or "")
+        if not parent_ref or (root_ref and parent_ref == root_ref):
             self._tree_capture_refresh.pop(connection_id, None)
+            self._auto_expand_after_connect.discard(connection_id)
+            self._auto_scan_schema_refs.pop(connection_id, None)
+            self._connected_tree_ids.discard(connection_id)
+            self.tree.set_connection_connected(connection_id, False)
+            self.tree.expand_connection(connection_id, trigger_load=False)
+            self._sync_actions()
 
     def _on_tree_node_structure(
         self, connection_id: str, target, node: TreeNode, generation: int
@@ -1303,7 +1433,7 @@ class DataCenterPanel(QWidget):
         owner = self._tree_owners.get(connection_id)
         if owner is None or owner.is_closing or target != owner.target:
             return
-        if node.kind not in {"table", "view"}:
+        if node.kind not in {"table", "view", "materialized_view"}:
             return
         workspace = self._open_connection(connection_id)
         if workspace is None:
@@ -1384,6 +1514,17 @@ class DataCenterPanel(QWidget):
             self.loading.start_busy("正在展开数据库目录…" if self.language == "zh" else "Expanding catalog…")
         owner.load_children(target, node, generation=generation)
 
+    def _on_tree_node_refresh(self, connection_id: str, target, node: TreeNode, generation: int) -> None:
+        owner = self._tree_owners.get(connection_id)
+        if owner is None or owner.is_closing or self._tree_shutdown_started or self._manual_shutdown_gated:
+            return
+        if target != owner.target:
+            return
+        self.tree.set_directory_loading(connection_id, target, node, generation, True)
+        if hasattr(self, "loading") and self.loading is not None:
+            self.loading.start_busy("正在刷新数据库对象…" if self.language == "zh" else "Refreshing objects…")
+        owner.load_children(target, node, refresh=True, generation=generation)
+
     def _on_tree_more_requested(
         self, connection_id: str, target, parent: TreeNode, cursor: str, generation: int
     ) -> None:
@@ -1442,6 +1583,9 @@ class DataCenterPanel(QWidget):
                 )
             else:
                 self.tree.set_directory_status(connection_id, target, node.node_ref, "")
+            return
+        if node.kind == "materialized_view":
+            self._on_tree_node_select_sql(connection_id, target, node, generation)
             return
         if node.kind != "redis_key":
             self.tree.set_directory_status(
@@ -1519,6 +1663,9 @@ class DataCenterPanel(QWidget):
         owner = self._tree_owners.get(connection_id)
         self._tree_owner_close_futures.pop(connection_id, None)
         getattr(self, "_tree_owner_poll_scheduled", set()).discard(connection_id)
+        self._connected_tree_ids.discard(connection_id)
+        self._auto_expand_after_connect.discard(connection_id)
+        self._auto_scan_schema_refs.pop(connection_id, None)
         if owner is None:
             return
         self._tree_owners.pop(connection_id, None)
@@ -1594,22 +1741,22 @@ class DataCenterPanel(QWidget):
     def _show_connection_summary(self, connection_id: str) -> None:
         summary = self.catalog.get_summary(connection_id) if connection_id else None
         if summary is None:
-            count = len(self.catalog.summaries)
+            count = len(self._visible_summaries())
             self.summary_title.setText(
-                "选择连接以查看摘要" if self.language == "zh" and count else
-                "尚未配置连接" if self.language == "zh" else
-                "Select a connection for its summary" if count else "No connections configured"
+                "选择 OceanBase 连接以查看摘要" if self.language == "zh" and count else
+                "尚未配置 OceanBase 连接" if self.language == "zh" else
+                "Select an OceanBase connection for its summary" if count else "No OceanBase connections configured"
             )
             self.summary_text.setText(
-                "单击树节点查看摘要；双击或选择连接后使用“打开工作区”。打开只创建绑定工作区，不会自动连接数据库。"
+                "右键连接选择「连接数据库」可自动扫描空间、表、视图、存储过程等并在左侧树展开；双击连接或选择“打开工作区”进入 SQL 查询。"
                 if self.language == "zh" else
-                "Select a tree item for its summary. Double-click or use Open workspace to create a fixed-target workspace; this does not connect automatically."
+                "Right-click a connection and choose Connect to scan schemas and objects in the tree; double-click to open its SQL workspace."
             )
             self.summary_hint.setText(
-                "连接记录尚未配置。使用“新建连接”添加记录。" if self.language == "zh" and not count else
+                "尚未配置 OceanBase 连接。点击“新建连接”添加（支持粘贴 jdbc:oceanbase:// 一键解析）。" if self.language == "zh" and not count else
                 "内部连接标签会按连接 ID 固定目标；切换标签不会重定向或结束任务。"
                 if self.language == "zh" else
-                "No connection records yet. Use New connection to add one." if not count else
+                "No OceanBase connection records yet. Use New connection to add one." if not count else
                 "Each internal workspace is fixed to its connection ID. Switching tabs does not retarget or stop its tasks."
             )
             self.summary_create_btn.setVisible(count == 0)
@@ -1713,13 +1860,28 @@ class DataCenterPanel(QWidget):
                     self._close_workspace_tab(index)
 
     def _connection_context_menu(self, connection_id: str, global_pos) -> None:
-        """目录树 / 工作区页签的右键菜单：打开、编辑、收藏、删除。"""
+        """目录树 / 工作区页签的右键菜单：连接数据库、刷新/断开、打开工作区、编辑、收藏、删除。"""
         if not connection_id or self._manual_shutdown_gated:
             return
         zh = self.language == "zh"
         summary = self.catalog.get_summary(connection_id)
         is_open = connection_id in self._workspaces
+        is_connected = self._is_connection_connected(connection_id)
+        owner = self._tree_owners.get(connection_id)
+        is_busy = bool(owner is not None and (owner.capture_pending or owner.is_closing))
         menu = QMenu(self)
+        if not is_connected:
+            connect_action = menu.addAction("连接数据库" if zh else "Connect database")
+            connect_action.setEnabled(not is_busy)
+            connect_action.triggered.connect(lambda: self.connect_connection(connection_id))
+        else:
+            refresh_action = menu.addAction("刷新空间与对象" if zh else "Refresh schemas & objects")
+            refresh_action.setEnabled(not is_busy)
+            refresh_action.triggered.connect(lambda: self.connect_connection(connection_id, refresh=True))
+            disconnect_action = menu.addAction("断开连接" if zh else "Disconnect")
+            disconnect_action.setEnabled(not is_busy)
+            disconnect_action.triggered.connect(lambda: self._disconnect_tree_connection(connection_id))
+        menu.addSeparator()
         open_action = menu.addAction(("切换到工作区" if is_open else "打开工作区") if zh else ("Go to workspace" if is_open else "Open workspace"))
         open_action.triggered.connect(lambda: self._open_connection(connection_id))
         if is_open:
@@ -2725,7 +2887,7 @@ class DataCenterPanel(QWidget):
             corner.adjustSize()
             corner.show()
             self.workspace_tabs.updateGeometry()
-        self.summary_create_btn.setVisible(not selected and not self.catalog.summaries)
+        self.summary_create_btn.setVisible(not selected and not self._visible_summaries())
         self.summary_create_btn.setEnabled(allowed)
 
     def manual_shutdown_snapshot(self):

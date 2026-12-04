@@ -1808,7 +1808,7 @@ class RequirementPanel(QWidget):
             (self.add_btn, '新增或导入需求', '点击「新建需求」手工登记；点旁边「更多 ▾」可批量从 SVN 路径或本地目录导入。'),
             (self.search_edit, '中文与拼音秒搜', '输入中文按原文精准匹配，输入字母或首字母走拼音检索，右侧可按月份、系统和类型组合筛选。'),
             (self.stage_bar, '点击节点推进阶段', '选中左侧需求后，直接点击进度条节点即可推进阶段；下方集中查看文件库、测试点与关联 SQL。'),
-            (self.daily_btn, '一键写日报与提签', '点击「写日报」把当前进展自动带入日报；完成后在顶栏「更多 ▾」里可一键提签。'),
+            (self.daily_btn, '一键写日报与提签', '点击「写日报」把当前进展自动带入日报；完成后可在列表右键单条提签，或在顶栏「更多 ▾」里批量提签。'),
         ]
         start_guided_tour(self, steps, module_title='需求管理', language='zh')
 
@@ -1855,6 +1855,9 @@ class RequirementPanel(QWidget):
         self.search_edit.textChanged.connect(lambda *_: self._req_search_timer.start())
         toolbar_layout.addWidget(self.search_edit, 1)
 
+        self.year_filter = QComboBox(); self.year_filter.setObjectName('req-year-filter')
+        self.year_filter.setToolTip('按上线年份筛选')
+        self.year_filter.currentIndexChanged.connect(self._on_filter_changed)
         self.month_filter = QComboBox(); self.month_filter.setObjectName('req-month-filter')
         self.month_filter.setToolTip('按上线月份筛选')
         self.month_filter.currentIndexChanged.connect(self._on_filter_changed)
@@ -1863,10 +1866,11 @@ class RequirementPanel(QWidget):
         # 精确状态筛选只作为定位/兼容状态保留；可见入口是下方状态统计
         self.status_filter = QComboBox(self); self.status_filter.addItems(('全部状态',) + configured_statuses()); self.status_filter.currentIndexChanged.connect(self._on_filter_changed)
         self.status_filter.hide()
-        size_combo(self.month_filter, 'sm'); size_combo(self.system_filter, 'md'); size_combo(self.kind_filter, 'sm'); size_combo(self.status_filter, 'sm')
-        # 筛选只占必要宽度，并留足文本空间避免「全部月份 / 全部系统 / 全部类型」被裁切
-        for combo, width in ((self.month_filter, 152), (self.system_filter, 156), (self.kind_filter, 120)):
+        size_combo(self.year_filter, 'sm'); size_combo(self.month_filter, 'sm'); size_combo(self.system_filter, 'md'); size_combo(self.kind_filter, 'sm'); size_combo(self.status_filter, 'sm')
+        # 筛选只占必要宽度，并留足文本空间避免「全部年份 / 全部月份 / 全部系统 / 全部类型」被裁切
+        for combo, width in ((self.year_filter, 112), (self.month_filter, 112), (self.system_filter, 156), (self.kind_filter, 120)):
             size_pick_combo(combo, width)
+        toolbar_layout.addWidget(self.year_filter, 0, Qt.AlignmentFlag.AlignVCenter)
         toolbar_layout.addWidget(self.month_filter, 0, Qt.AlignmentFlag.AlignVCenter)
         toolbar_layout.addWidget(self.system_filter, 0, Qt.AlignmentFlag.AlignVCenter)
         toolbar_layout.addWidget(self.kind_filter, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -1878,10 +1882,10 @@ class RequirementPanel(QWidget):
         self.add_btn.setObjectName('primary-btn')
         self.add_btn.clicked.connect(self._add_requirement)
         self.toolbar_more_btn = QPushButton('更多', toolbar_card)
-        self.toolbar_more_btn.setToolTip('拉取最新、一键提签、导入需求、登记缺陷与配置项')
+        self.toolbar_more_btn.setToolTip('拉取最新、批量提签、导入需求、登记缺陷与配置项')
         self.toolbar_more_menu = QMenu(self.toolbar_more_btn)
         self._action_update_all = self.toolbar_more_menu.addAction('拉取最新（全部 SVN update）', self._update_all)
-        self._action_ticket = self.toolbar_more_menu.addAction('一键提签…', self._open_ticket_submit)
+        self._action_ticket = self.toolbar_more_menu.addAction('批量提签…', self._open_ticket_submit)
         self.toolbar_more_menu.addSeparator()
         self._action_bug = self.toolbar_more_menu.addAction('登记缺陷（粘贴 BUG）', self._paste_bug)
         self._action_checkout = self.toolbar_more_menu.addAction('通过 SVN 路径导入…', self._checkout_svn)
@@ -1893,7 +1897,7 @@ class RequirementPanel(QWidget):
         self.toolbar_more_menu.addAction('任务进度节点配置…', self._open_workflow_config)
         self.toolbar_more_menu.aboutToShow.connect(self._sync_toolbar_more_menu)
         self.toolbar_more_btn.setMenu(self.toolbar_more_menu)
-        self.ticket_btn = QPushButton('一键提签', toolbar_card)
+        self.ticket_btn = QPushButton('批量提签', toolbar_card)
         self.ticket_btn.setToolTip('把选中的需求写进环境签文档，并提交到签库 SVN')
         self.ticket_btn.clicked.connect(self._open_ticket_submit)
         for button in (self.update_all_btn, self.ticket_btn, self.add_btn, self.toolbar_more_btn):
@@ -1915,7 +1919,7 @@ class RequirementPanel(QWidget):
         except Exception:
             pass
         root.addWidget(toolbar_card)
-        self._req_toolbar_fields = (self.search_edit, self.month_filter, self.system_filter, self.kind_filter)
+        self._req_toolbar_fields = (self.search_edit, self.year_filter, self.month_filter, self.system_filter, self.kind_filter)
         self.loading = AuroraProgress(self)
 
         # 进度统计：既是概览，也是状态筛选入口
@@ -2518,6 +2522,7 @@ class RequirementPanel(QWidget):
     def _save_view_prefs(self):
         update_last_choices(requirement_view={
             'group': self._group_mode,
+            'year': self.year_filter.currentData() if hasattr(self, 'year_filter') else '',
             'month': self.month_filter.currentData() or '',
         })
 
@@ -2564,23 +2569,71 @@ class RequirementPanel(QWidget):
         self.group_status_btn.setChecked(self._group_mode == 'status')
         self.group_month_btn.setChecked(self._group_mode == 'month')
 
+    def _sync_month_filter_enabled(self):
+        if not hasattr(self, 'year_filter') or not hasattr(self, 'month_filter'):
+            return
+        is_unscheduled = (self.year_filter.currentData() or '') == '__none__'
+        if is_unscheduled and self.month_filter.currentIndex() != 0:
+            was = self.month_filter.signalsBlocked()
+            self.month_filter.blockSignals(True)
+            try:
+                self.month_filter.setCurrentIndex(0)
+            finally:
+                self.month_filter.blockSignals(was)
+        self.month_filter.setEnabled(not is_unscheduled)
+
     def _fill_month_filter(self):
-        current = self.month_filter.currentData() if self.month_filter.count() else None
-        if current is None:
-            current = (load_last_choices().get('requirement_view') or {}).get('month') or ''
-        months = sorted({str(item.get('online_month') or '').strip() for item in self._requirements} - {''}, reverse=True)
+        prefs = load_last_choices().get('requirement_view') or {}
+        cur_year = self.year_filter.currentData() if self.year_filter.count() else None
+        cur_month = self.month_filter.currentData() if self.month_filter.count() else None
+        if cur_year is None and cur_month is None:
+            raw_year = prefs.get('year')
+            raw_month = str(prefs.get('month') or '').strip()
+            if raw_year is not None:
+                cur_year = str(raw_year or '').strip()
+                cur_month = raw_month if len(raw_month) == 2 and raw_month.isdigit() else ''
+            elif raw_month == '__none__':
+                cur_year = '__none__'
+                cur_month = ''
+            elif '-' in raw_month:
+                parts = raw_month.split('-', 1)
+                cur_year = parts[0].strip()
+                cur_month = parts[1].strip() if len(parts[1].strip()) == 2 else ''
+            else:
+                cur_year = ''
+                cur_month = ''
+        years = sorted(
+            {
+                str(item.get('online_month') or '').strip().split('-', 1)[0]
+                for item in self._requirements
+                if '-' in str(item.get('online_month') or '').strip()
+            } - {''},
+            reverse=True,
+        )
+        has_unscheduled = any(not str(item.get('online_month') or '').strip() for item in self._requirements)
+
+        self.year_filter.blockSignals(True)
         self.month_filter.blockSignals(True)
         try:
+            self.year_filter.clear()
+            self.year_filter.addItem('全部年份', '')
+            for year in years:
+                self.year_filter.addItem(f'{year}年', year)
+            if has_unscheduled:
+                self.year_filter.addItem('未分月', '__none__')
+            y_idx = self.year_filter.findData(cur_year or '')
+            self.year_filter.setCurrentIndex(y_idx if y_idx >= 0 else 0)
+
             self.month_filter.clear()
             self.month_filter.addItem('全部月份', '')
-            for month in months:
-                self.month_filter.addItem(format_online_month_label(month), month)
-            if any(not str(item.get('online_month') or '').strip() for item in self._requirements):
-                self.month_filter.addItem('未分月', '__none__')
-            index = self.month_filter.findData(current)
-            self.month_filter.setCurrentIndex(index if index >= 0 else 0)
+            for mm in range(1, 13):
+                self.month_filter.addItem(f'{mm}月', f'{mm:02d}')
+            m_idx = self.month_filter.findData(cur_month or '')
+            self.month_filter.setCurrentIndex(m_idx if m_idx >= 0 else 0)
         finally:
+            self.year_filter.blockSignals(False)
             self.month_filter.blockSignals(False)
+        self._sync_month_filter_enabled()
 
     def _on_status_chip_clicked(self, group_key):
         self._status_group_filter = '' if group_key == self._status_group_filter else group_key
@@ -2815,6 +2868,7 @@ class RequirementPanel(QWidget):
                 self.kind_filter.blockSignals(False)
 
     def _on_filter_changed(self):
+        self._sync_month_filter_enabled()
         update_last_choices(requirement_filters={
             'system': self.system_filter.currentData() or '',
             'kind': self.kind_filter.currentText(),
@@ -2868,7 +2922,7 @@ class RequirementPanel(QWidget):
         if hasattr(self, '_req_search_timer') and self._req_search_timer.isActive():
             self._req_search_timer.stop()
 
-        for attr in ('system_filter', 'kind_filter', 'status_filter', 'month_filter'):
+        for attr in ('system_filter', 'kind_filter', 'status_filter', 'year_filter', 'month_filter'):
             combo = getattr(self, attr, None)
             if combo is not None:
                 was = combo.signalsBlocked() if hasattr(combo, 'signalsBlocked') else False
@@ -2878,6 +2932,7 @@ class RequirementPanel(QWidget):
                         combo.setCurrentIndex(0)
                 finally:
                     combo.blockSignals(was)
+        self._sync_month_filter_enabled()
         self._status_group_filter = ''
 
     def focus_requirement(self, requirement_or_id):
@@ -3076,6 +3131,7 @@ class RequirementPanel(QWidget):
         query = self.search_edit.text().strip()
         current_id = self._current.get('id') if self._current else None
         status = self.status_filter.currentText(); kind = self.kind_filter.currentText(); system = self.system_filter.currentData()
+        year_filter = self.year_filter.currentData() if hasattr(self, 'year_filter') else ''
         month_filter = self.month_filter.currentData() if hasattr(self, 'month_filter') else ''
         # 完整重建树前记录用户当前浏览上下文。搜索有独立快照，以便清空搜索后恢复搜索前状态。
         refresh_expand_snapshot = self._capture_tree_expand_state()
@@ -3095,8 +3151,15 @@ class RequirementPanel(QWidget):
             if status != '全部状态' and requirement.get('status', '待分析') != status: continue
             if system and not requirement_matches_system(requirement, system): continue
             item_month = str(requirement.get('online_month') or '').strip()
-            if month_filter == '__none__' and item_month: continue
-            if month_filter and month_filter != '__none__' and item_month != month_filter: continue
+            item_year, item_mm = item_month.split('-', 1) if '-' in item_month else (item_month[:4], '')
+            if year_filter == '__none__':
+                if item_month:
+                    continue
+            else:
+                if year_filter and item_year != year_filter:
+                    continue
+                if month_filter and item_mm != month_filter:
+                    continue
             scoped.append(requirement)
         self._rebuild_status_strip(scoped)
         group_filter = getattr(self, '_status_group_filter', '')
@@ -3315,12 +3378,13 @@ class RequirementPanel(QWidget):
         width = widest + self.requirement_list.indentation() * 2 + 28
         self.requirement_list.setColumnWidth(0, max(96, min(width, 200)))
 
-    def _open_ticket_submit(self):
+    def _open_ticket_submit(self, _checked=False, *, target_requirements=None):
         from tools.requirements import requirement_identity
         from panels.ticket_submit_dialog import open_ticket_submit_dialog
+        targets = list(target_requirements) if target_requirements is not None else self._selected_requirements()
         selected_ids = [
             requirement_identity(item)
-            for item in self._selected_requirements()
+            for item in targets
             if requirement_identity(item)
         ]
         open_ticket_submit_dialog(self._requirements, selected_ids=selected_ids, parent=self)
@@ -3356,7 +3420,7 @@ class RequirementPanel(QWidget):
         self.batch_delete_btn.setEnabled(count > 0)
         self.batch_delete_btn.setText('删除' if count <= 1 else f'删除({count})')
         if hasattr(self, 'selection_bar'):
-            self.selection_label.setText(f'已选 {count} 项 · 可一键提签或批量删除')
+            self.selection_label.setText(f'已选 {count} 项 · 可批量提签或批量删除')
             self.selection_bar.setVisible(count > 1)
 
     def _show_requirement_menu(self, point):
@@ -3379,6 +3443,17 @@ class RequirementPanel(QWidget):
         from tools.list_pin import is_pinned, pin_action_label
         pin_action = menu.addAction(pin_action_label(is_pinned(requirement), self.language if hasattr(self, 'language') else 'zh'))
         pin_action.triggered.connect(lambda _=False, req=requirement: self._toggle_requirement_pin(req))
+        selected_reqs = self._selected_requirements()
+        ticket_targets = list(selected_reqs) if selected_reqs else [requirement]
+        ticket_label = (
+            f'批量提签选中的 {len(ticket_targets)} 项…'
+            if len(ticket_targets) > 1
+            else '提签…'
+        )
+        ticket_action = menu.addAction(ticket_label)
+        ticket_action.triggered.connect(
+            lambda _=False, reqs=ticket_targets: self._open_ticket_submit(target_requirements=reqs)
+        )
         flags = active_flags(requirement)
         if flags:
             status_menu = menu.addMenu('完成标记')
@@ -3631,14 +3706,27 @@ class RequirementPanel(QWidget):
                 return
 
     def _rename_requirement_title(self):
-        if not self._current:
+        if not isinstance(self._current, dict):
             return
         title, accepted = QInputDialog.getText(self, '修改需求标题', '标题：', text=self._current.get('title', ''))
-        if not accepted or not title.strip():
+        new_title = title.strip()
+        if not accepted or not new_title:
             return
-        self._current['title'] = title.strip()
-        self._current['updated_at'] = datetime.datetime.now().isoformat(timespec='seconds')
-        save_requirements(self._requirements); self._refresh()
+        req_id = self._current.get('id')
+        candidate = copy.deepcopy(self._requirements)
+        target = next(
+            (item for item in candidate if isinstance(item, dict) and req_id and item.get('id') == req_id),
+            None,
+        )
+        if target is None:
+            return
+        target['title'] = new_title
+        target['updated_at'] = datetime.datetime.now().isoformat(timespec='seconds')
+        if not self._save_requirements_candidate(candidate, error_message='无法保存需求标题'):
+            return
+        self._current = target
+        self._refresh(preserve_view=True)
+        self.requirements_changed.emit()
 
     def _move_requirements(self, requirement_ids, month):
         from tools.requirements import update_release_date_month
@@ -3763,6 +3851,11 @@ class RequirementPanel(QWidget):
             incoming = None
         next_req_id = str(incoming.get('id') or '') if isinstance(incoming, dict) else ''
         self._flush_dirty_inline_description(next_req_id=next_req_id)
+        if next_req_id:
+            incoming = next(
+                (item for item in self._requirements if isinstance(item, dict) and str(item.get('id') or '') == next_req_id),
+                incoming,
+            )
         self._current = incoming
         has_current = bool(self._current)
         for widget in (self.edit_btn, self.daily_btn, self.status_combo, self.detail_more_btn):
@@ -4113,7 +4206,7 @@ class RequirementPanel(QWidget):
             self.svn_activity.setText('')
             self.svn_activity.hide()
         widgets = (
-            self.update_all_btn, self.toolbar_more_btn, self.add_btn, self.search_edit, self.month_filter,
+            self.update_all_btn, self.toolbar_more_btn, self.add_btn, self.search_edit, self.year_filter, self.month_filter,
             self.system_filter, self.kind_filter, self.status_filter, self.requirement_list,
             self.batch_delete_btn, self.ticket_btn, self.file_tree,
             self.open_folder_btn, self.refresh_svn_btn,
@@ -4132,6 +4225,7 @@ class RequirementPanel(QWidget):
                 action.setEnabled(not busy)
         if not busy:
             self._update_batch_delete_button()
+            self._sync_month_filter_enabled()
         if busy:
             token = self.loading.start_busy(message)
             self._task_token = token
@@ -5375,7 +5469,12 @@ class RequirementPanel(QWidget):
         if is_new:
             target.setdefault('created_at', now)
 
+        explicit_systems = list(values.get('systems') or []) if not is_new else None
         normalized = apply_auto_inference(normalize_requirement(target), systems=self._systems, only_empty=True)
+        # 编辑已有需求时尊重用户在弹窗中的系统选择，避免仅修改标题/编码后被关键词悄悄推断成其他系统导致提签列表过滤隐藏
+        if explicit_systems is not None and not explicit_systems:
+            normalized['systems'] = []
+            normalized['system'] = ''
         target.clear()
         target.update(normalized)
         candidate[index] = target
@@ -5384,6 +5483,7 @@ class RequirementPanel(QWidget):
             return None
 
         self._current = target
+        self._fill_month_filter()
         self._refresh(preserve_view=not is_new)
         self.requirement_saved.emit(target)
         self.svn_activity.setText(

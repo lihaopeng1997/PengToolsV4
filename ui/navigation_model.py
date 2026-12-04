@@ -143,7 +143,7 @@ def _build_items() -> dict[int, NavItem]:
         11: ('JSON / XML / SQL / 文本 / 图片与 PDF 转 Base64 离线工具', 'Offline JSON / XML / SQL / text / Image & PDF Base64'),
         12: ('多浏览器接口实时排查与本机请求测试', 'Multi-browser API capture and local request test'),
         13: ('SSH 多机并行日志关键字截取与本地导出', 'SSH multi-host log keyword extract and local export'),
-        14: ('数据中心：Oracle / MySQL / OceanBase / 达梦 / Redis / MongoDB', 'Data center for six database engines'),
+        14: ('数据中心：OceanBase 数据库工作台', 'Data Center: OceanBase database workbench'),
         15: ('模型：内网模型聊天与 Agent 工作台', 'AI: intranet model chat and agent workbench'),
         16: ('内网模型连续对话与配置验证', 'Intranet model chat and config verification'),
         17: ('Agent 工作台：绑定项目目录执行受控任务', 'Agent workbench: bind project dir and run tasks'),

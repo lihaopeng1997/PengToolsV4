@@ -49,7 +49,8 @@ from tools.agent_runtime import (
 )
 from tools.intranet_llm import list_enabled_items
 from tools.sql_guard import redact_error
-from ui.chat_kit import ChatView, ToolStepLine
+from ui.agent_host import GLOBAL_WORKSPACE_GATE, LosslessEventQueue
+from ui.chat_kit import ChatView, InlineApprovalCard, ToolStepLine, install_ime_enter_guard
 from ui.confirm_dialog import confirm_action, show_error, show_warning
 from ui.data_center.agent_panel import empty_answer_text
 from ui.design_system import apply_button
@@ -78,11 +79,14 @@ _CONTEXT_BUDGET_REASONS = {
     'context_anchors_too_large', 'estimator_inconsistent',
 }
 _CONFLICT_VIEWER_MAX_CHARS = 256 * 1024
-_ARTIFACT_TOOLS = frozenset({'write_file', 'edit_file', 'create_ppt'})
-_BLOCKED_DIRECT_OPEN_EXTS = frozenset({
-    '.exe', '.bat', '.cmd', '.com', '.msi', '.ps1', '.vbs', '.vbe',
-    '.js', '.jse', '.wsf', '.wsh', '.scr', '.lnk', '.reg', '.pif',
-    '.hta', '.dll', '.sys', '.jar',
+_ARTIFACT_TOOLS = frozenset({'write_file', 'edit_file', 'multi_edit', 'create_ppt'})
+# Strict safe extension allowlist for direct QDesktopServices.openUrl;
+# anything outside this list (executables, scripts, SVG/HTA/CHM, etc.) reveals folder instead.
+_SAFE_DIRECT_OPEN_EXTS = frozenset({
+    '.txt', '.md', '.markdown', '.json', '.csv', '.tsv', '.yaml', '.yml',
+    '.xml', '.log', '.sql', '.html', '.htm', '.pdf',
+    '.doc', '.docx', '.xls', '.xlsx', '.xlsm', '.ppt', '.pptx',
+    '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp',
 })
 _DESTRUCTIVE_CONFIRM_HINTS = ('删除', 'delete', 'remove', '清空', 'svn 提交', 'commit')
 
@@ -97,10 +101,12 @@ _STEP_LABELS = {
     'search_code': '搜索',
     'write_file': '写入',
     'edit_file': '修改',
+    'multi_edit': '批量修改',
     'delete_file': '删除',
     'create_ppt': '生成 PPT',
     'run_test': '运行测试',
     'run_svn': 'SVN',
+    'submit_plan': '提交计划',
 }
 
 
@@ -224,23 +230,20 @@ class _StepGroup(QFrame):
 
 
 class _WorkbenchBridge(QObject):
-    """把 worker 请求交给 GUI 线程；确认通过可取消 Event 返回，进度按批次读取。"""
+    """把 worker 请求交给 GUI 线程；统一基于 ApprovalFuture + 非阻塞内联审批卡片，进度无损队列分发。"""
 
     confirmRequested = pyqtSignal(object)
-    MAX_PROGRESS_EVENTS = 1024
-    MAX_PROGRESS_CHARS = 512 * 1024
+    dismissRequested = pyqtSignal(str, str)
 
     def __init__(self, owner: 'AgentWorkbenchPanel'):
         super().__init__(owner)
         self._owner = owner
         self._lock = threading.Lock()
         self._pending: dict[str, dict] = {}
-        self._active_request_id = ''
-        self._active_request = None
-        self._active_dialog_ref = None
-        self._progress = deque()
-        self._progress_chars = 0
+        self._active_cards: dict[str, InlineApprovalCard] = {}
+        self._progress_queue = LosslessEventQueue(max_delta_chars=512 * 1024)
         self.confirmRequested.connect(self._show_confirmation, Qt.ConnectionType.QueuedConnection)
+        self.dismissRequested.connect(self._on_dismiss_requested, Qt.ConnectionType.QueuedConnection)
 
     def confirm(self, task_id: str, title: str, content: str, cancellation) -> bool:
         accepted, _ = self._request_confirmation(task_id, title, content, cancellation)
@@ -249,183 +252,211 @@ class _WorkbenchBridge(QObject):
     def confirm_file(self, task_id: str, title: str, content: str, cancellation) -> tuple[bool, bool]:
         return self._request_confirmation(task_id, title, content, cancellation, file_scope=True)
 
-    def _request_confirmation(self, task_id, title, content, cancellation, *, file_scope=False):
-        """Worker side: wait without blocking the GUI event loop; cancellation always denies."""
-        request_id = uuid.uuid4().hex
-        request = {
+    def request_approval(self, task_id: str, request, *, cancellation):
+        """Unified ApprovalPolicy entry backed directly by ApprovalFuture + active deadline token."""
+        from tools.agent_core import ApprovalDecision, ApprovalFuture
+
+        if self._owner._closing or cancellation.is_cancelled():
+            return ApprovalDecision.cancel(cancellation.reason or 'cancelled')
+        future = ApprovalFuture(request)
+        request_id = str(request.request_id or uuid.uuid4().hex)
+        entry = {
             'id': request_id,
             'task_id': task_id,
-            'title': str(title or ''),
-            'content': str(content or ''),
+            'title': str(request.title or ''),
+            'content': str(request.summary or ''),
             'cancellation': cancellation,
-            'event': threading.Event(),
-            'accepted': False,
-            'file_scope': file_scope,
-            'allow_continued': False,
+            'future': future,
+            'file_scope': bool(request.allow_grant_target),
         }
         with self._lock:
             if self._owner._closing or cancellation.is_cancelled():
-                return False, False
-            self._pending[request_id] = request
-        self.confirmRequested.emit(request)
-        while not request['event'].wait(0.05):
-            if cancellation.is_cancelled() or self._owner._closing:
-                self.resolve(request_id, False)
-        accepted = bool(request['accepted'] and not cancellation.is_cancelled())
-        return accepted, bool(accepted and request['allow_continued'])
+                return ApprovalDecision.cancel(cancellation.reason or 'cancelled')
+            self._pending[request_id] = entry
+        self.confirmRequested.emit(entry)
+        decision = future.wait(cancellation=cancellation)
+        with self._lock:
+            self._pending.pop(request_id, None)
+        if decision.cancelled or cancellation.is_cancelled() or self._owner._closing:
+            zh = self._owner.language == 'zh'
+            reason_label = (
+                ('已超时' if zh else 'Timed out')
+                if 'timeout' in str(decision.note or cancellation.reason or '').lower()
+                else ('已取消' if zh else 'Cancelled')
+            )
+            try:
+                self.dismissRequested.emit(request_id, reason_label)
+            except RuntimeError:
+                pass
+            return ApprovalDecision.cancel(decision.note or cancellation.reason or 'cancelled')
+        return decision
+
+    def _request_confirmation(self, task_id, title, content, cancellation, *, file_scope=False):
+        from tools.agent_core import ApprovalRequest, RiskLevel
+
+        req = ApprovalRequest(
+            request_id=uuid.uuid4().hex,
+            run_id=str(task_id or ''),
+            kind='file_change' if file_scope else 'action',
+            title=str(title or ''),
+            summary=str(content or ''),
+            risk_level=RiskLevel.WRITE,
+            allow_grant_target=bool(file_scope),
+        )
+        decision = self.request_approval(task_id, req, cancellation=cancellation)
+        accepted = bool(decision.approved and not cancellation.is_cancelled())
+        return accepted, bool(accepted and decision.grant_target)
+
+    @pyqtSlot(str, str)
+    def _on_dismiss_requested(self, request_id: str, reason: str):
+        self._dismiss_card(request_id, reason)
 
     @pyqtSlot(object)
     def _show_confirmation(self, request: dict):
-        request_id = request.get('id')
+        request_id = str(request.get('id') or '')
+        future = request.get('future')
         if not self._owner._task_is_current(request.get('task_id')):
             self.resolve(request_id, False)
             return
-        self._active_request_id = request_id
-        self._active_request = request
-        if (request['event'].is_set() or request['cancellation'].is_cancelled()
+        if ((future is not None and future.done) or request['cancellation'].is_cancelled()
                 or self._owner._closing):
-            self._active_request = None
-            self._active_request_id = ''
             self.resolve(request_id, False)
             return
-        allow_continued = False
-        try:
-            from ui.confirm_dialog import confirm_action_scoped
-            # A timer runs inside the modal event loop and closes the dialog if
-            # stop/close invalidates the waiting request.
-            watcher = QTimer(self)
-            watcher.setInterval(40)
-            watcher.timeout.connect(lambda rid=request_id: self._cancel_dialog_if_needed(rid))
-            watcher.start()
-            self._close_cancelled_dialog(request_id)
-            zh = self._owner.language == 'zh'
-            title_text = str(request.get('title') or self._owner._title())
-            title_low = title_text.casefold()
-            is_destructive = any(hint in title_low for hint in _DESTRUCTIVE_CONFIRM_HINTS)
-            scope_text = ''
-            if request['file_scope']:
-                scope_text = '本次任务允许继续写入此文件' if zh else 'Allow this file for this task'
-            confirm_label = (
-                ('确认删除' if zh else 'Confirm delete')
-                if ('删除' in title_low or 'delete' in title_low)
-                else ('确认并应用' if zh else 'Confirm and apply')
-            )
-            accepted, allow_continued = confirm_action_scoped(
-                self._owner,
-                title_text,
-                request.get('content') or '',
-                confirm_text=confirm_label,
-                danger=is_destructive,
-                scope_text=scope_text,
-            )
-            accepted = bool(accepted and not request['cancellation'].is_cancelled()
-                            and self._owner._task_is_current(request.get('task_id')))
-        except Exception:
-            accepted = False
-        finally:
-            if 'watcher' in locals():
-                try:
-                    watcher.stop()
-                    watcher.deleteLater()
-                except RuntimeError:
-                    pass
-            self._active_dialog_ref = None
-            self._active_request = None
-            self._active_request_id = ''
-        self.resolve(request_id, accepted, request['file_scope'] and allow_continued)
+        zh = self._owner.language == 'zh'
+        title_text = str(request.get('title') or self._owner._title())
+        title_low = title_text.casefold()
+        is_destructive = any(hint in title_low for hint in _DESTRUCTIVE_CONFIRM_HINTS)
+        scope_text = (
+            ('本次任务允许继续写入此文件' if zh else 'Allow this file for this task')
+            if request['file_scope'] else ''
+        )
+        confirm_label = (
+            ('确认删除' if zh else 'Confirm delete')
+            if ('删除' in title_low or 'delete' in title_low)
+            else ('确认并应用' if zh else 'Confirm and apply')
+        )
+        card = InlineApprovalCard(
+            request_id=request_id,
+            title=title_text,
+            content=str(request.get('content') or ''),
+            confirm_text=confirm_label,
+            danger=is_destructive,
+            file_scope=bool(request['file_scope']),
+            scope_text=scope_text,
+            language=self._owner.language,
+        )
+        self._active_cards[request_id] = card
 
-    def _safe_reject_active_dialog(self):
-        ref = self._active_dialog_ref
-        dialog = ref() if ref is not None else None
-        if dialog is None:
+        def on_decided(accepted: bool, allow_continued: bool, rid: str = request_id, req: dict = request):
+            self._active_cards.pop(rid, None)
+            still_valid = bool(
+                accepted
+                and not req['cancellation'].is_cancelled()
+                and self._owner._task_is_current(req.get('task_id'))
+            )
+            self.resolve(rid, still_valid, bool(req['file_scope'] and allow_continued))
+
+        card.decided.connect(on_decided)
+        self._owner._insert_thread_widget(card)
+        self._owner._set_transient_status(
+            '等待您在对话区确认操作…' if zh else 'Waiting for your inline approval…'
+        )
+
+    def _dismiss_card(self, request_id: str, reason: str = ''):
+        card = self._active_cards.pop(request_id, None)
+        if card is None:
             return
         try:
-            if dialog.isVisible():
-                dialog.reject()
+            card.resolve_external(reason)
         except RuntimeError:
-            self._active_dialog_ref = None
-
-    def _close_cancelled_dialog(self, request_id: str):
-        request = self._active_request
-        if request is None or request.get('id') != request_id:
-            request = self._pending.get(request_id)
-        if request is None:
-            return
-        from PyQt6.QtWidgets import QApplication
-        dialog = QApplication.activeModalWidget()
-        if dialog is not None and dialog.parentWidget() is self._owner:
-            self._active_dialog_ref = weakref.ref(dialog)
-            if request['cancellation'].is_cancelled() or self._owner._closing:
-                self._safe_reject_active_dialog()
-
-    def _cancel_dialog_if_needed(self, request_id: str):
-        request = self._active_request
-        if request is None or request.get('id') != request_id:
-            request = self._pending.get(request_id)
-        if request is None:
-            return
-        from PyQt6.QtWidgets import QApplication
-        dialog = QApplication.activeModalWidget()
-        if dialog is not None and dialog.parentWidget() is self._owner:
-            self._active_dialog_ref = weakref.ref(dialog)
-        if request['cancellation'].is_cancelled() or self._owner._closing:
-            self._safe_reject_active_dialog()
+            pass
 
     def resolve(self, request_id: str, accepted: bool, allow_continued: bool = False):
         if not request_id:
             return
+        from tools.agent_core import ApprovalDecision
+
         with self._lock:
             request = self._pending.pop(request_id, None)
             if request is None:
                 return
-            request['accepted'] = bool(accepted)
-            request['allow_continued'] = bool(accepted and allow_continued)
-            request['event'].set()
+            future = request.get('future')
+        if future is not None:
+            if accepted:
+                decision = (
+                    ApprovalDecision.approve_for_target()
+                    if allow_continued
+                    else ApprovalDecision.approve_once()
+                )
+            else:
+                decision = ApprovalDecision.deny()
+            future.resolve(decision)
 
     def cancel_task(self, task_id: str):
         with self._lock:
-            request_ids = [
-                request_id for request_id, request in self._pending.items()
-                if request.get('task_id') == task_id
+            entries = [
+                (rid, req.get('future'))
+                for rid, req in list(self._pending.items())
+                if req.get('task_id') == task_id
             ]
-        if (self._active_request is not None
-                and self._active_request.get('task_id') == task_id):
-            active_id = str(self._active_request.get('id') or '')
-            if active_id and active_id not in request_ids:
-                request_ids.append(active_id)
-        for request_id in request_ids:
-            self.resolve(request_id, False)
-        if self._active_request_id in request_ids:
-            self._safe_reject_active_dialog()
+            for rid, _fut in entries:
+                self._pending.pop(rid, None)
+        reason = '已取消' if self._owner.language == 'zh' else 'Cancelled'
+        for rid, future in entries:
+            self._dismiss_card(rid, reason)
+            if future is not None:
+                future.cancel('cancelled')
 
     def cancel_all(self):
         with self._lock:
-            request_ids = list(self._pending)
-        if self._active_request is not None:
-            active_id = str(self._active_request.get('id') or '')
-            if active_id and active_id not in request_ids:
-                request_ids.append(active_id)
-        for request_id in request_ids:
-            self.resolve(request_id, False)
-        self._safe_reject_active_dialog()
+            entries = [(rid, req.get('future')) for rid, req in self._pending.items()]
+            self._pending.clear()
+        reason = '已取消' if self._owner.language == 'zh' else 'Cancelled'
+        for rid in list(self._active_cards):
+            self._dismiss_card(rid, reason)
+        for _rid, future in entries:
+            if future is not None:
+                future.cancel('cancelled')
 
     def progress(self, task_id: str, kind: str, content: str):
-        text = str(content or '')
-        event = (task_id, str(kind or ''), text)
-        with self._lock:
-            self._progress.append(event)
-            self._progress_chars += len(text)
-            while (len(self._progress) > self.MAX_PROGRESS_EVENTS
-                   or self._progress_chars > self.MAX_PROGRESS_CHARS):
-                _old_task, _old_kind, old_text = self._progress.popleft()
-                self._progress_chars -= len(old_text)
+        self._progress_queue.push(task_id, kind, content)
 
     def take_progress(self):
-        with self._lock:
-            events = list(self._progress)
-            self._progress.clear()
-            self._progress_chars = 0
-        return events
+        return self._progress_queue.drain()
+
+
+class _BridgeApprovalPolicy:
+    """Adapter binding ``_WorkbenchBridge`` to one task as a standard ``ApprovalPolicy``."""
+
+    def __init__(self, bridge: _WorkbenchBridge, task_id: str) -> None:
+        self._bridge = bridge
+        self._task_id = task_id
+
+    def request_approval(self, request, *, cancellation):
+        return self._bridge.request_approval(self._task_id, request, cancellation=cancellation)
+
+
+class _RollbackWorker(QThread):
+    """Run ShadowCheckpointManager.rollback_run off the GUI thread under workspace gate."""
+
+    completed = pyqtSignal(str, str, object)  # run_id, ws_dir, RollbackReport
+
+    def __init__(self, run_id: str, ws_dir: str, checkpoint, owner_id: str, *, remove_created: bool = True):
+        super().__init__()
+        self.run_id = run_id
+        self.ws_dir = ws_dir
+        self.checkpoint = checkpoint
+        self.owner_id = owner_id
+        self.remove_created = bool(remove_created)
+
+    def run(self):
+        from tools.workbench.checkpoint import RollbackReport
+
+        try:
+            report = self.checkpoint.rollback_run(self.ws_dir, remove_created=self.remove_created)
+        except Exception as exc:
+            report = RollbackReport(ok=False, run_id=self.run_id, errors=(type(exc).__name__,))
+        self.completed.emit(self.run_id, self.ws_dir, report)
 
 
 class _WorkbenchWorker(QThread):
@@ -436,12 +467,14 @@ class _WorkbenchWorker(QThread):
                  messages, tool_calls, plan_confirm, confirm_cb, progress_cb,
                  *, task_id, workspace_id, conversation_id, cancellation,
                  model_adapter=None, memory_binding=None, context_memory=None,
-                 image_attachments=None, confirm_file_cb=None, skill_snapshot=None):
+                 image_attachments=None, confirm_file_cb=None, skill_snapshot=None,
+                 raw_user_prompt=None, checkpoint=None, approval_policy=None):
         super().__init__()
         self.task_id = task_id
         self.workspace_id = workspace_id
         self.conversation_id = conversation_id
         self.user_message = user_message
+        self.raw_user_prompt = raw_user_prompt
         self.workspace_dir = workspace_dir
         self.model_cfg = model_cfg
         self.messages = messages
@@ -449,6 +482,7 @@ class _WorkbenchWorker(QThread):
         self.plan_confirm = plan_confirm
         self.confirm_cb = confirm_cb
         self.confirm_file_cb = confirm_file_cb
+        self.approval_policy = approval_policy
         self.progress_cb = progress_cb
         self.cancellation = cancellation
         self.model_adapter = model_adapter
@@ -456,11 +490,14 @@ class _WorkbenchWorker(QThread):
         self.context_memory = context_memory
         self.image_attachments = list(image_attachments or [])
         self.skill_snapshot = skill_snapshot
+        self.checkpoint = checkpoint
         self.failure_reason = ''
 
     def _capture_terminal_event(self, event):
-        if event.event_type == 'final':
-            self.failure_reason = str(event.payload.get('failure_reason') or '')
+        if event.event_type in {'final', 'failed'}:
+            reason = str(event.payload.get('failure_reason') or '')
+            if reason:
+                self.failure_reason = reason
 
     def stop(self):
         self.cancellation.cancel('cancelled')
@@ -498,10 +535,16 @@ class _WorkbenchWorker(QThread):
                 kwargs['image_attachments'] = list(self.image_attachments)
             if self.skill_snapshot is not None:
                 kwargs['skill_snapshot'] = self.skill_snapshot
+            if self.raw_user_prompt is not None and 'raw_user_prompt' in params:
+                kwargs['raw_user_prompt'] = self.raw_user_prompt
+            if self.checkpoint is not None and 'checkpoint' in params:
+                kwargs['checkpoint'] = self.checkpoint
+            if self.approval_policy is not None and 'approval_policy' in params:
+                kwargs['approval_policy'] = self.approval_policy
             from tools.agent_diag import log_agent_event
-            log_agent_event('wb_run_start', task=self.task_id[:8])
+            log_agent_event('wb_run_start', task=self.task_id)
             final, msgs, tcs = run_agent_loop(**kwargs)
-            log_agent_event('wb_run_end', task=self.task_id[:8], answer_chars=len(str(final or '')), tools=len(tcs or []))
+            log_agent_event('wb_run_end', task=self.task_id, answer_chars=len(str(final or '')), tools=len(tcs or []))
             self.completed.emit(self.task_id, final, msgs, tcs)
         except Exception as exc:
             # 关键：子线程任何异常都必须阻止进程崩溃，转发到主线程显示
@@ -519,6 +562,8 @@ class AgentWorkbenchPanel(QWidget):
         self._tool_calls = []            # 当前任务累计 tool_calls
         self._agent_worker = None        # _WorkbenchWorker 引用
         self._stale_workers: list[_WorkbenchWorker] = []
+        self._rollback_workers: list[_RollbackWorker] = []
+        self._rollback_bubbles: dict[str, object] = {}
         self._active_task = None
         self._closing = False
         self._close_pending = False
@@ -527,7 +572,10 @@ class AgentWorkbenchPanel(QWidget):
         self._stream_holder = None
         self._stream_body_text = ''
         self._failure_messages = {}
-        self._plan_confirm = False       # 兼容原存储字段：先展示计划；写操作始终单独确认
+        self._run_checkpoints: dict[str, tuple[str, object]] = {}
+        self._plan_confirm = False       # 默认直接执行；可在工具栏切换至「先列计划」两阶段模式
+        self._pending_unsaved_result = None
+        self._save_error_persistent = False
         self._bridge = None              # 跨线程桥（延迟创建）
         self._send_hint_resize_pending = False
         self._file_attachments: list[str] = []
@@ -795,7 +843,7 @@ class AgentWorkbenchPanel(QWidget):
         self.input.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         from ui.chat_kit.composer import ModelPillButton, install_autogrow_plain_edit
         install_autogrow_plain_edit(self.input, min_height=46, max_height=168)
-        self.input.installEventFilter(self)
+        install_ime_enter_guard(self.input, self._on_action_clicked)
         from ui.text_actions import install_text_actions
         install_text_actions(self.input, language=lambda: self.language)
         composer_l.addWidget(self.input, 0)
@@ -935,18 +983,6 @@ class AgentWorkbenchPanel(QWidget):
         self._split = split
         self.context_panel.hide()
 
-    def eventFilter(self, watched, event):
-        if watched is self.input and event.type() == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
-            key = event.key()
-            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                modifiers = event.modifiers()
-                if modifiers & (Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.ShiftModifier):
-                    return False
-                if not event.isAutoRepeat():
-                    self._on_action_clicked()
-                    return True
-        return super().eventFilter(watched, event)
-
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if self._send_hint_resize_pending:
@@ -963,11 +999,6 @@ class AgentWorkbenchPanel(QWidget):
         flt = getattr(self.input, '_autogrow_filter', None)
         if flt is not None:
             flt.sync()
-
-    def _toggle_context_panel(self):
-        visible = not self.context_panel.isVisible()
-        self.context_panel.setVisible(visible)
-        self.context_toggle_btn.setChecked(visible)
 
     def set_language(self, language):
         self.language = language
@@ -1028,12 +1059,12 @@ class AgentWorkbenchPanel(QWidget):
 
     def _update_exec_mode_options(self):
         zh = self.language == 'zh'
-        cur_val = bool(self._plan_confirm)
         self.exec_mode_combo.blockSignals(True)
         self.exec_mode_combo.clear()
         self.exec_mode_combo.addItem('直接执行' if zh else 'Run directly', False)
         self.exec_mode_combo.addItem('先列计划' if zh else 'Plan first', True)
-        self.exec_mode_combo.setCurrentIndex(1 if cur_val else 0)
+        self.exec_mode_combo.setCurrentIndex(1 if self._plan_confirm else 0)
+        self.exec_mode_combo.setVisible(True)
         self.exec_mode_combo.blockSignals(False)
         # Keep every translated option readable at narrow window sizes. The
         # generic enum metric has a 160px cap, which clips the English labels.
@@ -1126,7 +1157,8 @@ class AgentWorkbenchPanel(QWidget):
             'Show the plan first. Only actions that may change files or data require approval.'
         )
         self.exec_mode_combo.setItemData(0, tip_direct, Qt.ItemDataRole.ToolTipRole)
-        self.exec_mode_combo.setItemData(1, tip_plan, Qt.ItemDataRole.ToolTipRole)
+        if self.exec_mode_combo.count() > 1:
+            self.exec_mode_combo.setItemData(1, tip_plan, Qt.ItemDataRole.ToolTipRole)
         current_tip = tip_plan if self._plan_confirm else tip_direct
         self.exec_mode_combo.setToolTip(current_tip)
 
@@ -1139,10 +1171,7 @@ class AgentWorkbenchPanel(QWidget):
             return False
 
     def _on_exec_mode_changed(self, index: int):
-        self._plan_confirm = bool(self.exec_mode_combo.currentData())
-        if self._intranet_plan_skip():
-            # Intranet mode runs directly; the plan-first mode is disabled.
-            self._plan_confirm = False
+        self._plan_confirm = bool(self.exec_mode_combo.itemData(index))
         self._update_exec_mode_tooltips()
         if self._workspace_session:
             self._workspace_session['plan_confirm'] = self._plan_confirm
@@ -1260,9 +1289,7 @@ class AgentWorkbenchPanel(QWidget):
         )
         self._workspace_session = ws
         self._tool_calls = []
-        self._plan_confirm = bool(ws.get('plan_confirm', False))
-        if self._intranet_plan_skip():
-            self._plan_confirm = False
+        self._plan_confirm = False if self._intranet_plan_skip() else bool(ws.get('plan_confirm'))
         self.exec_mode_combo.blockSignals(True)
         self.exec_mode_combo.setCurrentIndex(1 if self._plan_confirm else 0)
         self.exec_mode_combo.blockSignals(False)
@@ -1286,12 +1313,13 @@ class AgentWorkbenchPanel(QWidget):
     def _bind_directory(self):
         """绑定/更换工作文件夹。未建空间时自动先建一个并绑定。"""
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
+        from ui.file_dialog import get_existing_directory
         start = get_dialog_start_dir('agent_workspace', os.path.expanduser('~'))
-        path = QFileDialog.getExistingDirectory(
+        path = get_existing_directory(
             self,
             '选择工作文件夹' if self.language == 'zh' else 'Select folder',
             start,
-            QFileDialog.Option.ShowDirsOnly | QFileDialog.Option.DontUseNativeDialog,
+            language=self.language,
         )
         if not path:
             return
@@ -1301,9 +1329,9 @@ class AgentWorkbenchPanel(QWidget):
             save_workspace(ws)
             self._workspace_session = ws
             self._tool_calls = []
-            self._plan_confirm = ws.get('plan_confirm', False)
+            self._plan_confirm = False
             self.exec_mode_combo.blockSignals(True)
-            self.exec_mode_combo.setCurrentIndex(1 if self._plan_confirm else 0)
+            self.exec_mode_combo.setCurrentIndex(0)
             self.exec_mode_combo.blockSignals(False)
             self._update_exec_mode_tooltips()
         elif os.path.realpath(str(self._workspace_session.get('workspace_dir') or '')) != os.path.realpath(path):
@@ -1676,7 +1704,9 @@ class AgentWorkbenchPanel(QWidget):
         if type(status) is not str or status not in {'ready', 'blocked', 'deferred'}:
             return None
         estimate_kind = payload.get('estimate_kind')
-        if type(estimate_kind) is not str or estimate_kind not in {'heuristic_utf8_bytes', 'not_estimated'}:
+        if type(estimate_kind) is not str or estimate_kind not in {
+            'heuristic_utf8_bytes', 'offline_weighted_tokens', 'not_estimated',
+        }:
             return None
         if type(payload.get('context_window_known')) is not bool:
             return None
@@ -1763,6 +1793,12 @@ class AgentWorkbenchPanel(QWidget):
                 if zh else
                 f'Local request-size estimate: {estimate} (UTF-8 byte heuristic, not the provider tokenizer).'
             )
+        elif state['estimate_kind'] == 'offline_weighted_tokens':
+            estimate_detail = (
+                f'本机离线加权 Token 估值：{estimate}（含历史 prompt_tokens 在线校准）。'
+                if zh else
+                f'Offline weighted token estimate: {estimate} (calibrated with prompt_tokens usage).'
+            )
         else:
             estimate_detail = '本轮未产生可用估值。' if zh else 'No usable estimate was produced for this turn.'
         if zh:
@@ -1831,7 +1867,7 @@ class AgentWorkbenchPanel(QWidget):
             if not ws:
                 return
             self._workspace_session = ws
-            self._plan_confirm = bool(ws.get('plan_confirm', False))
+            self._plan_confirm = False if self._intranet_plan_skip() else bool(ws.get('plan_confirm'))
             self.exec_mode_combo.blockSignals(True)
             self.exec_mode_combo.setCurrentIndex(1 if self._plan_confirm else 0)
             self.exec_mode_combo.blockSignals(False)
@@ -1853,7 +1889,7 @@ class AgentWorkbenchPanel(QWidget):
             if ws.get('active_conv_id') != conv_id:
                 ws = set_active_conversation(ws_id, conv_id) or ws
             self._workspace_session = ws
-            self._plan_confirm = bool(ws.get('plan_confirm', False))
+            self._plan_confirm = False if self._intranet_plan_skip() else bool(ws.get('plan_confirm'))
             self.exec_mode_combo.blockSignals(True)
             self.exec_mode_combo.setCurrentIndex(1 if self._plan_confirm else 0)
             self.exec_mode_combo.blockSignals(False)
@@ -1987,6 +2023,7 @@ class AgentWorkbenchPanel(QWidget):
             pending.clear()
             pending_skill_title = ''
 
+        attached_run_ids: set[str] = set()
         for msg in conv.get('messages') or []:
             role = str(msg.get('role') or '')
             content = str(msg.get('content') or '')
@@ -2041,6 +2078,10 @@ class AgentWorkbenchPanel(QWidget):
                 if turn_artifacts:
                     bubble.set_artifacts(list(turn_artifacts), zh=(self.language == 'zh'))
                     turn_artifacts.clear()
+                cp_run_id = str(msg.get('checkpoint_run_id') or '').strip()
+                if cp_run_id and ws_dir:
+                    attached_run_ids.add(cp_run_id)
+                    self._bind_bubble_checkpoint(bubble, cp_run_id, ws_dir)
         flush_steps(live=live_skill)
         if turn_artifacts:
             art_bubble = self._append_message(
@@ -2049,6 +2090,8 @@ class AgentWorkbenchPanel(QWidget):
             )
             art_bubble.set_artifacts(list(turn_artifacts), zh=(self.language == 'zh'))
             turn_artifacts.clear()
+        if ws_dir and os.path.isdir(ws_dir):
+            self._surface_unattached_interrupted_runs(ws_dir, attached_run_ids)
         self._rendering_conversation = False
         if follow_tail:
             self._scroll_to_bottom()
@@ -2116,12 +2159,13 @@ class AgentWorkbenchPanel(QWidget):
     def _change_workspace_dir(self, ws_id: str):
         zh = self.language == 'zh'
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
+        from ui.file_dialog import get_existing_directory
         start = get_dialog_start_dir('agent_workspace', os.path.expanduser('~'))
-        path = QFileDialog.getExistingDirectory(
+        path = get_existing_directory(
             self,
             '更换工作目录' if zh else 'Change directory',
             start,
-            QFileDialog.Option.ShowDirsOnly | QFileDialog.Option.DontUseNativeDialog,
+            language=self.language,
         )
         if not path:
             return
@@ -2224,10 +2268,13 @@ class AgentWorkbenchPanel(QWidget):
             show_warning(self, '请先绑定工作目录' if zh else 'Bind workspace first', '当前工作区尚未绑定有效工作文件夹。')
             return
         from tools.dialog_paths import remember_dialog_path
-        paths, _ = QFileDialog.getOpenFileNames(
-            self, '选择工作区内文件' if zh else 'Pick workspace file',
-            ws_dir, 'All Files (*)',
-            options=QFileDialog.Option.DontUseNativeDialog,
+        from ui.file_dialog import get_open_file_names
+        paths, _ = get_open_file_names(
+            self,
+            '选择工作区内文件' if zh else 'Pick workspace file',
+            ws_dir,
+            '所有文件 (*.*)' if zh else 'All Files (*)',
+            language=self.language,
         )
         if not paths:
             return
@@ -2255,12 +2302,13 @@ class AgentWorkbenchPanel(QWidget):
             )
             return
         from tools.dialog_paths import remember_dialog_path
-        paths, _ = QFileDialog.getOpenFileNames(
+        from ui.file_dialog import get_open_file_names
+        paths, _ = get_open_file_names(
             self,
             '选择工作区内图片' if zh else 'Pick workspace image',
             ws_dir,
-            'Images (*.png *.jpg *.jpeg *.webp *.gif *.bmp)',
-            options=QFileDialog.Option.DontUseNativeDialog,
+            '图片文件 (*.png *.jpg *.jpeg *.webp *.gif *.bmp)' if zh else 'Images (*.png *.jpg *.jpeg *.webp *.gif *.bmp)',
+            language=self.language,
         )
         if not paths:
             return
@@ -2343,7 +2391,7 @@ class AgentWorkbenchPanel(QWidget):
         save_workspace(ws)
         self._workspace_session = ws
         self._tool_calls = []
-        self._plan_confirm = ws.get('plan_confirm', False)
+        self._plan_confirm = False if self._intranet_plan_skip() else bool(ws.get('plan_confirm'))
         self.exec_mode_combo.blockSignals(True)
         self.exec_mode_combo.setCurrentIndex(1 if self._plan_confirm else 0)
         self.exec_mode_combo.blockSignals(False)
@@ -2406,8 +2454,8 @@ class AgentWorkbenchPanel(QWidget):
         self.skill_menu.addAction(label, self._open_skill_manager)
 
     def _open_skill_manager(self):
-        from panels.model_chat_panel import _SkillManagerDialog
-        _SkillManagerDialog(self, language=self.language).exec()
+        from ui.skill_manager_dialog import SkillManagerDialog
+        SkillManagerDialog(self, language=self.language).exec()
 
     def _send(self):
         """工作台发送：启动 ReAct 循环。"""
@@ -2493,90 +2541,142 @@ class AgentWorkbenchPanel(QWidget):
             self._append_message('assistant', '当前模型未启用或未配置 Base URL，请在设置中检查。' if self.language == 'zh' else 'The selected model is disabled or has no Base URL. Check Settings.')
             return
         self.input.clear()
-        self._clear_attachments()
         import copy
-        messages = copy.deepcopy(conv.get('messages') or [])
-        tool_calls = copy.deepcopy(conv.get('tool_calls') or [])
-        user_message = {'id': 'wb-user-' + uuid.uuid4().hex, 'role': 'user', 'content': text}
-        if skill_snapshot is not None:
-            user_message.update(skill_id=skill_snapshot.id, skill_title=skill_snapshot.title,
-                                skill_version=skill_snapshot.version_hash)
-        messages.append(user_message)
-        conv['messages'] = messages
-        conv['tool_calls'] = tool_calls
-        save_workspace(ws)
-        self._render_conversation(ws, conv, live_skill=skill_snapshot is not None)
-
-        self._scroll_to_bottom()
-
         from tools.agent_core import CancellationToken
-        task_id = uuid.uuid4().hex
-        from tools.agent_diag import log_agent_event
-        log_agent_event('wb_send', task=task_id,
-                        capability=model_cfg.get('agent_capability'),
-                        deadline_seconds=model_cfg.get('agent_deadline_seconds'))
-        cancellation = CancellationToken()
-        workspace_id = str(ws.get('id') or '')
-        conversation_id = str(conv.get('id') or '')
-        profile_id = str(model_cfg.get('id') or '')
-        model_adapter = self._build_model_adapter_for_task(model_cfg)
-        from tools.agent_core.memory import MemoryBinding
-        from tools.agent_core.memory_context import model_profile_revision
-        memory_binding = MemoryBinding(
-            workspace_id, conversation_id, ws['workspace_revision'],
-            conv['conversation_revision'], model_profile_revision(model_cfg),
-        )
-        self._active_task = {
-            'id': task_id,
-            'workspace_id': workspace_id,
-            'conversation_id': conversation_id,
-            'workspace_dir': os.path.realpath(ws_dir),
-            'profile_id': profile_id,
-            'workspace_revision': ws['workspace_revision'],
-            'conversation_revision': conv['conversation_revision'],
-            'base_message_count': len(messages),
-            'base_tool_call_count': len(tool_calls),
-            'user_message': text,
-            'cancellation': cancellation,
-            'invalidated': False,
-        }
-        self._clear_context_budget_state()
-        if self._bridge is None:
-            self._bridge = _WorkbenchBridge(self)
-        bridge = self._bridge
-        confirm_cb = lambda title, content: bridge.confirm(task_id, title, content, cancellation)
-        confirm_file_cb = lambda title, content: bridge.confirm_file(task_id, title, content, cancellation)
-        progress_cb = bridge.progress
+        from tools.workbench import ShadowCheckpointManager
 
-        worker = _WorkbenchWorker(
-            user_message=text,
-            workspace_dir=ws_dir,
-            model_cfg=model_cfg,
-            messages=messages,
-            tool_calls=tool_calls,
-            plan_confirm=self._plan_confirm,
-            confirm_cb=confirm_cb,
-            confirm_file_cb=confirm_file_cb,
-            skill_snapshot=skill_snapshot,
-            progress_cb=progress_cb,
-            task_id=task_id,
-            workspace_id=workspace_id,
-            conversation_id=conversation_id,
-            cancellation=cancellation,
-            model_adapter=model_adapter,
-            memory_binding=memory_binding,
-            context_memory=copy.deepcopy(conv.get('context_memory')),
-            image_attachments=valid_images,
-        )
-        self._agent_worker = worker
-        self._set_transient_status('正在分析项目…' if self.language == 'zh' else 'Analyzing project…')
-        worker.completed.connect(self._on_agent_completed)
-        worker.failed.connect(self._on_agent_failed)
-        worker.finished.connect(
-            self._on_worker_thread_finished, Qt.ConnectionType.QueuedConnection,
-        )
-        worker.start()
-        self._sync_running_state()
+        task_id = uuid.uuid4().hex
+        if not GLOBAL_WORKSPACE_GATE.try_acquire(ws_dir, task_id):
+            show_warning(
+                self,
+                self._title(),
+                '该工作区目录已有运行中的 Agent 任务或撤回操作，请等待结束后再发起新任务。'
+                if self.language == 'zh'
+                else 'Another Agent task or rollback is already active on this workspace directory.',
+            )
+            return
+
+        prev_messages = copy.deepcopy(conv.get('messages') or [])
+        prev_tool_calls = copy.deepcopy(conv.get('tool_calls') or [])
+        worker_started = False
+        checkpoint = None
+        try:
+            self._clear_attachments()
+            messages = copy.deepcopy(prev_messages)
+            tool_calls = copy.deepcopy(prev_tool_calls)
+            user_message = {'id': 'wb-user-' + uuid.uuid4().hex, 'role': 'user', 'content': text}
+            if skill_snapshot is not None:
+                user_message.update(skill_id=skill_snapshot.id, skill_title=skill_snapshot.title,
+                                    skill_version=skill_snapshot.version_hash)
+            messages.append(user_message)
+            conv['messages'] = messages
+            conv['tool_calls'] = tool_calls
+            save_workspace(ws)
+            self._render_conversation(ws, conv, live_skill=skill_snapshot is not None)
+
+            self._scroll_to_bottom()
+
+            self._save_error_persistent = False
+            self._pending_unsaved_result = None
+            checkpoint = ShadowCheckpointManager(task_id, workspace_dir=ws_dir)
+            from tools.agent_diag import log_agent_event
+            log_agent_event('wb_send', task=task_id,
+                            capability=model_cfg.get('agent_capability'),
+                            deadline_seconds=model_cfg.get('agent_deadline_seconds'))
+            cancellation = CancellationToken()
+            workspace_id = str(ws.get('id') or '')
+            conversation_id = str(conv.get('id') or '')
+            profile_id = str(model_cfg.get('id') or '')
+            model_adapter = self._build_model_adapter_for_task(model_cfg)
+            from tools.agent_core.memory import MemoryBinding
+            from tools.agent_core.memory_context import model_profile_revision
+            memory_binding = MemoryBinding(
+                workspace_id, conversation_id, ws['workspace_revision'],
+                conv['conversation_revision'], model_profile_revision(model_cfg),
+            )
+            self._active_task = {
+                'id': task_id,
+                'workspace_id': workspace_id,
+                'conversation_id': conversation_id,
+                'workspace_dir': os.path.realpath(ws_dir),
+                'profile_id': profile_id,
+                'workspace_revision': ws['workspace_revision'],
+                'conversation_revision': conv['conversation_revision'],
+                'base_message_count': len(messages),
+                'base_tool_call_count': len(tool_calls),
+                'user_message': text,
+                'cancellation': cancellation,
+                'checkpoint': checkpoint,
+                'invalidated': False,
+            }
+            self._clear_context_budget_state()
+            if self._bridge is None:
+                self._bridge = _WorkbenchBridge(self)
+            bridge = self._bridge
+            approval_policy = _BridgeApprovalPolicy(bridge, task_id)
+            confirm_cb = lambda title, content: bridge.confirm(task_id, title, content, cancellation)
+            confirm_file_cb = lambda title, content: bridge.confirm_file(task_id, title, content, cancellation)
+            progress_cb = bridge.progress
+
+            worker = _WorkbenchWorker(
+                user_message=text,
+                workspace_dir=ws_dir,
+                model_cfg=model_cfg,
+                messages=messages,
+                tool_calls=tool_calls,
+                plan_confirm=self._plan_confirm,
+                confirm_cb=confirm_cb,
+                confirm_file_cb=confirm_file_cb,
+                approval_policy=approval_policy,
+                skill_snapshot=skill_snapshot,
+                progress_cb=progress_cb,
+                task_id=task_id,
+                workspace_id=workspace_id,
+                conversation_id=conversation_id,
+                cancellation=cancellation,
+                model_adapter=model_adapter,
+                memory_binding=memory_binding,
+                context_memory=copy.deepcopy(conv.get('context_memory')),
+                image_attachments=valid_images,
+                raw_user_prompt=user_text,
+                checkpoint=checkpoint,
+            )
+            self._agent_worker = worker
+            self._set_transient_status('正在分析项目…' if self.language == 'zh' else 'Analyzing project…')
+            worker.completed.connect(self._on_agent_completed)
+            worker.failed.connect(self._on_agent_failed)
+            worker.finished.connect(
+                self._on_worker_thread_finished, Qt.ConnectionType.QueuedConnection,
+            )
+            worker.start()
+            worker_started = True
+            self._sync_running_state()
+        except Exception as exc:
+            if not worker_started:
+                if checkpoint is not None and hasattr(checkpoint, 'mark_completed'):
+                    try:
+                        checkpoint.mark_completed()
+                    except Exception:
+                        pass
+                GLOBAL_WORKSPACE_GATE.release_owner(task_id)
+                if self._active_task and self._active_task.get('id') == task_id:
+                    self._active_task = None
+                self._agent_worker = None
+                conv['messages'] = prev_messages
+                conv['tool_calls'] = prev_tool_calls
+                try:
+                    save_workspace(ws)
+                except Exception:
+                    pass
+                self._render_conversation(ws, conv)
+                self._clear_transient_status()
+                self._sync_running_state()
+                show_error(
+                    self,
+                    self._title(),
+                    '启动工作台任务失败' if self.language == 'zh' else 'Failed to start workbench task',
+                    redact_error(str(exc)) or type(exc).__name__,
+                )
 
     def _validate_workspace_relative_path(self, relative_path: str, workspace_dir: str):
         """Use the runtime's canonical path validator for tool-bound workspace refs."""
@@ -2622,6 +2722,8 @@ class AgentWorkbenchPanel(QWidget):
             token.cancel(reason)
         if self._bridge is not None:
             self._bridge.cancel_task(str(task.get('id') or ''))
+        # Do NOT release GLOBAL_WORKSPACE_GATE here: the worker thread may still be
+        # unwinding. Ownership is released strictly in _on_worker_thread_finished.
         if self._agent_worker is not None:
             if self._agent_worker not in self._stale_workers:
                 self._stale_workers.append(self._agent_worker)
@@ -2729,8 +2831,14 @@ class AgentWorkbenchPanel(QWidget):
         # task identity; a fast terminal run may finish before the timer tick.
         self._flush_progress()
         self._clear_transient_status()
-        self._clear_stream_preview()
         task = self._active_task
+        checkpoint = task.get('checkpoint') if isinstance(task, dict) else None
+        if checkpoint is not None and hasattr(checkpoint, 'mark_completed'):
+            try:
+                checkpoint.mark_completed()
+            except Exception:
+                pass
+        touched_for_persist = tuple(getattr(checkpoint, 'touched_files', ()) or ()) if checkpoint is not None else ()
         persisted_messages = list(messages or [])
         user_turn = max((i for i, item in enumerate(persisted_messages)
                          if isinstance(item, dict) and item.get('role') == 'user'
@@ -2743,6 +2851,9 @@ class AgentWorkbenchPanel(QWidget):
             answer_message = {'id': 'wb-final-' + uuid.uuid4().hex,
                               'role': 'assistant', 'content': str(final_answer)}
             persisted_messages.append(answer_message)
+        if answer_message is not None and touched_for_persist:
+            answer_message['checkpoint_run_id'] = task_id
+            answer_message['checkpoint_file_count'] = len(touched_for_persist)
         reason = getattr(self._agent_worker, 'failure_reason', '')
         if reason and answer_message is not None:
             message_id = str(answer_message.get('id') or '')
@@ -2758,28 +2869,359 @@ class AgentWorkbenchPanel(QWidget):
                 run_id=task_id, base_message_count=task['base_message_count'],
                 base_tool_call_count=task['base_tool_call_count'],
             )
-        except (OSError, TypeError, ValueError):
-            self._set_transient_status('任务结果保存失败，请保留当前窗口重试。' if self.language == 'zh'
-                                       else 'Could not save the result. Keep this window open.')
+        except (OSError, TypeError, ValueError) as exc:
+            self._clear_stream_preview()
+            self._pending_unsaved_result = {
+                'workspace_id': task['workspace_id'],
+                'conversation_id': task['conversation_id'],
+                'expected_workspace_revision': task['workspace_revision'],
+                'expected_conversation_revision': task['conversation_revision'],
+                'messages': list(persisted_messages),
+                'tool_calls': list(tool_calls or []),
+                'context_memory': getattr(self._agent_worker, 'context_memory', None),
+                'run_id': task_id,
+                'base_message_count': task['base_message_count'],
+                'base_tool_call_count': task['base_tool_call_count'],
+                'final_text': str(final_answer or ''),
+                'error': redact_error(str(exc)),
+            }
+            self._save_error_persistent = True
+            self._set_transient_status(
+                '⚠️ 任务结果保存失败，结果已暂存内存，请保留当前窗口或复制正文后再重试。'
+                if self.language == 'zh' else
+                '⚠️ Could not save the result to disk. Output is preserved in memory; keep this window open.'
+            )
+            if self._task_is_current(task_id, allow_stopped=True) and str(final_answer or '').strip():
+                self._append_message('assistant', str(final_answer or ''))
             return
+        self._pending_unsaved_result = None
+        self._save_error_persistent = False
         ws = committed['workspace']
         if not ws:
+            self._clear_stream_preview()
             return
         conv = next((item for item in ws.get('conversations') or []
                      if str(item.get('id') or '') == task['conversation_id']), None)
         if conv is None:
+            self._clear_stream_preview()
             return
         if committed['status'] == 'stale':
             self._set_transient_status('对话已更新；本轮结果已单独保留，未覆盖新记录。' if self.language == 'zh'
                                        else 'Conversation changed. This result was preserved separately.')
         if self._task_is_current(task_id, allow_stopped=True):
             self._workspace_session = ws
-            self._render_conversation(ws, conv)
             ws_dir = str(ws.get('workspace_dir') or '')
+            touched_files = tuple(getattr(checkpoint, 'touched_files', ()) or ()) if checkpoint is not None else ()
+            if touched_files and ws_dir:
+                self._run_checkpoints[task_id] = (ws_dir, checkpoint)
+            same_conv_key = (
+                getattr(self, '_rendered_conversation_key', None)
+                == (task['workspace_id'], task['conversation_id'])
+            )
+            if committed['status'] != 'stale' and same_conv_key:
+                # In-place finalization: zero scroll.clear() full DOM rebuild!
+                live_group = getattr(self, '_live_step_group', None)
+                if live_group is not None:
+                    try:
+                        live_group.finish()
+                    except RuntimeError:
+                        pass
+                    self._live_step_group = None
+                bubble = self._finalize_stream_bubble_in_place(
+                    final_answer,
+                    reason=reason,
+                    ws_dir=ws_dir,
+                    new_tool_calls=list(tool_calls or [])[task['base_tool_call_count']:],
+                    run_id=task_id if touched_files else '',
+                    touched_count=len(touched_files),
+                )
+                if bubble is not None:
+                    self._follow_scroll_if_at_bottom()
+            else:
+                self._clear_stream_preview()
+                self._render_conversation(ws, conv)
             if ws_dir and os.path.isdir(ws_dir):
                 self._refresh_tree(ws_dir)
             self._refresh_space_tree(select_ws_id=task['workspace_id'],
                                      select_conv_id=task['conversation_id'])
+
+    def _finalize_stream_bubble_in_place(
+        self,
+        final_answer: str,
+        *,
+        reason: str = '',
+        ws_dir: str = '',
+        new_tool_calls: list | None = None,
+        run_id: str = '',
+        touched_count: int = 0,
+    ):
+        """Finalize the active streaming bubble in place into Markdown without rebuilding the thread."""
+        zh = self.language == 'zh'
+        body = _strip_role_prefix(final_answer)
+        if body.strip() == 'Agent 执行失败（MODEL_FAILED:MalformedToolCallError）。':
+            body = (
+                '工具参数未能解析，失败原因和步骤数未知。\n\n技术详情：MODEL_FAILED:MalformedToolCallError'
+                if zh else
+                'Tool arguments could not be parsed. Cause and step count are unknown.\n\nDetails: MODEL_FAILED:MalformedToolCallError'
+            )
+        bubble = self._stream_holder
+        self._stream_holder = None
+        self._stream_body_text = ''
+        if bubble is None:
+            if not body and not new_tool_calls:
+                return None
+            if reason:
+                bubble = self._append_message('assistant', empty_answer_text(reason, self.language), status='failed')
+            else:
+                bubble = self._append_message(
+                    'assistant',
+                    body or ('本轮已完成文件更新：' if zh else 'Files updated in this turn:'),
+                )
+        else:
+            try:
+                if reason:
+                    bubble.show_error(
+                        empty_answer_text(reason, self.language),
+                        '请检查本轮执行步骤再继续。' if zh else 'Review the steps from this turn before continuing.',
+                    )
+                else:
+                    bubble.mark_complete(body or ('本轮已完成。' if zh else 'Completed.'))
+            except RuntimeError:
+                bubble = self._append_message('assistant', body)
+
+        # Attach workspace file artifact links produced during this turn
+        artifacts: list[dict] = []
+        seen_paths: set[str] = set()
+        for call in new_tool_calls or ():
+            if not isinstance(call, dict) or call.get('error'):
+                continue
+            tool_name = str(call.get('tool') or '')
+            if tool_name not in _ARTIFACT_TOOLS:
+                continue
+            args = call.get('args') if isinstance(call.get('args'), dict) else {}
+            rel = str(args.get('path') or '').strip().replace('\\', '/')
+            if not rel:
+                continue
+            key = os.path.normcase(rel)
+            if key in seen_paths:
+                continue
+            seen_paths.add(key)
+            action = (
+                '已生成' if tool_name == 'create_ppt'
+                else ('已修改' if tool_name in {'edit_file', 'multi_edit'} else '已写入')
+            ) if zh else ('Created' if tool_name == 'create_ppt' else 'Updated')
+            exists = bool(ws_dir and self._resolve_safe_workspace_artifact(rel, ws_dir))
+            artifacts.append({'path': rel, 'action': action, 'exists': exists})
+        if artifacts:
+            bubble.set_artifacts(artifacts, zh=zh)
+        if run_id and touched_count > 0:
+            bubble.set_rollback_run(run_id, zh=zh, file_count=touched_count)
+            bubble.rollback_requested.connect(self._rollback_run_changes)
+        return bubble
+
+    def _bind_bubble_checkpoint(self, bubble, run_id: str, ws_dir: str) -> None:
+        from tools.workbench.checkpoint import ShadowCheckpointManager
+
+        rid = str(run_id or '').strip()
+        if not rid or not ws_dir:
+            return
+        entry = self._run_checkpoints.get(rid)
+        cp = entry[1] if entry is not None else ShadowCheckpointManager.open_existing(rid, ws_dir)
+        if cp is None or not cp.has_valid_backup() or not cp.touched_files:
+            self._run_checkpoints.pop(rid, None)
+            return
+        self._run_checkpoints[rid] = (ws_dir, cp)
+        bubble.set_rollback_run(rid, zh=(self.language == 'zh'), file_count=len(cp.touched_files))
+        bubble.rollback_requested.connect(self._rollback_run_changes)
+
+    def _surface_unattached_interrupted_runs(self, ws_dir: str, attached_run_ids: set[str]) -> None:
+        from tools.workbench.checkpoint import ShadowCheckpointManager
+
+        zh = self.language == 'zh'
+        active_id = str((self._active_task or {}).get('id') or '')
+        for info in ShadowCheckpointManager.list_workspace_runs(ws_dir):
+            rid = str(info.get('run_id') or '')
+            if not rid or rid == active_id or rid in attached_run_ids:
+                continue
+            if not info.get('has_pending') or not info.get('backup_intact'):
+                continue
+            cp = ShadowCheckpointManager.open_existing(rid, ws_dir)
+            if cp is None or not cp.touched_files:
+                continue
+            self._run_checkpoints[rid] = (ws_dir, cp)
+            files_preview = ', '.join(cp.touched_files[:6])
+            more = '…' if len(cp.touched_files) > 6 else ''
+            msg_text = (
+                f'检测到上次进程中断前的未完成文件变更（轮次 `{rid[:12]}`，涉及：{files_preview}{more}），可安全撤销恢复原件。'
+                if zh else
+                f'Detected interrupted file changes from a previous run (`{rid[:12]}`, files: {files_preview}{more}). You can safely roll them back.'
+            )
+            bubble = self._append_message('assistant', msg_text)
+            bubble.set_rollback_run(rid, zh=zh, file_count=len(cp.touched_files))
+            bubble.rollback_requested.connect(self._rollback_run_changes)
+
+    def _rollback_run_changes(self, run_id: str) -> None:
+        from tools.workbench.checkpoint import ShadowCheckpointManager
+
+        zh = self.language == 'zh'
+        rid = str(run_id or '')
+        sender_bubble = self.sender()
+        entry = self._run_checkpoints.get(rid)
+        if entry is None:
+            cur_ws_dir = str((self._workspace_session or {}).get('workspace_dir') or '')
+            cp = ShadowCheckpointManager.open_existing(rid, cur_ws_dir) if cur_ws_dir else None
+            if cp is not None:
+                entry = (cur_ws_dir, cp)
+                self._run_checkpoints[rid] = entry
+        if entry is None:
+            if sender_bubble is not None and hasattr(sender_bubble, 'mark_rollback_expired'):
+                try:
+                    sender_bubble.mark_rollback_expired(zh=zh)
+                except RuntimeError:
+                    pass
+            show_warning(
+                self,
+                self._title(),
+                '未找到该轮运行的影子备份记录（可能已过期被清理）。' if zh else 'No checkpoint found for this run (may have expired).',
+            )
+            return
+        ws_dir, checkpoint = entry
+        if hasattr(checkpoint, 'has_valid_backup') and not checkpoint.has_valid_backup():
+            self._run_checkpoints.pop(rid, None)
+            if sender_bubble is not None and hasattr(sender_bubble, 'mark_rollback_expired'):
+                try:
+                    sender_bubble.mark_rollback_expired(zh=zh)
+                except RuntimeError:
+                    pass
+            show_warning(
+                self,
+                '撤销本轮修改' if zh else 'Undo run changes',
+                '该轮影子备份已过期或原件校验缺失，已撤下撤回入口。'
+                if zh else
+                'Checkpoint backup for this run has expired or is missing; rollback entry withdrawn.',
+            )
+            return
+
+        created_files = tuple(getattr(checkpoint, 'created_files', ()) or ())
+        remove_created = True
+        if created_files:
+            preview = '\n'.join(f'• {p}' for p in created_files[:10])
+            if len(created_files) > 10:
+                preview += f'\n… 共 {len(created_files)} 个新建文件' if zh else f'\n… {len(created_files)} created files total'
+            remove_created = bool(confirm_action(
+                self,
+                '同时移除本轮新建文件？' if zh else 'Also remove newly created files?',
+                (
+                    f'本轮除修改/删除已有文件外，还新建了以下文件：\n{preview}\n\n'
+                    '选择「移除」将仅删除仍与 Agent 写入版本一致的新建文件（用户改过的会自动保留）；'
+                    '选择「取消」则保留这些新建文件，仅还原被修改和删除的已有文件。'
+                    if zh else
+                    f'This run also created:\n{preview}\n\n'
+                    'Confirm to remove created files that still match the Agent-written version; '
+                    'Cancel to keep created files and only restore modified/deleted files.'
+                ),
+                confirm_text='移除新建文件' if zh else 'Remove created files',
+                danger=True,
+            ))
+
+        rb_owner = f'rollback-{rid}-{uuid.uuid4().hex[:8]}'
+        if not GLOBAL_WORKSPACE_GATE.try_acquire(ws_dir, rb_owner):
+            show_warning(
+                self,
+                '撤销本轮修改' if zh else 'Undo run changes',
+                '该工作区目录（或其父/子目录）当前正忙，请等待运行中的任务或撤回结束后再执行撤销。'
+                if zh else
+                'This workspace directory (or an overlapping parent/child directory) is busy; try again once finished.',
+            )
+            return
+        worker = None
+        worker_started = False
+        try:
+            if sender_bubble is not None:
+                self._rollback_bubbles[rb_owner] = sender_bubble
+            self._set_transient_status('正在后台撤销本轮文件修改…' if zh else 'Rolling back workspace changes…')
+            worker = _RollbackWorker(rid, ws_dir, checkpoint, rb_owner, remove_created=remove_created)
+            self._rollback_workers.append(worker)
+            worker.completed.connect(
+                lambda r_id, w_dir, rep, oid=rb_owner: self._on_rollback_completed(r_id, w_dir, rep, oid),
+                Qt.ConnectionType.QueuedConnection,
+            )
+            worker.finished.connect(
+                lambda w=worker, oid=rb_owner: self._on_rollback_worker_finished(w, oid),
+                Qt.ConnectionType.QueuedConnection,
+            )
+            worker.start()
+            worker_started = True
+        except Exception as exc:
+            if not worker_started:
+                if worker is not None and worker in self._rollback_workers:
+                    self._rollback_workers.remove(worker)
+                self._rollback_bubbles.pop(rb_owner, None)
+                GLOBAL_WORKSPACE_GATE.release_owner(rb_owner)
+                self._clear_transient_status()
+                show_error(
+                    self,
+                    '撤销本轮修改' if zh else 'Undo run changes',
+                    '启动后台撤回任务失败' if zh else 'Failed to start rollback worker',
+                    redact_error(str(exc)) or type(exc).__name__,
+                )
+
+    def _on_rollback_completed(self, run_id: str, ws_dir: str, report, owner_id: str) -> None:
+        zh = self.language == 'zh'
+        bubble = self._rollback_bubbles.pop(owner_id, None)
+        if report.ok:
+            if bubble is not None and hasattr(bubble, 'mark_rolled_back'):
+                try:
+                    bubble.mark_rolled_back(zh=zh)
+                except RuntimeError:
+                    pass
+            self._run_checkpoints.pop(str(run_id or ''), None)
+        if ws_dir and os.path.isdir(ws_dir):
+            self._refresh_tree(ws_dir)
+        parts: list[str] = []
+        removed_created = tuple(getattr(report, 'removed_created', ()) or ())
+        restored_existing = tuple(p for p in (report.restored or ()) if p not in removed_created)
+        if restored_existing:
+            parts.append((f'已还原 {len(restored_existing)} 个文件：' if zh else f'Restored {len(restored_existing)} files: ')
+                         + ', '.join(restored_existing))
+        if removed_created:
+            parts.append((f'已移除 {len(removed_created)} 个本轮新建文件：' if zh else f'Removed {len(removed_created)} created files: ')
+                         + ', '.join(removed_created))
+        if getattr(report, 'already_restored', ()):
+            parts.append((f'此前已恢复 {len(report.already_restored)} 个文件（未重复改写）：' if zh else f'Already restored {len(report.already_restored)} files: ')
+                         + ', '.join(report.already_restored))
+        if report.skipped_modified:
+            parts.append(
+                (f'已保护跳过 {len(report.skipped_modified)} 个冲突/已被用户编辑或占用的文件：' if zh
+                 else f'Skipped {len(report.skipped_modified)} conflicted/modified files: ')
+                + ', '.join(report.skipped_modified)
+            )
+        if getattr(report, 'skipped_created_unconfirmed', ()):
+            parts.append(
+                (f'保留 {len(report.skipped_created_unconfirmed)} 个未确认移除的新建文件：' if zh
+                 else f'Kept {len(report.skipped_created_unconfirmed)} unconfirmed created files: ')
+                + ', '.join(report.skipped_created_unconfirmed)
+            )
+        if report.errors:
+            parts.append(('回滚失败：' if zh else 'Rollback errors: ') + '; '.join(report.errors))
+        summary = '\n'.join(parts) or ('无需恢复的文件。' if zh else 'No files needed restoration.')
+        self._set_transient_status(summary.splitlines()[0])
+        if report.skipped_modified or getattr(report, 'skipped_created_unconfirmed', ()) or report.errors:
+            show_warning(self, '撤销本轮修改' if zh else 'Undo run changes', summary)
+
+    def _on_rollback_worker_finished(self, worker: _RollbackWorker, owner_id: str) -> None:
+        if worker in self._rollback_workers:
+            self._rollback_workers.remove(worker)
+        self._rollback_bubbles.pop(owner_id, None)
+        GLOBAL_WORKSPACE_GATE.release_owner(owner_id)
+        try:
+            worker.deleteLater()
+        except RuntimeError:
+            pass
+        if self._closing and self._agent_worker is None and not self._stale_workers and not self._rollback_workers:
+            self._shutdown_complete = True
+            if self._close_pending:
+                QTimer.singleShot(0, self.close)
 
     def _on_agent_failed(self, task_id: str, error_text: str):
         """工作台 Agent 子线程异常兜底：在主线程复位按钮并提示，绝不闪退。"""
@@ -2811,16 +3253,25 @@ class AgentWorkbenchPanel(QWidget):
         if self._agent_worker is worker:
             self._agent_worker = None
         if worker is not None:
+            cp = getattr(worker, 'checkpoint', None)
+            if cp is not None and hasattr(cp, 'mark_completed'):
+                try:
+                    cp.mark_completed()
+                except Exception:
+                    pass
             try:
                 worker.deleteLater()
             except RuntimeError:
                 pass
         if self._active_task and self._active_task.get('id') == task_id:
             self._active_task = None
+        if task_id:
+            GLOBAL_WORKSPACE_GATE.release_owner(task_id)
         if was_current or self._agent_worker is None:
-            self._clear_transient_status()
+            if not getattr(self, '_save_error_persistent', False):
+                self._clear_transient_status()
             self._clear_stream_preview()
-        if self._closing and self._agent_worker is None and not self._stale_workers:
+        if self._closing and self._agent_worker is None and not self._stale_workers and not self._rollback_workers:
             if self._progress_timer is not None:
                 self._progress_timer.stop()
             if self._bridge is not None:
@@ -2833,7 +3284,7 @@ class AgentWorkbenchPanel(QWidget):
         self._sync_running_state()
 
     def agent_is_running(self) -> bool:
-        return self._agent_worker is not None or bool(self._stale_workers)
+        return self._agent_worker is not None or bool(self._stale_workers) or bool(self._rollback_workers)
 
     def agent_shutdown_cleanup(self) -> bool:
         """Request cancellation and report completion without waiting on the GUI thread."""
@@ -2852,7 +3303,7 @@ class AgentWorkbenchPanel(QWidget):
             active_workers = [w for w in ([self._agent_worker, *self._stale_workers]) if w is not None]
             for worker in active_workers:
                 worker.stop()
-            if not active_workers:
+            if not active_workers and not self._rollback_workers:
                 if self._bridge is not None:
                     self._bridge.deleteLater()
                     self._bridge = None
@@ -2948,8 +3399,11 @@ class AgentWorkbenchPanel(QWidget):
             if kind == 'reasoning_delta':
                 self._stream_holder.thinking.add_delta(content, expand=False)
             else:
-                self._stream_body_text = (self._stream_body_text + content)[:512 * 1024]
-                self._stream_holder.markdown.set_plain_text(self._stream_body_text)
+                remaining = max(0, (512 * 1024) - len(self._stream_body_text))
+                chunk = content[:remaining]
+                if chunk:
+                    self._stream_body_text += chunk
+                    self._stream_holder.append_stream_delta(chunk)
             self.scroll.note_activity()
         except RuntimeError:
             self._stream_holder = None
@@ -3063,8 +3517,8 @@ class AgentWorkbenchPanel(QWidget):
             )
             return
         ext = os.path.splitext(resolved)[1].lower()
-        if ext in _BLOCKED_DIRECT_OPEN_EXTS:
-            # 安全保护：不直接启动可执行文件或脚本，改为在资源管理器中定位
+        if ext not in _SAFE_DIRECT_OPEN_EXTS:
+            # 安全白名单保护：仅允许受控文档/图片/文本直接打开，其余改为在资源管理器中定位
             self._reveal_workspace_artifact(rel_path)
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(resolved))

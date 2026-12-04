@@ -53,16 +53,16 @@ def is_read_query(sql: str) -> bool:
 
 
 _REDACT_JSON_KV = re.compile(
-    r'(["\'])([A-Za-z0-9_.\-]*?(?:password|passwd|pwd|token|secret|authorization|cookie|api[_-]?key|private[_-]?key|credential|jwt|密码|口令|密钥|秘钥|令牌|凭证))\1\s*[:=：]\s*(?:"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|[^\s,;\}\]]+)',
+    r'(["\'])([A-Za-z0-9_.\-]{0,32}(?:password|passwd|pwd|token|secret|authorization|cookie|api[_-]?key|private[_-]?key|credential|jwt|密码|口令|密钥|秘钥|令牌|凭证))\1\s*[:=：]\s*(?:"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|[^\s,;\}\]]+)',
     re.IGNORECASE,
 )
 _REDACT_KV = re.compile(
-    r'([A-Za-z0-9_.\-]*?(?:password|passwd|pwd|token|secret|authorization|cookie|api[_-]?key|private[_-]?key|credential|jwt|密码|口令|密钥|秘钥|令牌|凭证))\s*[=:：]\s*(?:"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|[^\s,;\}\]]+)',
+    r'(?<![A-Za-z0-9_.\-])([A-Za-z0-9_.\-]{0,32}(?:password|passwd|pwd|token|secret|authorization|cookie|api[_-]?key|private[_-]?key|credential|jwt|密码|口令|密钥|秘钥|令牌|凭证))\s*[=:：]\s*(?:"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|[^\s,;\}\]]+)',
     re.IGNORECASE,
 )
 _REDACT_BEARER = re.compile(r'\b(Bearer|Basic)\s+\S+', re.IGNORECASE)
-_REDACT_URL_AUTH = re.compile(r'([a-z][a-z0-9+.-]*://)([^/@\s]+):([^@\s]+)@', re.IGNORECASE)
-_REDACT_ORACLE_AUTH = re.compile(r'(jdbc:oracle:thin:)([^/\s@]+)/([^@\s]+)@', re.IGNORECASE)
+_REDACT_URL_AUTH = re.compile(r'(?<![A-Za-z0-9+.-])([a-z][a-z0-9+.-]{0,15}://)([^/@\s]{1,128}):([^@\s]{1,256})@', re.IGNORECASE)
+_REDACT_ORACLE_AUTH = re.compile(r'(jdbc:oracle:thin:)([^/\s@]{1,128})/([^@\s]{1,256})@', re.IGNORECASE)
 
 MONGO_WRITE_MARKS = (
     'drop', 'deletemany', 'deleteone', 'insert', 'insertone', 'insertmany',

@@ -1713,7 +1713,7 @@ class SettingsPanel(QWidget):
             ssl_value is True if provider == 'deepseek' else bool(ssl_value)
         )
         self.ai_supports_vision.setChecked(bool(cfg.get('supports_vision', False)))
-        self._reload_harness_projects(cfg.get('project_id') or 'prpcar')
+        self._reload_harness_projects(str(cfg.get('project_id') or '').strip())
         self._refresh_ai_provider_surface()
         zh = self.language == 'zh'
         if provider not in ('intranet', 'deepseek'):
@@ -1877,7 +1877,7 @@ class SettingsPanel(QWidget):
             'supports_vision': self.ai_supports_vision.isChecked(),
             'token': token,
             'app_tag': self.ai_app_tag.text().strip(),
-            'project_id': self.ai_project.currentData() or 'prpcar',
+            'project_id': str(self.ai_project.currentData() or '').strip(),
         }
         return normalize_model_item(payload)
 
@@ -1966,15 +1966,25 @@ class SettingsPanel(QWidget):
             return 'clear'
         return 'preserve'
 
-    def _reload_harness_projects(self, current: str = 'prpcar'):
+    def _reload_harness_projects(self, current: str = ''):
         from tools.harness_project import list_projects
+        zh = self.language == 'zh'
         self.ai_project.blockSignals(True)
         self.ai_project.clear()
+        self.ai_project.addItem('不绑定项目（通用模式）' if zh else 'No project (generic)', '')
         for item in list_projects():
             self.ai_project.addItem(str(item.get('name') or item.get('id')), item.get('id'))
-        if self.ai_project.count() == 0:
-            self.ai_project.addItem('车险承保中心', 'prpcar')
-        index = self.ai_project.findData(current)
+        wanted = str(current or '').strip()
+        index = self.ai_project.findData(wanted)
+        if index < 0 and wanted:
+            # Preserve an explicit legacy/missing project_id instead of silently resetting to generic.
+            missing_label = (
+                f'⚠️ 未知项目配置（已失效）：{wanted}'
+                if zh else
+                f'⚠️ Unknown/missing project profile: {wanted}'
+            )
+            self.ai_project.addItem(missing_label, wanted)
+            index = self.ai_project.count() - 1
         self.ai_project.setCurrentIndex(index if index >= 0 else 0)
         self.ai_project.blockSignals(False)
 
@@ -2011,7 +2021,14 @@ class SettingsPanel(QWidget):
         try:
             from tools.harness_project import save_project_tables, scan_mybatis_tables
             tables = scan_mybatis_tables(folder)
-            pid = self.ai_project.currentData() or 'prpcar'
+            pid = str(self.ai_project.currentData() or '').strip()
+            if not pid:
+                show_error(
+                    self,
+                    'PTools Harness',
+                    '请先在上方选择具体项目包，再扫描表名写入。' if zh else 'Select a target project pack before scanning table names.',
+                )
+                return
             save_project_tables(pid, tables)
             show_success(
                 self, 'PTools Harness',

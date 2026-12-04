@@ -102,15 +102,6 @@ class QueryResult:
         object.__setattr__(self, "error_message", str(self.error_message or ""))
 
 
-# Preserve the import/introspection paths used by the existing package API.
-for _type in (
-    AgentEvent, AgentEventEmitter, AgentEventType, AgentRunResult, AgentStatus,
-    AgentTurn, AgentTurnRequest, CancellationToken, ModelDelta, ToolCall, ToolResult,
-):
-    _type.__module__ = __name__
-ModelAdapter.__module__ = __name__
-ToolRegistry.__module__ = __name__
-
 __all__ = [
     "AgentEvent", "AgentEventEmitter", "AgentEventType", "AgentRunResult",
     "AgentStatus", "AgentTurn", "AgentTurnRequest", "CancellationToken",

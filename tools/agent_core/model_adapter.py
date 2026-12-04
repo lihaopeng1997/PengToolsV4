@@ -120,34 +120,64 @@ class _DeadlineReached(Exception):
 
 _PUMP_DONE = object()
 _TOOLS_FALLBACK_CACHE_LOCK = threading.Lock()
-_TOOLS_FALLBACK_MODEL_KEYS: set[str] = set()
+_TOOLS_FALLBACK_TTL_SECONDS = 600.0
+_TOOLS_FALLBACK_MODEL_KEYS: dict[str, float] = {}
 
 
 def _tools_fallback_cache_key(config: Mapping[str, Any]) -> str:
     cfg_id = str(config.get("id") or "").strip()
     base_url = str(config.get("base_url") or "").strip().rstrip("/").lower()
     model = str(config.get("model") or "").strip()
+    cap = str(
+        config.get("agent_capability")
+        or config.get("capability")
+        or config.get("agent_mode")
+        or ""
+    ).strip().lower()
     if not model and not cfg_id:
         return ""
-    return f"{cfg_id}|{base_url}|{model}"
+    return f"{cfg_id}|{base_url}|{model}|{cap}"
+
+
+def _tools_fallback_cached_until(config: Mapping[str, Any]) -> float:
+    """Return the cached monotonic expiry timestamp (0.0 if absent or expired)."""
+    key = _tools_fallback_cache_key(config)
+    if not key:
+        return 0.0
+    now = time.monotonic()
+    with _TOOLS_FALLBACK_CACHE_LOCK:
+        expires_at = _TOOLS_FALLBACK_MODEL_KEYS.get(key)
+        if expires_at is None:
+            return 0.0
+        if now >= expires_at:
+            _TOOLS_FALLBACK_MODEL_KEYS.pop(key, None)
+            return 0.0
+        return expires_at
 
 
 def _is_tools_fallback_cached(config: Mapping[str, Any]) -> bool:
-    key = _tools_fallback_cache_key(config)
-    if not key:
-        return False
-    with _TOOLS_FALLBACK_CACHE_LOCK:
-        return key in _TOOLS_FALLBACK_MODEL_KEYS
+    return _tools_fallback_cached_until(config) > 0.0
 
 
-def _mark_tools_fallback_cached(config: Mapping[str, Any]) -> None:
+def _mark_tools_fallback_cached(config: Mapping[str, Any]) -> float:
     key = _tools_fallback_cache_key(config)
+    now = time.monotonic()
+    expires_at = now + _TOOLS_FALLBACK_TTL_SECONDS
     if not key:
-        return
+        return expires_at
     with _TOOLS_FALLBACK_CACHE_LOCK:
+        expired = [k for k, exp in _TOOLS_FALLBACK_MODEL_KEYS.items() if now >= exp]
+        for k in expired:
+            _TOOLS_FALLBACK_MODEL_KEYS.pop(k, None)
         if len(_TOOLS_FALLBACK_MODEL_KEYS) >= 256:
             _TOOLS_FALLBACK_MODEL_KEYS.clear()
-        _TOOLS_FALLBACK_MODEL_KEYS.add(key)
+        _TOOLS_FALLBACK_MODEL_KEYS[key] = expires_at
+    return expires_at
+
+
+def clear_tools_fallback_cache() -> None:
+    with _TOOLS_FALLBACK_CACHE_LOCK:
+        _TOOLS_FALLBACK_MODEL_KEYS.clear()
 
 
 def _finite_float(value: Any, *, default: float, minimum: float, maximum: float) -> float:
@@ -941,6 +971,24 @@ class ModelAdapter:
 
         return _request_capability(self.config)
 
+    def _is_runtime_tools_fallback_active(self) -> bool:
+        now = time.monotonic()
+        until = float(getattr(self, "_runtime_tools_fallback_until", 0.0) or 0.0)
+        if until > 0.0 and now >= until:
+            self._runtime_tools_fallback_until = 0.0
+            until = 0.0
+        if until > now:
+            return True
+        cached_until = _tools_fallback_cached_until(self.config)
+        if cached_until > now:
+            # P2 fix: inherit exact original cache expiry instead of extending by another full TTL.
+            self._runtime_tools_fallback_until = cached_until
+            return True
+        return False
+
+    def _mark_runtime_tools_fallback(self) -> None:
+        self._runtime_tools_fallback_until = _mark_tools_fallback_cached(self.config)
+
     def _request_body(self, request: AgentTurnRequest) -> dict[str, Any]:
         configured_model = str(self.config.get("model") or "").strip()
         if not configured_model:
@@ -951,12 +999,7 @@ class ModelAdapter:
         messages = [dict(message) for message in request.messages]
         capability = self.effective_capability
         provider = self._provider()
-        runtime_fallback = bool(
-            getattr(self, "_runtime_tools_fallback", False)
-            or _is_tools_fallback_cached(self.config)
-        )
-        if runtime_fallback:
-            self._runtime_tools_fallback = True
+        runtime_fallback = self._is_runtime_tools_fallback_active()
         if capability is not AgentModelCapability.NATIVE_TOOLS or runtime_fallback:
             messages = _messages_without_native_tool_roles(
                 messages,
@@ -1509,10 +1552,23 @@ class ModelAdapter:
                 raise malformed("strict JSON tool_calls must be an array")
             parsed_calls: list[ToolCall] = []
             seen_ids: set[str] = set()
-            for item in raw_calls:
-                if not isinstance(item, Mapping) or set(item) != {"id", "name", "arguments"}:
+            from uuid import uuid4
+            from tools.llm_transport import is_dummy_tool_call_id, normalize_tool_call_id
+
+            strict_prefix = f"strict_{uuid4().hex[:8]}_"
+            for order_idx, item in enumerate(raw_calls):
+                if (
+                    not isinstance(item, Mapping)
+                    or set(item) - {"id", "name", "arguments"}
+                    or "name" not in item
+                    or "arguments" not in item
+                ):
                     raise malformed("strict JSON tool call is invalid")
-                call_id = str(item.get("id") or "").strip()
+                raw_call_id = str(item.get("id") or "").strip()
+                explicit_real_id = bool(raw_call_id) and not is_dummy_tool_call_id(raw_call_id)
+                call_id, _synthesized = normalize_tool_call_id(
+                    raw_call_id, turn_prefix=strict_prefix, order=order_idx,
+                )
                 name = item["name"].strip() if isinstance(item["name"], str) else ""
                 arguments = item.get("arguments")
                 argument_bytes = len(stable_json(arguments).encode("utf-8"))
@@ -1522,7 +1578,7 @@ class ModelAdapter:
                 if argument_bytes > self.max_tool_argument_bytes:
                     raise malformed("strict JSON tool arguments exceed the configured byte limit",
                                     tool_name=name, argument_bytes=argument_bytes, reason="tool_argument_bytes")
-                if (not call_id or not isinstance(arguments, Mapping) or call_id in seen_ids
+                if (not isinstance(arguments, Mapping) or (explicit_real_id and call_id in seen_ids)
                         or parser.finish_reason == "length"):
                     raise malformed("strict JSON tool call is invalid or incomplete",
                                     tool_name=name, argument_bytes=argument_bytes)
@@ -1557,11 +1613,56 @@ class ModelAdapter:
         return turn
 
     @staticmethod
+    def _extract_http_error_hint(error: urllib.error.HTTPError) -> str:
+        """Read a tiny sanitized snippet of a gateway error body for classification only."""
+        raw = b""
+        try:
+            reader = getattr(error, "read", None)
+            if callable(reader):
+                raw = reader(2048) or b""
+        except Exception:
+            raw = b""
+        if not raw:
+            return ""
+        text = raw.decode("utf-8", errors="ignore").strip()
+        if not text:
+            return ""
+        pieces: list[str] = []
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            parsed = None
+        if isinstance(parsed, Mapping):
+            err_obj = parsed.get("error")
+            if isinstance(err_obj, Mapping):
+                for field in ("type", "code", "param", "message"):
+                    val = err_obj.get(field)
+                    if isinstance(val, str) and val.strip():
+                        pieces.append(val.strip())
+            for field in ("type", "code", "detail", "message"):
+                val = parsed.get(field)
+                if isinstance(val, str) and val.strip():
+                    pieces.append(val.strip())
+        if not pieces and not text.lstrip().startswith("<"):
+            pieces.append(text)
+        hint = " ".join(pieces)[:240]
+        if hint:
+            try:
+                from tools.sql_guard import redact_error
+                hint = redact_error(hint)
+            except Exception:
+                pass
+        return hint
+
+    @staticmethod
     def _as_transport_error(error: Exception) -> ModelAdapterError:
         if isinstance(error, ModelAdapterError):
             return error
         if isinstance(error, urllib.error.HTTPError):
-            return ModelTransportError(f"model gateway HTTP {error.code}", status_code=error.code)
+            hint = ModelAdapter._extract_http_error_hint(error)
+            err = ModelTransportError(f"model gateway HTTP {error.code}", status_code=error.code)
+            err.gateway_hint = hint  # internal classification hint, never serialized to logs
+            return err
         return ModelTransportError(
             "model transport failed",
             status_code=_status_code(error),
@@ -1591,18 +1692,11 @@ class ModelAdapter:
 
     @staticmethod
     def _is_tools_rejected_error(error: Exception) -> bool:
+        from tools.llm_transport import classify_tools_rejection
+
         status = _status_code(error)
-        if status not in {400, 422}:
-            return False
-        msg = str(error or "").lower()
-        # Accept explicit tool/function rejection messages or bare HTTP 400/422 gateway errors
-        if not msg or msg.strip() in {f"model gateway http {status}", "model transport failed"}:
-            return True
-        keywords = (
-            "tool", "function", "schema", "unsupported", "not support",
-            "invalid", "unknown field", "unrecognized", "extra_forbidden",
-        )
-        return any(token in msg for token in keywords)
+        hint = str(getattr(error, "gateway_hint", "") or "").strip()
+        return classify_tools_rejection(status, str(error or ""), hint) == "capability_rejected"
 
     def _complete_turn(
         self,
@@ -1640,14 +1734,13 @@ class ModelAdapter:
                 error = wrapped.error
                 if (
                     not wrapped.started
-                    and not getattr(self, "_runtime_tools_fallback", False)
+                    and not self._is_runtime_tools_fallback_active()
                     and self.effective_capability is AgentModelCapability.NATIVE_TOOLS
                     and request.tools
                     and self._is_tools_rejected_error(error)
                     and time.monotonic() < deadline
                 ):
-                    self._runtime_tools_fallback = True
-                    _mark_tools_fallback_cached(self.config)
+                    self._mark_runtime_tools_fallback()
                     log_agent_event(
                         'model_tools_fallback',
                         run_id=request.context.run_id,
@@ -1663,6 +1756,20 @@ class ModelAdapter:
                     attempts += 1
                     log_agent_event('model_retry', run_id=request.context.run_id, retry=attempts,
                                     error_type=type(error).__name__)
+                    from tools.llm_transport import compute_retry_backoff_seconds, sleep_cancelable
+
+                    delay = compute_retry_backoff_seconds(
+                        attempts,
+                        remaining_deadline=deadline - time.monotonic(),
+                    )
+                    if delay > 0 and not sleep_cancelable(
+                        delay,
+                        is_cancelled=lambda: _is_cancelled(cancellation),
+                        deadline=deadline,
+                    ):
+                        if _is_cancelled(cancellation):
+                            raise ModelCancelled() from None
+                        raise ModelDeadlineExceeded() from None
                     continue
                 self.release_run(request.context)
                 if isinstance(error, ModelAdapterError):
@@ -1672,19 +1779,17 @@ class ModelAdapter:
                 # The runner can repair this turn using the last accepted history.
                 raise
             except (SSEProtocolError, StreamingLimitError) as exc:
+                from tools.llm_transport import classify_tools_rejection
+
                 if (
                     isinstance(exc, SSEProtocolError)
-                    and not getattr(self, "_runtime_tools_fallback", False)
+                    and not self._is_runtime_tools_fallback_active()
                     and self.effective_capability is AgentModelCapability.NATIVE_TOOLS
                     and request.tools
                     and time.monotonic() < deadline
-                    and any(
-                        token in str(exc).lower()
-                        for token in ("tool", "function", "parser", "schema", "unsupported", "not support", "extra_forbidden")
-                    )
+                    and classify_tools_rejection(None, str(exc)) == "capability_rejected"
                 ):
-                    self._runtime_tools_fallback = True
-                    _mark_tools_fallback_cached(self.config)
+                    self._mark_runtime_tools_fallback()
                     log_agent_event('model_tools_fallback', run_id=request.context.run_id)
                     continue
                 self.release_run(request.context)
@@ -1756,12 +1861,11 @@ class UrlLibStreamingTransport:
         open_queue: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=1)
 
         def close_response() -> None:
-            close = getattr(response, "close", None)
-            if callable(close):
-                try:
-                    close()
-                except Exception:
-                    pass
+            # Wake blocked Winsock/BufferedReader reads immediately via shared
+            # shutdown+detach primitive instead of contending on response.close().
+            from tools.llm_transport import force_close_http_response
+
+            force_close_http_response(response)
 
         def cancel_watcher() -> None:
             # urllib's read call can be blocked while the server is silent.

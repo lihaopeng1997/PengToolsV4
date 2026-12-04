@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""兼容入口：SQL 草稿转发到 PTools Harness。"""
+"""[Deprecated compatibility shim] 转发到 PTools Harness；新代码请使用 tools.ptools_harness / tools.agent_core。"""
 
 from __future__ import annotations
 

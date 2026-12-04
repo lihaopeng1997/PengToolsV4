@@ -454,12 +454,13 @@ class LogAnalysisWorkspace(QWidget):
         source = self.source.currentData()
         log_agent_event('log_browse_files_open', mode=str(mode or ''), source=str(source or ''))
         if mode == 'history' and source == 'local':
-            paths, _ = QFileDialog.getOpenFileNames(
+            from ui.file_dialog import get_open_file_names
+            paths, _ = get_open_file_names(
                 self,
                 '选择历史日志文件',
                 '',
-                '日志 (*.log *.txt *.gz);;所有文件 (*)',
-                options=QFileDialog.Option.DontUseNativeDialog,
+                '日志文件 (*.log *.txt *.gz);;所有文件 (*.*)',
+                language='zh',
             )
         else:
             if not self.servers.currentData():
@@ -984,12 +985,13 @@ class LogAnalysisWorkspace(QWidget):
     def save_report(self):
         if not self.draft.toPlainText().strip():
             return
-        path, _ = QFileDialog.getSaveFileName(
+        from ui.file_dialog import get_save_file_name
+        path, _ = get_save_file_name(
             self,
             '保存排查报告',
             '日志排查报告.md',
-            'Markdown (*.md)',
-            options=QFileDialog.Option.DontUseNativeDialog,
+            'Markdown 文档 (*.md);;所有文件 (*.*)',
+            language='zh',
         )
         if not path:
             return

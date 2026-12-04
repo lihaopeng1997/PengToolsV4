@@ -1,29 +1,24 @@
 # -*- coding: utf-8 -*-
-"""PTools Harness：PengTools 专属内网任务层。
+"""PTools Harness：PengTools 专属内网快捷任务入口。
 
-任务白名单：sql.draft / sql.optimize / linux.query / mongo.query / redis.query。
-无通用 shell、无全盘文件工具。
+任务白名单：sql.draft / sql.optimize / sql.rollback / linux.query / mongo.query / redis.query。
+无通用 shell、无全盘文件工具；各任务域均经由 ``tools.task_harness`` 路由至专属安全守卫。
 """
 
 from __future__ import annotations
 
-import json
-import re
-
-from tools.ai_harness import strip_markdown_fence
 from tools.harness_project import (
-    active_project_id,
     list_tasks,
-    load_project,
     load_skill_text,
-    project_context,
     resolve_task_file,
 )
-from tools.intranet_llm import IntranetLlmError, chat_completions, is_enabled, load_ai_local
-from tools.linux_guard import inspect_commands
-
-# 内置默认清单仍在 harness_project.DEFAULT_TASKS；此处仅保留兜底回退文案。
-TASKS = {item['task']: item['file'] for item in list_tasks(scope='quick_task') if item['enabled']}
+from tools.intranet_llm import IntranetLlmError
+from tools.task_harness import (
+    TaskGuardError,
+    inspect_task_output,
+    run_quick_task,
+    strip_markdown_fence,
+)
 
 _SQL_FALLBACK = (
     '你是 Oracle SQL 助手。只输出一个 JSON 对象，字段含 summary/intent/objects_used/'
@@ -33,12 +28,44 @@ _SQL_FALLBACK = (
 _OPTIMIZE_FALLBACK = (
     '优化用户给出的 Oracle SQL：更清晰、可维护，保持表名。只输出 SQL。'
 )
+_ROLLBACK_FALLBACK = (
+    '你是资深 OceanBase Oracle / Oracle 数据库发版专家，请根据用户给出的升级 SQL 生成安全、可执行的回滚 SQL。\n'
+    '严格规则：\n'
+    '1. 只输出纯 SQL 与必要的 -- 注释，禁止输出 Markdown 代码块标记或多余解释。\n'
+    '2. 严禁编造升级前原值！对于 UPDATE / DELETE / ALTER MODIFY / DROP 等无法从升级 SQL 得知原值的语句，'
+    '必须使用 /* TODO: 填升级前原值 */ 占位，并在上方用 -- 注释说明需先执行留存查询。\n'
+    '3. 对于 INSERT / INSERT ALL：忽略 SYSDATE、SYSTIMESTAMP、CURRENT_DATE、NEXTVAL 与超长文本字段，'
+    '优先使用主键/唯一业务键字段（如 ID、CODE、POLICYNO、RISKCODE、COMCODE 等）构造精准 DELETE WHERE 条件，并在 -- 注释中标注需人工核对主键。\n'
+    '4. 对于 MERGE INTO：结合 ON 条件拆分「删除本次新增行」的 DELETE 与「还原更新行」的 /* TODO */ 模板。\n'
+    '5. 按安全逆序排列回滚语句：先回滚 DML（DELETE/UPDATE/INSERT），再 DROP INDEX/CONSTRAINT/COLUMN，最后 DROP VIEW/SEQUENCE/TABLE；跳过 COMMIT 与纯 SELECT。\n'
+    '6. 保持表名、Schema、字段名与原升级 SQL 严格一致。'
+)
 _LINUX_FALLBACK = (
     '把用户的自然语言转成 Linux 只读查询命令。'
     '只允许 grep/tail/head/cat/ls/stat/ps/df/free/uptime 等查看命令。'
     '禁止 rm/mv/kill/reboot/chmod 与写文件。'
     '只输出 JSON：{"summary":"...","commands":["..."],"risk":"safe"}。'
 )
+_MONGO_FALLBACK = (
+    '你是 MongoDB 只读查询助手。只输出一个 JSON 对象，字段含 summary/intent/database/collection/'
+    'operation/filter/projection/pipeline/limit/risk_level/warnings。'
+    '只允许 find/count/aggregate 只读查询，禁止 $out/$merge/$where/drop/delete/insert/update。'
+)
+_REDIS_FALLBACK = (
+    '你是 Redis 只读查询助手。只输出一个 JSON 对象，字段含 summary/intent/key/commands/risk_level/warnings。'
+    '只允许 SCAN/TYPE/TTL/GET/HGET/HGETALL/LRANGE/SMEMBERS/ZRANGE 等只读命令，禁止写与管理命令。'
+)
+
+
+def get_tasks() -> dict[str, str]:
+    """动态返回当前启用的快捷任务映射，避免模块导入期静态快照滞后。"""
+    return {item['task']: item['file'] for item in list_tasks(scope='quick_task') if item['enabled']}
+
+
+def __getattr__(name: str):
+    if name == 'TASKS':
+        return get_tasks()
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 
 def _skill_for(task: str, project: dict | None = None) -> str:
@@ -47,71 +74,45 @@ def _skill_for(task: str, project: dict | None = None) -> str:
         raise IntranetLlmError(f'快捷任务不可用：{task}')
     if task == 'sql.optimize':
         fallback = _OPTIMIZE_FALLBACK
+    elif task == 'sql.rollback':
+        fallback = _ROLLBACK_FALLBACK
     elif task == 'linux.query':
         fallback = _LINUX_FALLBACK
+    elif task == 'mongo.query':
+        fallback = _MONGO_FALLBACK
+    elif task == 'redis.query':
+        fallback = _REDIS_FALLBACK
     else:
         fallback = _SQL_FALLBACK
     return load_skill_text(filename, fallback, project=project)
 
 
-def _extract_json_object(text: str) -> dict:
-    raw = strip_markdown_fence(text)
-    try:
-        data = json.loads(raw)
-        if isinstance(data, dict):
-            return data
-    except ValueError:
-        pass
-    match = re.search(r'\{[\s\S]*\}', raw)
-    if match:
-        try:
-            data = json.loads(match.group(0))
-            if isinstance(data, dict):
-                return data
-        except ValueError:
-            pass
-    return {'summary': raw[:500], 'commands': [line.strip() for line in raw.splitlines() if line.strip()], 'risk': 'unknown'}
-
-
-def run_task(task: str, user_text: str, *, context: str = '', cfg=None):
-    """执行一个 PTools 任务。sql.* 返回 str，linux.query 返回 dict。"""
-    name = str(task or '').strip()
-    if resolve_task_file(name, scope='quick_task') is None:
-        raise IntranetLlmError(f'未知任务：{task}')
-    prompt = str(user_text or '').strip()
-    extra = str(context or '').strip()
-    if extra:
-        if len(extra) > 8000:
-            extra = extra[-8000:]
-        prompt = f'{prompt}\n\n---\n上下文：\n{extra}'.strip()
-    if not prompt:
-        raise IntranetLlmError('请先输入自然语言或选中内容')
-    settings = cfg if isinstance(cfg, dict) else load_ai_local()
-    if not is_enabled(settings):
-        raise IntranetLlmError('未启用内网模型，请先在设置中填写 URL 并探测')
-    project = load_project(active_project_id(settings))
-    hint = project_context(project)
-    if hint:
-        prompt = f'{prompt}\n\n---\n项目约定：\n{hint}'.strip()
-    content = chat_completions(
-        [
-            {'role': 'system', 'content': _skill_for(name, project)},
-            {'role': 'user', 'content': prompt},
-        ],
-        cfg=settings,
+def run_task(
+    task: str,
+    user_text: str,
+    *,
+    context: str = '',
+    cfg=None,
+    completion_fn=None,
+    return_structured: bool = False,
+):
+    """执行一个 PTools 快捷任务：sql.* 默认返回纯净受检 SQL str（return_structured=True 返回含风险与警告的 dict）。"""
+    return run_quick_task(
+        task,
+        user_text,
+        context=context,
+        cfg=cfg,
+        skill_resolver=_skill_for,
+        completion_fn=completion_fn,
+        structured_sql=bool(return_structured),
     )
-    if name.startswith('sql.'):
-        return strip_markdown_fence(content)
-    data = _extract_json_object(content)
-    commands = data.get('commands')
-    if not isinstance(commands, list):
-        commands = [str(commands or '').strip()] if commands else []
-    cleaned = [str(item).strip() for item in commands if str(item).strip()]
-    allowed, rejected = inspect_commands(cleaned)
-    return {
-        'summary': str(data.get('summary') or '').strip(),
-        'commands': cleaned,
-        'allowed': allowed,
-        'rejected': rejected,
-        'risk': str(data.get('risk') or 'safe'),
-    }
+
+
+__all__ = [
+    'IntranetLlmError',
+    'TaskGuardError',
+    'get_tasks',
+    'inspect_task_output',
+    'run_task',
+    'strip_markdown_fence',
+]

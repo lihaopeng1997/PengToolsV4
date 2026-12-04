@@ -26,6 +26,8 @@ class ChatView(QScrollArea):
 
     apply_sql_requested = pyqtSignal(str)
     run_sql_requested = pyqtSignal(str)
+    bubble_apply_sql_requested = pyqtSignal(str, str)
+    bubble_run_sql_requested = pyqtSignal(str, str)
     link_clicked = pyqtSignal(str)
     artifact_open_requested = pyqtSignal(str)
     artifact_reveal_requested = pyqtSignal(str)
@@ -122,8 +124,11 @@ class ChatView(QScrollArea):
         bubble.artifact_reveal_requested.connect(self.artifact_reveal_requested.emit)
         bubble.artifact_preview_requested.connect(self.artifact_preview_requested.emit)
         if self._sql_actions:
+            mid = bubble.message_id
             bubble.apply_sql_requested.connect(self.apply_sql_requested.emit)
             bubble.run_sql_requested.connect(self.run_sql_requested.emit)
+            bubble.apply_sql_requested.connect(lambda sql, m=mid: self.bubble_apply_sql_requested.emit(m, sql))
+            bubble.run_sql_requested.connect(lambda sql, m=mid: self.bubble_run_sql_requested.emit(m, sql))
         self.append_widget(bubble, follow=follow)
         return bubble
 

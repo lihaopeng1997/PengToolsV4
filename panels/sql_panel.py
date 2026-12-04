@@ -15,7 +15,8 @@ from PyQt6.QtWidgets import (
 from config import DELIVERY_TEMPLATE, VALIDATION_TEMPLATE, load_last_choices, load_systems, save_systems, update_last_choices
 from tools.sql_tool import (
     build_sql_package, classify_sql_type, export_sql_package,
-    deduplicate_sql_statements, read_file_auto_encoding, validate_oracle_sql,
+    deduplicate_sql_statements, generate_reverse_sql, get_output_path,
+    read_file_auto_encoding, split_mixed_sql, validate_oracle_sql,
     validate_oracle_sql_detailed,
 )
 from tools.release_prep import (
@@ -39,19 +40,28 @@ from ui.date_picker import UnifiedDateEdit
 
 
 class SqlDraftWorker(QThread):
-    completed = pyqtSignal(str)
+    completed = pyqtSignal(object)
     failed = pyqtSignal(str)
 
-    def __init__(self, prompt_text, cfg, task='sql.draft'):
+    def __init__(self, prompt_text, cfg, task='sql.draft', context=''):
         super().__init__()
         self.prompt_text = prompt_text
         self.cfg = cfg
         self.task = task or 'sql.draft'
+        self.context = context or ''
 
     def run(self):
         try:
             from tools.ptools_harness import run_task
-            self.completed.emit(run_task(self.task, self.prompt_text, cfg=self.cfg))
+            self.completed.emit(
+                run_task(
+                    self.task,
+                    self.prompt_text,
+                    context=self.context,
+                    cfg=self.cfg,
+                    return_structured=True,
+                )
+            )
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -60,18 +70,20 @@ class SqlExportWorker(QThread):
     completed = pyqtSignal(object)
     failed = pyqtSignal(str)
 
-    def __init__(self, root, sql, system, environment, date_text):
+    def __init__(self, root, sql, system, environment, date_text, *, rollback_overrides=None):
         super().__init__()
         self.root = root
         self.sql = sql
         self.system = system
         self.environment = environment
         self.date_text = date_text
+        self.rollback_overrides = rollback_overrides
 
     def run(self):
         try:
             self.completed.emit(export_sql_package(
-                self.root, self.sql, self.system, self.environment, self.date_text
+                self.root, self.sql, self.system, self.environment, self.date_text,
+                rollback_overrides=self.rollback_overrides,
             ))
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -99,6 +111,9 @@ class SqlToolPanel(QWidget):
         self._release_loaded = False
         self._draft_worker = None
         self._draft_buffer = ''
+        self._draft_task = 'sql.draft'
+        self._rollback_source = 'rule'  # 'rule' | 'manual' | 'ai'
+        self._updating_rollback_preview = False
         self._release_reload_timer = QTimer(self)
         self._release_reload_timer.setSingleShot(True)
         self._release_reload_timer.setInterval(280)
@@ -122,8 +137,8 @@ class SqlToolPanel(QWidget):
             from ui.page_chrome import make_page_header
             self.guide_btn = make_guide_button(self._start_guided_tour, self.language, self)
             header, self.page_title, self.page_subtitle = make_page_header(
-                '升级准备',
-                '勾选需求，生成 SQL 与发版资料',
+                '发版联动',
+                '整理升级 / 回滚 / 验证 SQL，按需联动发版清单',
                 'release',
                 trailing=self.guide_btn,
             )
@@ -136,8 +151,8 @@ class SqlToolPanel(QWidget):
         self.tabs = QTabWidget()
         self.tabs.setMovable(False)
         apply_module_tabs(self.tabs)
-        self.tabs.addTab(self._create_release_tab(), '')
         self.tabs.addTab(self._create_processing_tab(), '')
+        self.tabs.addTab(self._create_release_tab(), '')
         self.tabs.addTab(self._create_config_tab(), '')
         root.addWidget(self.tabs, 1)
         # 浮层 Loading：不进 layout，避免导出/预览时按钮与分区跳动
@@ -146,29 +161,54 @@ class SqlToolPanel(QWidget):
     def _start_guided_tour(self):
         from ui.guided_tour import start_guided_tour
         zh = self.language == 'zh'
-        steps = [
-            (
-                self.release_date,
-                '第一步：选定升级日期' if zh else 'Step 1: Choose release date',
-                '先确认本次发版日期，系统会自动推荐该日期前后需要参与升级的需求与 BUG。'
-                if zh else
-                'Pick the target release date to load candidate requirements and bugs.',
-            ),
-            (
-                self.tabs.tabBar(),
-                '第二步：勾选需求并核对 SQL' if zh else 'Step 2: Select items & review SQL',
-                '在「升级准备」勾选参与需求后，切到「SQL 整理」按系统核对并清洗脚本，不熟悉路径可在「系统配置」统一维护。'
-                if zh else
-                'Select requirements, then switch to SQL Processing to organize scripts per system.',
-            ),
-            (
-                getattr(self, 'release_export_btn', None) or self.tabs,
-                '第三步：一键生成发版 Excel' if zh else 'Step 3: Export release workbook',
-                '确认清单无误后即可按 23 列标准模板导出生产发版 Excel，无需手工对齐表头。'
-                if zh else
-                'Export the standardized 23-column release Excel workbook in one click.',
-            ),
-        ]
+        if self.tabs.currentIndex() == 0:
+            steps = [
+                (
+                    self.delivery_group,
+                    '第一步：确认系统与输出目录' if zh else 'Step 1: Confirm delivery target',
+                    '选择当前系统、环境（模拟/生产）、日期与输出目录，下方会实时预览目标库表头与相对目录。'
+                    if zh else
+                    'Pick the system, environment, date, and output folder; check the live target preview below.',
+                ),
+                (
+                    self.input_sql,
+                    '第二步：导入或粘贴升级 SQL' if zh else 'Step 2: Import or paste SQL',
+                    '导入 SQL 文件或直接粘贴语句，支持检查 SQL、按规则即时生成升级/回滚/验证脚本。'
+                    if zh else
+                    'Import or paste SQL statements, then run validation and preview.',
+                ),
+                (
+                    self.ai_rollback_btn,
+                    '第三步：回滚 SQL 可编辑且支持 AI 增强' if zh else 'Step 3: Edit or AI-generate rollback SQL',
+                    '回滚预览区可直接手工补填原值；遇到 MERGE、复杂 INSERT/UPDATE 可点「AI 生成回滚」，导出时将原样落盘。'
+                    if zh else
+                    'Edit rollback SQL directly or click AI Rollback for complex statements; exports keep your edits.',
+                ),
+            ]
+        else:
+            steps = [
+                (
+                    self.release_date,
+                    '第一步：选定升级日期' if zh else 'Step 1: Choose release date',
+                    '先确认本次发版日期，系统会自动推荐该日期前后需要参与升级的需求与 BUG。'
+                    if zh else
+                    'Pick the target release date to load candidate requirements and bugs.',
+                ),
+                (
+                    self.tabs.tabBar(),
+                    '第二步：勾选需求并核对 SQL' if zh else 'Step 2: Select items & review SQL',
+                    '在「升级准备」勾选参与需求，或切回「SQL 整理」按系统核对并清洗脚本，不熟悉路径可在「系统配置」统一维护。'
+                    if zh else
+                    'Select requirements or switch to SQL Organize to clean scripts per system.',
+                ),
+                (
+                    getattr(self, 'release_generate', None) or self.tabs,
+                    '第三步：一键生成发版 Excel' if zh else 'Step 3: Export release workbook',
+                    '确认清单无误后即可按 23 列标准模板导出生产发版 Excel，无需手工对齐表头。'
+                    if zh else
+                    'Export the standardized 23-column release Excel workbook in one click.',
+                ),
+            ]
         start_guided_tour(self, steps, module_title='发版联动' if zh else 'Release Link', language=self.language)
 
     def resizeEvent(self, event):
@@ -357,14 +397,15 @@ class SqlToolPanel(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
-        self._ensure_release_candidates()
+        if self.tabs.currentIndex() == 1:
+            self._ensure_release_candidates()
         self._refresh_ai_draft_button()
 
     def _on_sql_tab_changed(self, index):
         if index == 0:
-            self._ensure_release_candidates()
-        if index == 1:
             self._refresh_ai_draft_button()
+        elif index == 1:
+            self._ensure_release_candidates()
 
     def _ensure_release_candidates(self):
         if self._release_loaded:
@@ -651,95 +692,184 @@ class SqlToolPanel(QWidget):
         input_head.addWidget(self.status)
         input_outer.addLayout(input_head)
 
-        # 交付上下文（系统/环境/日期/目录）并入输入区一行，不另开「交付信息」大标题
+        # 左侧交付配置栏：顶标签全宽对齐 + 实时目标摘要（替代杂乱定宽横排）
         self.delivery_group = QFrame()
         self.delivery_group.setObjectName('sql-delivery-zone')
+        self.delivery_group.setMinimumWidth(0)
         delivery = QVBoxLayout(self.delivery_group)
-        delivery.setContentsMargins(0, 0, 0, 0)
-        delivery.setSpacing(8)
-        first = QHBoxLayout()
-        first.setSpacing(8)
+        delivery.setContentsMargins(16, 14, 16, 16)
+        delivery.setSpacing(12)
+
+        def _make_delivery_divider():
+            line = QFrame()
+            line.setObjectName('conn-divider')
+            line.setFrameShape(QFrame.Shape.HLine)
+            return line
+
+        def _make_delivery_field(label_widget, control_widget):
+            label_widget.setObjectName('conn-field-label')
+            label_widget.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            label_widget.setMinimumWidth(0)
+            label_widget.setMaximumWidth(16777215)
+            label_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            block = QWidget()
+            block.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            box = QVBoxLayout(block)
+            box.setContentsMargins(0, 0, 0, 0)
+            box.setSpacing(5)
+            box.addWidget(label_widget)
+            box.addWidget(control_widget)
+            return block
+
+        def _style_delivery_combo(combo, min_w=0):
+            combo.setFixedHeight(30)
+            combo.setMinimumWidth(min_w)
+            combo.setMaximumWidth(16777215)
+            combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(4)
+            view = combo.view()
+            if view is not None:
+                view.setTextElideMode(Qt.TextElideMode.ElideRight)
+
+        # 标题行：交付配置 + 快速跳转「系统配置」
+        delivery_head = QHBoxLayout()
+        delivery_head.setContentsMargins(0, 0, 0, 0)
+        delivery_head.setSpacing(8)
+        self.delivery_title = QLabel('交付配置')
+        self.delivery_title.setObjectName('zone-title')
+        delivery_head.addWidget(self.delivery_title)
+        delivery_head.addStretch(1)
+        self.delivery_config_btn = QPushButton('系统配置')
+        apply_button(self.delivery_config_btn, 'ghost', compact=True)
+        self.delivery_config_btn.setFixedHeight(24)
+        self.delivery_config_btn.clicked.connect(lambda: self.tabs.setCurrentIndex(2))
+        delivery_head.addWidget(self.delivery_config_btn)
+        delivery.addLayout(delivery_head)
+        delivery.addWidget(_make_delivery_divider())
+
+        # 1) 当前系统（全宽）
         self.work_system_label = QLabel()
-        self.work_system_label.setObjectName('field-caption')
-        size_caption(self.work_system_label)
-        first.addWidget(self.work_system_label)
-        # 输入区直接选择系统（与配置页 system_combo 双向同步）
         self.work_system_combo = QComboBox()
-        size_pick_combo(self.work_system_combo)
+        _style_delivery_combo(self.work_system_combo, min_w=0)
         self.work_system_combo.currentIndexChanged.connect(self._on_work_system_changed)
-        first.addWidget(self.work_system_combo)
+        delivery.addWidget(_make_delivery_field(self.work_system_label, self.work_system_combo))
+
         self.work_system_empty = QPushButton()
         self.work_system_empty.setProperty('compactAction', True)
         self.work_system_empty.setObjectName('ghost-btn')
         self.work_system_empty.clicked.connect(lambda: self.tabs.setCurrentIndex(2))
         self.work_system_empty.hide()
-        first.addWidget(self.work_system_empty)
+        delivery.addWidget(self.work_system_empty)
         # 兼容旧 chip 引用
         self.current_system_label = QLabel()
         self.current_system_label.setObjectName('system-chip')
         self.current_system_label.hide()
-        first.addStretch(1)
+
+        # 2) 环境 + 日期（等高两列并排，左右边缘与上下控件齐平）
         self.env_label = QLabel()
-        self.env_label.setObjectName('field-caption')
-        size_caption(self.env_label)
-        first.addWidget(self.env_label)
         self.env_combo = QComboBox()
         self.env_combo.addItems(['模拟环境', '生产环境'])
-        size_enum_combo(self.env_combo)
+        _style_delivery_combo(self.env_combo, min_w=92)
         self.env_combo.currentIndexChanged.connect(self._remember_sql_choices)
-        first.addWidget(self.env_combo)
+        self.env_combo.currentIndexChanged.connect(self._refresh_delivery_summary)
+
         self.date_label = QLabel()
-        self.date_label.setObjectName('field-caption')
-        size_caption(self.date_label)
-        first.addWidget(self.date_label)
         self.date_edit = UnifiedDateEdit(QDate.currentDate())
         self.date_edit.setObjectName('release-date')
         self.date_edit.setDisplayFormat('yyyy-MM-dd')
-        size_date(self.date_edit)
-        first.addWidget(self.date_edit)
-        delivery.addLayout(first)
-        second = QHBoxLayout()
-        second.setSpacing(8)
+        self.date_edit.setFixedHeight(30)
+        self.date_edit.setMinimumWidth(116)
+        self.date_edit.setMaximumWidth(16777215)
+        self.date_edit.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.date_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.date_edit.dateChanged.connect(self._refresh_delivery_summary)
+
+        env_date_row = QHBoxLayout()
+        env_date_row.setContentsMargins(0, 0, 0, 0)
+        env_date_row.setSpacing(10)
+        env_date_row.addWidget(_make_delivery_field(self.env_label, self.env_combo), 1)
+        env_date_row.addWidget(_make_delivery_field(self.date_label, self.date_edit), 1)
+        delivery.addLayout(env_date_row)
+
+        # 3) 输出目录（输入框与「选择」按钮同行贴合）
         self.root_label = QLabel()
-        self.root_label.setObjectName('field-caption')
-        size_caption(self.root_label)
-        second.addWidget(self.root_label)
         self.output_root = QLineEdit(os.path.join(os.path.expanduser('~'), 'Desktop'))
-        size_line(self.output_root, 'path')
+        self.output_root.setFixedHeight(30)
+        self.output_root.setMinimumWidth(0)
+        self.output_root.setMaximumWidth(16777215)
+        self.output_root.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.output_root.setToolTip(self.output_root.text())
+        self.output_root.textChanged.connect(self.output_root.setToolTip)
         self.output_root.editingFinished.connect(self._remember_sql_choices)
-        second.addWidget(self.output_root, 1)
+        self.output_root.textChanged.connect(self._refresh_delivery_summary)
+
         self.root_btn = QPushButton()
-        size_compact_button(self.root_btn)
+        apply_button(self.root_btn, 'secondary', compact=True)
+        self.root_btn.setFixedHeight(30)
+        self.root_btn.setMinimumWidth(56)
+        self.root_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.root_btn.clicked.connect(self._choose_root)
-        second.addWidget(self.root_btn)
-        delivery.addLayout(second)
-        # 路径说明仅在空/异常时显示
+
+        root_input_wrap = QWidget()
+        root_input_wrap.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        root_input_row = QHBoxLayout(root_input_wrap)
+        root_input_row.setContentsMargins(0, 0, 0, 0)
+        root_input_row.setSpacing(6)
+        root_input_row.addWidget(self.output_root, 1)
+        root_input_row.addWidget(self.root_btn, 0)
+        delivery.addWidget(_make_delivery_field(self.root_label, root_input_wrap))
+
+        # 路径说明紧跟在输出目录下方，仅在空/异常时显示
         self.path_note = QLabel()
         self.path_note.setObjectName('path-note')
         self.path_note.setWordWrap(True)
         self.path_note.hide()
         delivery.addWidget(self.path_note)
-        # A fixed initial context rail leaves the right column for SQL and preview.
-        for row in (first, second):
-            while row.count():
-                row.takeAt(0)
-        first.addWidget(self.work_system_label)
-        first.addWidget(self.work_system_combo, 1)
-        second.addWidget(self.env_label)
-        second.addWidget(self.env_combo, 1)
-        date_row = QHBoxLayout()
-        date_row.setSpacing(8)
-        date_row.addWidget(self.date_label)
-        date_row.addWidget(self.date_edit, 1)
-        delivery.addLayout(date_row)
-        delivery.addWidget(self.work_system_empty)
-        delivery.addWidget(self.root_label)
-        self.output_root.setMinimumWidth(0)
-        delivery.addWidget(self.output_root)
-        delivery.addWidget(self.root_btn)
+
+        # 4) 实时导出目标摘要（避免左侧大面积空白，同时直观核对目标库/文件名/目录结构）
+        delivery.addWidget(_make_delivery_divider())
+        summary_head = QHBoxLayout()
+        summary_head.setContentsMargins(0, 0, 0, 0)
+        summary_head.setSpacing(6)
+        self.delivery_preview_title = QLabel('导出目标预览')
+        self.delivery_preview_title.setObjectName('conn-section-title')
+        summary_head.addWidget(self.delivery_preview_title)
+        summary_head.addStretch(1)
+        self.open_root_btn = QPushButton('打开目录')
+        apply_button(self.open_root_btn, 'ghost', compact=True)
+        self.open_root_btn.setFixedHeight(22)
+        self.open_root_btn.clicked.connect(self._open_output_root)
+        summary_head.addWidget(self.open_root_btn)
+        delivery.addLayout(summary_head)
+
+        self.delivery_summary_card = QFrame()
+        self.delivery_summary_card.setObjectName('sql-delivery-summary')
+        summary_body = QVBoxLayout(self.delivery_summary_card)
+        summary_body.setContentsMargins(12, 10, 12, 10)
+        summary_body.setSpacing(8)
+
+        def _make_summary_item(key_attr, val_attr):
+            key_lbl = QLabel()
+            key_lbl.setObjectName('sql-delivery-kv-key')
+            val_lbl = QLabel('—')
+            val_lbl.setObjectName('sql-delivery-kv-val')
+            val_lbl.setWordWrap(True)
+            val_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            setattr(self, key_attr, key_lbl)
+            setattr(self, val_attr, val_lbl)
+            box = QVBoxLayout()
+            box.setContentsMargins(0, 0, 0, 0)
+            box.setSpacing(2)
+            box.addWidget(key_lbl)
+            box.addWidget(val_lbl)
+            summary_body.addLayout(box)
+
+        _make_summary_item('summary_db_key', 'summary_db_val')
+        _make_summary_item('summary_file_key', 'summary_file_val')
+        _make_summary_item('summary_dir_key', 'summary_dir_val')
+        delivery.addWidget(self.delivery_summary_card)
         delivery.addStretch(1)
-        self.delivery_group.setMinimumWidth(0)
-        delivery.setContentsMargins(16, 16, 16, 16)
 
         self.input_sql = QPlainTextEdit()
         self.input_sql.setObjectName('sql-input-editor')
@@ -784,13 +914,35 @@ class SqlToolPanel(QWidget):
         preview_outer = QVBoxLayout(preview_zone)
         preview_outer.setContentsMargins(12, 10, 12, 12)
         preview_outer.setSpacing(8)
+        preview_head = QHBoxLayout()
+        preview_head.setContentsMargins(0, 0, 0, 0)
+        preview_head.setSpacing(8)
         self.preview_label = QLabel('预览')
         self.preview_label.setObjectName('zone-title')
-        preview_outer.addWidget(self.preview_label)
+        preview_head.addWidget(self.preview_label)
+        self.rollback_mode_pill = QLabel('回滚：规则生成')
+        self.rollback_mode_pill.setObjectName('status-pill')
+        size_status_pill(self.rollback_mode_pill)
+        preview_head.addWidget(self.rollback_mode_pill)
+        preview_head.addStretch(1)
+        self.ai_rollback_btn = QPushButton('AI 生成回滚')
+        self.ai_rollback_btn.setProperty('compactAction', True)
+        self.ai_rollback_btn.clicked.connect(self._generate_ai_rollback)
+        preview_head.addWidget(self.ai_rollback_btn)
+        self.reset_rollback_btn = QPushButton('规则重置回滚')
+        self.reset_rollback_btn.setProperty('compactAction', True)
+        self.reset_rollback_btn.setEnabled(False)
+        self.reset_rollback_btn.clicked.connect(self._reset_rollback_to_rule)
+        preview_head.addWidget(self.reset_rollback_btn)
+        preview_outer.addLayout(preview_head)
         self.preview_tabs = QTabWidget()
         apply_module_tabs(self.preview_tabs)
         self.upgrade_preview = self._preview_editor()
-        self.rollback_preview = self._preview_editor()
+        self.rollback_preview = self._preview_editor(read_only=False)
+        self.rollback_preview.setPlaceholderText(
+            '点击「生成预览」按规则生成回滚 SQL，或点击「AI 生成回滚」智能生成；此处可直接编辑，导出时会保留修改。'
+        )
+        self.rollback_preview.textChanged.connect(self._on_rollback_preview_edited)
         self.validation_preview = self._preview_editor()
         self.preview_tabs.addTab(self.upgrade_preview, '')
         self.preview_tabs.addTab(self.rollback_preview, '')
@@ -824,9 +976,54 @@ class SqlToolPanel(QWidget):
 
         # 兼容旧属性名（set_language / 测试）
         self.sql_tool_title = self.input_label
-        self.delivery_zone_title = self.input_label
+        self.delivery_zone_title = self.delivery_title
         self.sql_editor_title = self.preview_label
         return tab
+
+    def _open_output_root(self):
+        root = self.output_root.text().strip() if hasattr(self, 'output_root') else ''
+        if not root or not os.path.isdir(root):
+            show_warning(
+                self,
+                '打开目录' if self.language == 'zh' else 'Open folder',
+                '请先选择存在的输出目录。' if self.language == 'zh' else 'Choose an existing output directory first.',
+            )
+            return
+        from PyQt6.QtCore import QUrl
+        from PyQt6.QtGui import QDesktopServices
+        QDesktopServices.openUrl(QUrl.fromLocalFile(root))
+
+    def _refresh_delivery_summary(self, *_args):
+        if not hasattr(self, 'summary_db_val'):
+            return
+        zh = self.language == 'zh'
+        system = self._get_system()
+        root = self.output_root.text().strip() if hasattr(self, 'output_root') else ''
+        if hasattr(self, 'open_root_btn'):
+            self.open_root_btn.setEnabled(bool(root and os.path.isdir(root)))
+        if not system:
+            self.summary_db_val.setText('未选择系统' if zh else 'No system selected')
+            self.summary_file_val.setText('—')
+            self.summary_dir_val.setText('—')
+            return
+        is_sim = self.env_combo.currentIndex() == 0
+        addr = str(system.get('sim_addr' if is_sim else 'prod_addr') or '').strip()
+        sid = str(system.get('sim_sid' if is_sim else 'prod_sid') or '').strip()
+        user = str(system.get('sim_user' if is_sim else 'prod_user') or '').strip()
+        db_parts = [part for part in (sid, user, addr) if part]
+        self.summary_db_val.setText(' · '.join(db_parts) if db_parts else ('未配置表头信息' if zh else 'Not configured'))
+        author = str(system.get('script_author') or '').strip() or '作者'
+        title = str(system.get('sql_title') or system.get('name') or '').strip() or '系统'
+        self.summary_file_val.setText(f'{author}-【{title}】升级SQL.sql')
+        env_name = self._env_name()
+        date_str = self._date_str()
+        try:
+            rel_path = get_output_path(system, env_name, '升级SQL', 'DML', date_str)
+        except Exception:
+            folder = str(system.get('system_folder') or system.get('name') or '').strip()
+            rel_path = f'{date_str}/{env_name}/DML/{folder}/升级SQL'
+        self.summary_dir_val.setText(rel_path)
+        self.summary_dir_val.setToolTip(os.path.join(root, rel_path) if root else rel_path)
 
     def _refresh_path_note_visibility(self):
         root = self.output_root.text().strip() if hasattr(self, 'output_root') else ''
@@ -846,10 +1043,9 @@ class SqlToolPanel(QWidget):
             self.path_note.hide()
 
     @staticmethod
-    def _preview_editor():
-        from ui.responsive import editor_min_height
+    def _preview_editor(*, read_only=True):
         editor = QPlainTextEdit()
-        editor.setReadOnly(True)
+        editor.setReadOnly(bool(read_only))
         from ui.design_system import mono_font
         editor.setFont(mono_font())
         editor.setMinimumHeight(120)
@@ -988,7 +1184,8 @@ class SqlToolPanel(QWidget):
             )
         # The scrollable SQL workspace keeps all original actions reachable.
         for name in ('clear_btn', 'analyze_btn', 'preview_btn', 'load_btn',
-                     'paste_btn', 'draft_btn', 'optimize_btn', 'export_btn'):
+                     'paste_btn', 'draft_btn', 'optimize_btn', 'ai_rollback_btn',
+                     'reset_rollback_btn', 'export_btn'):
             widget = getattr(self, name, None)
             if widget is not None:
                 widget.show()
@@ -1007,18 +1204,18 @@ class SqlToolPanel(QWidget):
         self.language = language
         zh = language == 'zh'
         if getattr(self, 'page_title', None) is not None:
-            self.page_title.setText('升级准备' if zh else 'Release Prep')
+            self.page_title.setText('发版联动' if zh else 'Release Link')
         if getattr(self, 'page_subtitle', None) is not None:
             self.page_subtitle.setText(
-                '勾选需求，生成 SQL 与发版资料'
+                '整理升级 / 回滚 / 验证 SQL，按需联动发版清单'
                 if zh else
-                'Select requirements, generate SQL and release package'
+                'Organize upgrade / rollback / validation SQL and release packages'
             )
         self.load_btn.setText('导入 SQL' if zh else 'Import SQL')
         self.paste_btn.setText('粘贴 SQL' if zh else 'Paste SQL')
         self.clear_btn.setText('清空' if zh else 'Clear')
-        self.tabs.setTabText(0, '升级准备' if zh else 'Release Prep')
-        self.tabs.setTabText(1, '发版联动' if zh else 'Release Link')
+        self.tabs.setTabText(0, 'SQL 整理' if zh else 'SQL Organize')
+        self.tabs.setTabText(1, '升级准备' if zh else 'Release Prep')
         self.tabs.setTabText(2, '系统配置' if zh else 'Systems')
         if hasattr(self, 'release_steps'):
             self.release_steps.setText(
@@ -1028,10 +1225,21 @@ class SqlToolPanel(QWidget):
             )
         self.input_label.setText('输入' if zh else 'Input')
         self.sql_action_title.setText('导出' if zh else 'Export')
+        if hasattr(self, 'delivery_title'):
+            self.delivery_title.setText('交付配置' if zh else 'Delivery')
+        if hasattr(self, 'delivery_config_btn'):
+            self.delivery_config_btn.setText('系统配置' if zh else 'Systems')
+        if hasattr(self, 'delivery_preview_title'):
+            self.delivery_preview_title.setText('导出目标预览' if zh else 'Export preview')
+        if hasattr(self, 'open_root_btn'):
+            self.open_root_btn.setText('打开目录' if zh else 'Open')
+        if hasattr(self, 'summary_db_key'):
+            self.summary_db_key.setText('目标库表头（SID · 用户 · 地址）' if zh else 'Target DB header')
+            self.summary_file_key.setText('导出文件名示例' if zh else 'Filename example')
+            self.summary_dir_key.setText('相对输出目录' if zh else 'Output subpath')
         self.env_label.setText('环境' if zh else 'Env')
         self.env_combo.setItemText(0, '模拟环境' if zh else 'Simulation')
         self.env_combo.setItemText(1, '生产环境' if zh else 'Production')
-        size_enum_combo(self.env_combo)
         self.date_label.setText('日期' if zh else 'Date')
         self.root_label.setText('输出目录' if zh else 'Output')
         self.root_btn.setText('选择' if zh else 'Browse')
@@ -1054,6 +1262,21 @@ class SqlToolPanel(QWidget):
             self.optimize_btn.setToolTip(
                 '优化当前 SQL，确认后才写入' if zh else 'Optimize current SQL; apply after confirm'
             )
+        if hasattr(self, 'ai_rollback_btn'):
+            self.ai_rollback_btn.setText('AI 生成回滚' if zh else 'AI Rollback')
+            self.ai_rollback_btn.setToolTip(
+                '使用内网 AI 分析升级 SQL（含 MERGE / 复杂 INSERT / UPDATE），生成回滚草案供复核'
+                if zh else
+                'Use intranet AI to generate a rollback SQL draft for review'
+            )
+        if hasattr(self, 'reset_rollback_btn'):
+            self.reset_rollback_btn.setText('规则重置回滚' if zh else 'Reset rollback')
+            self.reset_rollback_btn.setToolTip(
+                '放弃手动/AI 回滚修改，重新按本地规则生成回滚 SQL'
+                if zh else
+                'Discard manual/AI edits and regenerate rollback SQL from rules'
+            )
+        self._update_rollback_mode_pill()
         self._refresh_ai_draft_button()
         self._refresh_path_note_visibility()
         self.identity_group.setTitle('系统与文件名' if zh else 'System & filename')
@@ -1095,7 +1318,6 @@ class SqlToolPanel(QWidget):
             self.work_system_combo.clear()
             self.work_system_combo.addItems([system['name'] for system in self._systems])
             self.work_system_combo.blockSignals(False)
-            size_pick_combo(self.work_system_combo)
         if self._systems:
             self._current_system_idx = min(self._current_system_idx, len(self._systems) - 1)
             self.system_combo.setCurrentIndex(self._current_system_idx)
@@ -1225,6 +1447,7 @@ class SqlToolPanel(QWidget):
             short = f'Sys · {name}'
             tip = f'Configured system: {name}. Switch it in System Configuration.'
         self._set_status_label(self.current_system_label, short, tip, max_chars=16)
+        self._refresh_delivery_summary()
 
     def _add_system(self):
         self._systems.append({
@@ -1326,7 +1549,7 @@ class SqlToolPanel(QWidget):
         return True
 
     def receive_from_requirement(self, title, sql, requirement=None):
-        """需求台账送过来：有 SQL 进整理页，没有则落到升级准备并勾上该条。"""
+        """需求台账送过来：有 SQL 进 SQL 整理页，没有则落到升级准备并勾上该条。"""
         requirement = requirement if isinstance(requirement, dict) else {}
         system_name = str(requirement.get('system') or '').strip()
         if system_name:
@@ -1334,7 +1557,7 @@ class SqlToolPanel(QWidget):
         text = str(sql or '').strip()
         if text:
             self._append_sql_parts([(title, text)], 'paste')
-            self.tabs.setCurrentIndex(1)
+            self.tabs.setCurrentIndex(0)
             return 'sql'
         self.focus_release_requirement(requirement)
         return 'release'
@@ -1358,7 +1581,7 @@ class SqlToolPanel(QWidget):
                 self.release_date.blockSignals(True)
                 self.release_date.setDate(parsed)
                 self.release_date.blockSignals(False)
-        self.tabs.setCurrentIndex(0)
+        self.tabs.setCurrentIndex(1)
         self._load_release_candidates()
 
     def _append_sql_parts(self, parts, source_kind):
@@ -1385,8 +1608,103 @@ class SqlToolPanel(QWidget):
 
     def _clear_sql(self):
         self.input_sql.clear()
-        for editor in (self.upgrade_preview, self.rollback_preview, self.validation_preview):
-            editor.clear()
+        self._updating_rollback_preview = True
+        try:
+            for editor in (self.upgrade_preview, self.rollback_preview, self.validation_preview):
+                editor.clear()
+        finally:
+            self._updating_rollback_preview = False
+        self._set_rollback_source('rule')
+
+    def _set_rollback_source(self, source: str):
+        self._rollback_source = source if source in ('rule', 'manual', 'ai') else 'rule'
+        self._update_rollback_mode_pill()
+
+    def _update_rollback_mode_pill(self):
+        if not hasattr(self, 'rollback_mode_pill'):
+            return
+        zh = self.language == 'zh'
+        mapping = {
+            'rule': (
+                '回滚：规则生成' if zh else 'Rollback: Rules',
+                '当前回滚 SQL 由本地规则生成；可直接在「回滚 SQL」页签手工编辑或点击「AI 生成回滚」。'
+                if zh else
+                'Generated by deterministic rules. Edit directly or click AI Rollback.',
+            ),
+            'manual': (
+                '回滚：已手工编辑' if zh else 'Rollback: Edited',
+                '当前回滚 SQL 已手工修改，导出全部时将直接写出你编辑的内容。'
+                if zh else
+                'Rollback SQL has manual edits that will be exported as-is.',
+            ),
+            'ai': (
+                '回滚：AI 已生成' if zh else 'Rollback: AI draft',
+                '当前回滚 SQL 由内网 AI 生成，可继续编辑微调，导出全部时将直接写出。'
+                if zh else
+                'Generated by intranet AI; review/edit before exporting.',
+            ),
+        }
+        text, tip = mapping.get(self._rollback_source, mapping['rule'])
+        self._set_status_label(self.rollback_mode_pill, text, tip, max_chars=16)
+        if hasattr(self, 'reset_rollback_btn'):
+            self.reset_rollback_btn.setEnabled(self._rollback_source != 'rule')
+
+    def _on_rollback_preview_edited(self):
+        if self._updating_rollback_preview:
+            return
+        if self.rollback_preview.toPlainText().strip():
+            if self._rollback_source == 'rule':
+                self._set_rollback_source('manual')
+        else:
+            self._set_rollback_source('rule')
+
+    def _reset_rollback_to_rule(self):
+        self._set_rollback_source('rule')
+        self._preview_package(force_rule_rollback=True)
+        self.preview_tabs.setCurrentIndex(1)
+
+    def _collect_rollback_overrides(self, sql: str) -> dict | None:
+        """提取预览区中用户手工编辑或 AI 生成的回滚 SQL，供导出与预览复用。"""
+        if self._rollback_source == 'rule':
+            return None
+        raw = self.rollback_preview.toPlainText().strip()
+        if not raw:
+            return None
+        import re
+        # 1) 识别 ===== <relative_path> ===== 或 -- ===== DDL ===== 段落标记
+        marker_re = re.compile(r'^(?:--\s*)?={3,}\s*(.+?)\s*={3,}\s*$', re.MULTILINE)
+        matches = list(marker_re.finditer(raw))
+        if matches:
+            overrides = {}
+            for idx, match in enumerate(matches):
+                key = match.group(1).strip()
+                start = match.end()
+                end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw)
+                body = raw[start:end].strip()
+                if not body:
+                    continue
+                overrides[key] = body
+                upper_key = key.upper()
+                if upper_key in ('DDL', 'DML'):
+                    overrides[upper_key] = body
+                elif f'{os.sep}DDL{os.sep}' in upper_key or '/DDL/' in upper_key or '\\DDL\\' in upper_key:
+                    overrides['DDL'] = body
+                elif f'{os.sep}DML{os.sep}' in upper_key or '/DML/' in upper_key or '\\DML\\' in upper_key:
+                    overrides['DML'] = body
+            if overrides:
+                return overrides
+        # 2) 单段回滚：如果升级 SQL 同时包含 DDL 和 DML，则智能按 DDL/DML 拆成两份回滚
+        split = split_mixed_sql(sql)
+        if split['ddl'].strip() and split['dml'].strip():
+            rb_split = split_mixed_sql(raw)
+            overrides = {}
+            if rb_split['ddl'].strip():
+                overrides['DDL'] = rb_split['ddl'].strip()
+            if rb_split['dml'].strip():
+                overrides['DML'] = rb_split['dml'].strip()
+            if overrides:
+                return overrides
+        return {'ALL': raw}
 
     def _prepared_sql(self):
         return deduplicate_sql_statements(self.input_sql.toPlainText())
@@ -1413,13 +1731,16 @@ class SqlToolPanel(QWidget):
         except Exception:
             ready = False
         tip = '请先在设置中启用内网模型并探测成功' if self.language == 'zh' else 'Enable the intranet model in Settings first'
-        for name in ('draft_btn', 'optimize_btn'):
+        for name in ('draft_btn', 'optimize_btn', 'ai_rollback_btn'):
             btn = getattr(self, name, None)
             if btn is None:
                 continue
             btn.setEnabled(ready)
             if not ready:
                 btn.setToolTip(tip)
+
+    def _generate_ai_rollback(self):
+        self._run_sql_harness('sql.rollback')
 
     def _run_sql_harness(self, task: str):
         from tools.intranet_llm import is_enabled, load_ai_local
@@ -1434,10 +1755,15 @@ class SqlToolPanel(QWidget):
         if not prompt:
             show_warning(
                 self, 'PengTools · SQL',
-                '请先在输入框写需求说明或 SQL。' if zh else 'Enter a requirement note or SQL first.',
+                '请先在输入框填写需要整理的 SQL。' if zh else 'Enter SQL in the input box first.',
             )
             return
-        label = '优化' if task == 'sql.optimize' else '编写'
+        label_map = {
+            'sql.optimize': ('优化', 'Optimize'),
+            'sql.rollback': ('生成回滚 SQL', 'Generate rollback SQL'),
+            'sql.draft': ('编写', 'Draft'),
+        }
+        label = label_map.get(task, ('编写', 'Draft'))[0 if zh else 1]
         if not confirm_action(
             self, 'PengTools · SQL',
             (f'将把当前输入发给内网模型做「{label}」，不会自动导出或写入 SVN。是否继续？'
@@ -1447,17 +1773,38 @@ class SqlToolPanel(QWidget):
             danger=False,
         ):
             return
-        self.draft_btn.setEnabled(False)
-        if hasattr(self, 'optimize_btn'):
-            self.optimize_btn.setEnabled(False)
-        token = self.progress.start_busy(
-            '正在优化 SQL…' if task == 'sql.optimize' and zh else
-            '正在编写 SQL…' if zh else 'Working…'
-        )
+        context = ''
+        if task == 'sql.rollback':
+            cleaned_sql, _ = self._prepared_sql()
+            prompt = cleaned_sql or prompt
+            split = split_mixed_sql(prompt)
+            ctx_parts = []
+            system = self._get_system()
+            if system:
+                ctx_parts.append(f"目标系统：{system.get('name', '')} · 环境：{self._env_name()}")
+            if split['ddl'].strip() and split['dml'].strip():
+                ctx_parts.append(
+                    '当前升级 SQL 同时包含 DDL 和 DML，请分别用以下段落标题分组输出回滚语句：\n'
+                    '-- ===== DDL =====\n<DDL 回滚语句>\n\n-- ===== DML =====\n<DML 回滚语句>'
+                )
+            rule_ref = generate_reverse_sql(prompt).strip()
+            if rule_ref:
+                ctx_parts.append(f'本地规则初稿（仅供参考，请修正和优化）：\n{rule_ref[:3000]}')
+            context = '\n\n'.join(ctx_parts)
+        for name in ('draft_btn', 'optimize_btn', 'ai_rollback_btn'):
+            btn = getattr(self, name, None)
+            if btn is not None:
+                btn.setEnabled(False)
+        busy_text = {
+            'sql.optimize': '正在优化 SQL…' if zh else 'Optimizing SQL…',
+            'sql.rollback': '正在用 AI 生成回滚 SQL…' if zh else 'Generating rollback SQL with AI…',
+        }.get(task, '正在编写 SQL…' if zh else 'Working…')
+        token = self.progress.start_busy(busy_text)
         self._draft_token = token
-        self._draft_worker = SqlDraftWorker(prompt, load_ai_local(), task=task)
+        self._draft_task = task
+        self._draft_worker = SqlDraftWorker(prompt, load_ai_local(), task=task, context=context)
         self._draft_worker.token = token
-        self._draft_worker.completed.connect(lambda text, t=token: self._on_draft_completed(text, token=t))
+        self._draft_worker.completed.connect(lambda text, t=token, tk=task: self._on_draft_completed(text, token=t, task=tk))
         self._draft_worker.failed.connect(lambda msg, t=token: self._on_draft_failed(msg, token=t))
         self._draft_worker.finished.connect(self._on_draft_finished)
         self._draft_worker.start()
@@ -1470,15 +1817,62 @@ class SqlToolPanel(QWidget):
     def _draft_sql_with_intranet(self):
         self._run_sql_harness('sql.draft')
 
-    def _on_draft_completed(self, text, *, token: int | None = None):
+    def _on_draft_completed(self, payload, *, token: int | None = None, task: str | None = None):
         if token is not None and token != getattr(self, '_draft_token', None):
             return
-        self._draft_buffer = str(text or '').strip()
+        active_task = task or getattr(self, '_draft_task', 'sql.draft')
+        warnings: list[str] = []
+        risk_level = ''
+        summary = ''
+        if isinstance(payload, dict):
+            self._draft_buffer = str(payload.get('sql') or '').strip()
+            warnings = [str(w).strip() for w in (payload.get('warnings') or ()) if str(w or '').strip()]
+            risk_level = str(payload.get('risk_level') or '').strip()
+            summary = str(payload.get('summary') or '').strip()
+        else:
+            self._draft_buffer = str(payload or '').strip()
         self.progress.hide_now()
         if not self._draft_buffer:
             show_warning(self, 'PengTools · SQL', '模型没有返回内容。' if self.language == 'zh' else 'Empty draft.')
             return
-        if self._offer_apply_draft(self._draft_buffer):
+        if active_task == 'sql.rollback':
+            zh = self.language == 'zh'
+            if self._offer_apply_draft(
+                self._draft_buffer,
+                title='AI 回滚 SQL 草案' if zh else 'AI rollback SQL draft',
+                hint=(
+                    '确认后将写入下方「回滚 SQL」编辑区（导出全部时将直接采用此内容）；'
+                    'UPDATE / DELETE / MODIFY 的升级前原值务必人工核对并补填。'
+                    if zh else
+                    'Apply writes to the Rollback SQL editor and will be used on export. Verify all pre-upgrade values.'
+                ),
+                confirm_label='写入回滚区' if zh else 'Apply rollback',
+                warnings=warnings,
+                risk_level=risk_level,
+                summary=summary,
+            ):
+                self._updating_rollback_preview = True
+                try:
+                    self.rollback_preview.setPlainText(self._draft_buffer)
+                finally:
+                    self._updating_rollback_preview = False
+                self._set_rollback_source('ai')
+                # 同步刷新升级 SQL 与验证 SQL 预览，保持回滚区 AI 内容不被覆盖
+                self._preview_package(force_rule_rollback=False)
+                self.preview_tabs.setCurrentIndex(1)
+                self._set_status_label(
+                    self.status,
+                    'AI 回滚已就绪' if zh else 'AI rollback ready',
+                    'AI 回滚 SQL 已写入「回滚 SQL」页签，可继续编辑并直接导出',
+                    max_chars=14,
+                )
+            return
+        if self._offer_apply_draft(
+            self._draft_buffer,
+            warnings=warnings,
+            risk_level=risk_level,
+            summary=summary,
+        ):
             self.input_sql.setPlainText(self._draft_buffer)
             self._set_status_label(
                 self.status,
@@ -1497,17 +1891,47 @@ class SqlToolPanel(QWidget):
         self._refresh_ai_draft_button()
         self._draft_worker = None
 
-    def _offer_apply_draft(self, text) -> bool:
+    def _offer_apply_draft(
+        self,
+        text,
+        *,
+        title=None,
+        hint=None,
+        confirm_label=None,
+        warnings=(),
+        risk_level: str = '',
+        summary: str = '',
+    ) -> bool:
         zh = self.language == 'zh'
         dialog = QDialog(self)
-        dialog.setWindowTitle('SQL 草稿' if zh else 'SQL draft')
+        dialog.setWindowTitle(title or ('SQL 草稿' if zh else 'SQL draft'))
         dialog.setModal(True)
-        dialog.setMinimumSize(640, 420)
+        dialog.setMinimumSize(640, 440)
         root = QVBoxLayout(dialog)
-        hint = QLabel('确认后才会写入输入框；取消保持原文。' if zh else 'Apply writes the input box; Cancel keeps the original.')
-        hint.setObjectName('field-hint')
-        hint.setWordWrap(True)
-        root.addWidget(hint)
+        hint_lbl = QLabel(
+            hint or ('确认后仅将下方已校验的纯 SQL 写入输入框；风险提示与警告仅在此处展示，不拼入 SQL。'
+                     if zh else 'Apply writes only the validated SQL below; warnings are displayed separately.')
+        )
+        hint_lbl.setObjectName('field-hint')
+        hint_lbl.setWordWrap(True)
+        root.addWidget(hint_lbl)
+        if summary:
+            sum_lbl = QLabel(('摘要：' if zh else 'Summary: ') + summary)
+            sum_lbl.setWordWrap(True)
+            root.addWidget(sum_lbl)
+        clean_warnings = [str(w).strip() for w in (warnings or ()) if str(w or '').strip()]
+        if risk_level or clean_warnings:
+            warn_lines: list[str] = []
+            if risk_level:
+                risk_map = {'read': '只读查询 (read)', 'write': '写入操作 (write)', 'ddl': '结构变更 (ddl)'}
+                warn_lines.append(('风险分级：' if zh else 'Risk level: ') + (risk_map.get(risk_level, risk_level) if zh else risk_level))
+            for item in clean_warnings:
+                warn_lines.append(f'• {item}')
+            warn_box = QLabel('\n'.join(warn_lines))
+            warn_box.setObjectName('ops-warning')
+            warn_box.setWordWrap(True)
+            warn_box.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            root.addWidget(warn_box)
         editor = QPlainTextEdit()
         from ui.design_system import mono_font
         editor.setFont(mono_font())
@@ -1520,13 +1944,16 @@ class SqlToolPanel(QWidget):
         apply_button(cancel, 'secondary', compact=True)
         cancel.setDefault(True)
         cancel.clicked.connect(dialog.reject)
-        apply = QPushButton('应用草稿' if zh else 'Apply draft')
-        apply_button(apply, 'primary', compact=True)
-        apply.clicked.connect(dialog.accept)
+        apply_btn = QPushButton(confirm_label or ('应用草稿' if zh else 'Apply draft'))
+        apply_button(apply_btn, 'primary', compact=True)
+        apply_btn.clicked.connect(dialog.accept)
         buttons.addWidget(cancel)
-        buttons.addWidget(apply)
+        buttons.addWidget(apply_btn)
         root.addLayout(buttons)
-        return dialog.exec() == QDialog.DialogCode.Accepted
+        try:
+            return dialog.exec() == QDialog.DialogCode.Accepted
+        finally:
+            dialog.deleteLater()
 
     def _analyze(self):
         sql, duplicates = self._prepared_sql()
@@ -1593,19 +2020,32 @@ class SqlToolPanel(QWidget):
             )
         return issues
 
-    def _preview_package(self):
+    def _preview_package(self, *_args, force_rule_rollback: bool = False):
         sql, duplicates = self._prepared_sql()
         system = self._get_system()
         if not sql.strip() or not system:
             return []
-        artifacts = build_sql_package(sql, system, self._env_name(), self._date_str())
+        overrides = None if force_rule_rollback else self._collect_rollback_overrides(sql)
+        artifacts = build_sql_package(
+            sql, system, self._env_name(), self._date_str(),
+            rollback_overrides=overrides,
+        )
         editors = {'upgrade': self.upgrade_preview, 'rollback': self.rollback_preview, 'validation': self.validation_preview}
         for kind, editor in editors.items():
             parts = []
             for artifact in artifacts:
                 if artifact['kind'] == kind:
                     parts.append(f'===== {artifact["relative_path"]} =====\n{artifact["content"]}')
-            editor.setPlainText('\n\n'.join(parts))
+            if kind == 'rollback':
+                self._updating_rollback_preview = True
+                try:
+                    editor.setPlainText('\n\n'.join(parts))
+                finally:
+                    self._updating_rollback_preview = False
+            else:
+                editor.setPlainText('\n\n'.join(parts))
+        if force_rule_rollback:
+            self._set_rollback_source('rule')
         self._set_status_label(
             self.status,
             f'预览 {len(artifacts)} · 去重 {len(duplicates)}' if self.language == 'zh' else f'Preview {len(artifacts)}; -{len(duplicates)} dup',
@@ -1637,10 +2077,14 @@ class SqlToolPanel(QWidget):
             ):
                 return
         self._sync_form()
+        rollback_overrides = self._collect_rollback_overrides(sql)
         self.export_btn.setEnabled(False)
         token = self.progress.start_busy('正在构建 SVN 交付矩阵…' if self.language == 'zh' else 'Building the SVN delivery matrix…')
         self._export_token = token
-        self._export_worker = SqlExportWorker(root, sql, dict(system), self._env_name(), self._date_str())
+        self._export_worker = SqlExportWorker(
+            root, sql, dict(system), self._env_name(), self._date_str(),
+            rollback_overrides=rollback_overrides,
+        )
         self._export_worker.token = token
         self._export_worker.completed.connect(lambda paths, t=token: self._on_export_completed(paths, token=t))
         self._export_worker.failed.connect(lambda msg, t=token: self._on_export_failed(msg, token=t))

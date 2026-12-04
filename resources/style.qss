@@ -1627,6 +1627,22 @@ QFrame#sql-delivery-zone {
     border: 1px solid __BORDER__;
     border-radius: 10px;
 }
+QFrame#sql-delivery-summary {
+    background: __SURFACE_SOFT__;
+    border: 1px solid __BORDER__;
+    border-radius: 8px;
+}
+QLabel#sql-delivery-kv-key {
+    color: __TEXT_MUTED__;
+    font-size: 11px;
+    font-weight: 500;
+    background: transparent;
+}
+QLabel#sql-delivery-kv-val {
+    color: __TEXT_STRONG__;
+    font-size: 12px;
+    background: transparent;
+}
 QFrame#sql-editor-zone {
     background: __SURFACE__;
     border: 1px solid __BORDER_STRONG__;

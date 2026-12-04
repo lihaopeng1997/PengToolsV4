@@ -11,6 +11,8 @@ from sqlglot import ErrorLevel, exp
 from sqlglot.dialects import mysql as _sqlglot_mysql, oracle as _sqlglot_oracle  # noqa: F401
 from sqlglot.errors import SqlglotError
 
+from .parsed_sql import parse_sql_plan
+
 
 POLICY_VERSION = "dc-02"
 
@@ -260,22 +262,26 @@ class SQLPolicy:
         if restricted:
             base_evidence.append("dialect_restricted=true")
 
-        try:
-            statements = sqlglot.parse(
-                normalized_sql,
-                read=normalized_dialect,
-                error_level=ErrorLevel.RAISE,
-            )
-        except ImportError:
-            return SQLDecision(
-                False,
-                "CAPABILITY_UNAVAILABLE",
-                "SQL 解析方言模块不可用",
-                dialect=normalized_dialect,
-                sql=normalized_sql,
-                evidence=tuple(base_evidence + ["parser=sqlglot", "dialect_module_missing"]),
-            )
-        except (SqlglotError, ValueError, TypeError):
+        plan = parse_sql_plan(normalized_sql, normalized_dialect)
+        if not plan.ok:
+            if plan.error_code == "CAPABILITY_UNAVAILABLE":
+                return SQLDecision(
+                    False,
+                    "CAPABILITY_UNAVAILABLE",
+                    "SQL 解析方言模块不可用",
+                    dialect=normalized_dialect,
+                    sql=normalized_sql,
+                    evidence=tuple(base_evidence + ["parser=sqlglot", "dialect_module_missing"]),
+                )
+            if plan.error_code == "MULTI_STATEMENT":
+                return SQLDecision(
+                    False,
+                    "MULTI_STATEMENT",
+                    "只允许执行一条 SQL 语句",
+                    dialect=normalized_dialect,
+                    sql=normalized_sql,
+                    evidence=tuple(base_evidence + [f"statement_count={plan.statement_count}"]),
+                )
             return SQLDecision(
                 False,
                 "SQL_INVALID",
@@ -285,24 +291,13 @@ class SQLPolicy:
                 evidence=tuple(base_evidence + ["parser=sqlglot", "parse_success=false"]),
             )
 
-        statements = [stmt for stmt in statements if stmt is not None]
-        if len(statements) != 1:
-            return SQLDecision(
-                False,
-                "MULTI_STATEMENT",
-                "只允许执行一条 SQL 语句",
-                dialect=normalized_dialect,
-                sql=normalized_sql,
-                evidence=tuple(base_evidence + [f"statement_count={len(statements)}"]),
-            )
-
-        statement = statements[0]
-        tables = _collect_tables(statement)
-        statement_evidence = base_evidence + ["statement_count=1", f"root={type(statement).__name__}"]
+        statement = plan.statement
+        tables = plan.tables
+        statement_evidence = base_evidence + ["statement_count=1", f"root={plan.root_type}"]
         if tables:
             statement_evidence.extend(f"table={table}" for table in tables)
 
-        if not isinstance(statement, exp.Select):
+        if not plan.is_readonly_query_root:
             return SQLDecision(
                 False,
                 "POLICY_DENIED",

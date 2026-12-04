@@ -30,6 +30,15 @@ from config import AI_LOCAL_FILE, ensure_config_dir
 from tools import anthropic_compat
 from tools.agent_core.contracts import CancellationToken
 from tools.agent_core.streaming import ModelStreamParser, SSEModelError, StreamingError
+from tools.llm_transport import (
+    AGENT_MAX_TOKENS_CEILING,
+    CHAT_DEFAULT_MAX_TOKENS,
+    ThinkTagStreamFilter,
+    extract_response_socket,
+    force_close_http_response,
+    normalize_max_tokens,
+)
+from tools.security_redaction import is_sensitive_name
 
 INTRANET_DEFAULT_NAME = 'qianwen3.8'
 INTRANET_DEFAULT_BASE_URL = 'http://10.128.25.142:18002/v1'
@@ -278,10 +287,17 @@ def normalize_ai_local(raw) -> dict:
             minimum=1,
             maximum=8 * 1024 * 1024,
         )
-        try:
-            result['max_tokens'] = max(16, min(8192, int(raw.get('max_tokens') or 8192)))
-        except (TypeError, ValueError):
-            result['max_tokens'] = 8192
+        result['max_tokens'] = normalize_max_tokens(
+            raw.get('max_tokens'),
+            default=CHAT_DEFAULT_MAX_TOKENS,
+            ceiling=AGENT_MAX_TOKENS_CEILING,
+        )
+        if raw.get('agent_max_tokens') not in (None, '', 0):
+            result['agent_max_tokens'] = normalize_max_tokens(
+                raw.get('agent_max_tokens'),
+                default=CHAT_DEFAULT_MAX_TOKENS,
+                ceiling=AGENT_MAX_TOKENS_CEILING,
+            )
         try:
             result['timeout_seconds'] = max(5, min(300, int(raw.get('timeout_seconds') or 120)))
         except (TypeError, ValueError):
@@ -865,8 +881,8 @@ class _StreamFallback(Exception):
     """The streaming attempt cannot be used. Callers retry without stream."""
 
 
-class StreamIdleTimeout(_StreamFallback):
-    """No bytes arrived within the idle gap. This is not a total-duration limit."""
+class StreamIdleTimeout(IntranetLlmError):
+    """No bytes arrived within the idle gap. Never triggers a silent blocking retry."""
 
 
 class StreamInterrupted(_StreamFallback):
@@ -884,70 +900,7 @@ _STREAM_REJECTED = re.compile(
 )
 
 
-class _ThinkSplitter:
-    """Pull ``<think>`` out of text deltas. Visible text never keeps the tags."""
-
-    _OPEN = '<think>'
-    _CLOSE = '</think>'
-
-    def __init__(self) -> None:
-        self._buf = ''
-        self._inside = False
-
-    def feed(self, text: str) -> list[tuple[str, str]]:
-        self._buf += str(text or '')
-        return self._drain(final=False)
-
-    def finish(self) -> list[tuple[str, str]]:
-        return self._drain(final=True)
-
-    def _drain(self, *, final: bool) -> list[tuple[str, str]]:
-        out: list[tuple[str, str]] = []
-        while self._buf:
-            if self._inside:
-                end = self._buf.lower().find(self._CLOSE)
-                if end < 0:
-                    if final:
-                        out.append(('reasoning', self._buf))
-                        self._buf = ''
-                        break
-                    hold = _tag_suffix(self._buf, self._CLOSE)
-                    emit = self._buf[:-len(hold)] if hold else self._buf
-                    self._buf = hold
-                    if emit:
-                        out.append(('reasoning', emit))
-                    break
-                if end:
-                    out.append(('reasoning', self._buf[:end]))
-                self._buf = self._buf[end + len(self._CLOSE):]
-                self._inside = False
-                continue
-            start = self._buf.lower().find(self._OPEN)
-            if start < 0:
-                if final:
-                    out.append(('text', self._buf))
-                    self._buf = ''
-                    break
-                hold = _tag_suffix(self._buf, self._OPEN)
-                emit = self._buf[:-len(hold)] if hold else self._buf
-                self._buf = hold
-                if emit:
-                    out.append(('text', emit))
-                break
-            if start:
-                out.append(('text', self._buf[:start]))
-            self._buf = self._buf[start + len(self._OPEN):]
-            self._inside = True
-        return out
-
-
-def _tag_suffix(text: str, marker: str) -> str:
-    lowered = text.lower()
-    needle = marker.lower()
-    for size in range(min(len(needle) - 1, len(text)), 0, -1):
-        if needle.startswith(lowered[-size:]):
-            return text[-size:]
-    return ''
+_ThinkSplitter = ThinkTagStreamFilter
 
 
 def _emit_delta(on_delta, kind: str, text: str) -> None:
@@ -1001,6 +954,8 @@ def consume_openai_sse(chunks, on_delta=None) -> str:
         # URLs and secrets cannot leak out of the failure.
         if ''.join(texts).strip():
             raise IntranetLlmError(_INCOMPLETE_STREAM) from None
+        if isinstance(exc, StreamIdleTimeout):
+            raise exc from None
         if isinstance(exc, SSEModelError):
             raise IntranetLlmError(redact_llm_error(str(exc))) from None
         if isinstance(exc, _StreamFallback):
@@ -1048,9 +1003,7 @@ def iter_idle_chunks(read_chunk, *, idle_seconds: float, clock=None):
 
 
 def _response_socket(resp):
-    fp = getattr(resp, 'fp', None)
-    raw = getattr(fp, 'raw', None)
-    return getattr(raw, '_sock', None) or getattr(fp, '_sock', None)
+    return extract_response_socket(resp)
 
 
 def _arm_idle_timeout(resp, seconds: float) -> None:
@@ -1082,22 +1035,7 @@ def _cancelable_chat_response(response, cancellation: CancellationToken | None):
             if cancellation.is_cancelled():
                 # A blocked read holds the response's buffer lock. Closing
                 # the underlying handle also wakes a pending Winsock read.
-                sock = _response_socket(response)
-                if sock is not None:
-                    try:
-                        sock.shutdown(socket.SHUT_RDWR)
-                    except (OSError, TypeError, ValueError, NotImplementedError):
-                        pass
-                    try:
-                        socket.close(sock.detach())
-                    except (OSError, TypeError, ValueError, NotImplementedError):
-                        pass
-                    else:
-                        return  # The reading thread closes the response wrapper on exit.
-                try:
-                    response.close()
-                except (OSError, ValueError):
-                    pass
+                force_close_http_response(response)
                 return
 
     watcher = threading.Thread(target=close_on_cancel, name='pengtools-chat-cancel', daemon=True)
@@ -1319,10 +1257,9 @@ def _scrub_nested_value(value, redact_fn, *, depth: int = 0):
     if isinstance(value, list):
         return [_scrub_nested_value(item, redact_fn, depth=depth + 1) for item in value]
     if isinstance(value, dict):
-        from tools.data_center.result_projection import _is_sensitive_name
         cleaned = {}
         for k, v in value.items():
-            if _is_sensitive_name(k, frozenset()):
+            if is_sensitive_name(k, frozenset()):
                 cleaned[k] = '[敏感字段已隐藏]' if v not in (None, '') else v
             else:
                 cleaned[k] = _scrub_nested_value(v, redact_fn, depth=depth + 1)

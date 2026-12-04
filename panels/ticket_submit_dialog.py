@@ -370,11 +370,39 @@ class TicketSubmitDialog(QDialog):
         self.preview.setWordWrap(True)
         content.addWidget(self.preview)
         content.addWidget(QLabel('勾选要写进这份签的需求（多条按每需求一行写入，自动清理旧签残留行）'))
+        search_row = QHBoxLayout()
+        search_row.setContentsMargins(0, 0, 0, 0)
+        search_row.setSpacing(8)
+        self.req_search_edit = QLineEdit()
+        size_line(self.req_search_edit, 'search')
+        self.req_search_edit.setClearButtonEnabled(True)
+        self.req_search_edit.setPlaceholderText('搜索需求编号、标题、拼音或系统…')
+        self.req_search_edit.textChanged.connect(self._filter_requirement_items)
+        self.show_all_req_check = QCheckBox('显示全部系统')
+        self.show_all_req_check.setToolTip('忽略当前签族的系统过滤，列出台账中的全部需求')
+        self.show_all_req_check.toggled.connect(lambda _checked: self._reload_requirements())
+        self.req_select_all_btn = QPushButton('全选可见')
+        apply_button(self.req_select_all_btn, 'ghost', compact=True)
+        self.req_select_all_btn.setAutoDefault(False)
+        self.req_select_all_btn.clicked.connect(self._select_visible_requirements)
+        self.req_clear_btn = QPushButton('清空已选')
+        apply_button(self.req_clear_btn, 'ghost', compact=True)
+        self.req_clear_btn.setAutoDefault(False)
+        self.req_clear_btn.clicked.connect(self._clear_checked_requirements)
+        self.req_count_label = QLabel()
+        self.req_count_label.setObjectName('field-hint')
+        search_row.addWidget(self.req_search_edit, 1)
+        search_row.addWidget(self.show_all_req_check)
+        search_row.addWidget(self.req_select_all_btn)
+        search_row.addWidget(self.req_clear_btn)
+        content.addLayout(search_row)
+        content.addWidget(self.req_count_label)
         self.req_list = QListWidget()
         self.req_list.setProperty('prismDialogList', True)
         self.req_list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.req_list.setMinimumHeight(220 if compact else 280)
         self.req_list.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.req_list.itemChanged.connect(self._on_req_item_changed)
         content.addWidget(self.req_list, 1)
         cfg = QPushButton('配置签库地址…')
         apply_button(cfg, 'secondary', compact=True)
@@ -399,6 +427,9 @@ class TicketSubmitDialog(QDialog):
         self.slot_combo.currentIndexChanged.connect(self._refresh_preview)
         self.owner_edit.textChanged.connect(lambda _t: self._refresh_preview())
         self._selected_ids = set(selected_ids or [])
+        self._checked_ids = set(self._selected_ids)
+        self._user_touched_checks = bool(self._selected_ids)
+        self._hidden_by_profile: list[dict] = []
         self._load_profiles()
         self._apply_last_submit()
 
@@ -440,6 +471,25 @@ class TicketSubmitDialog(QDialog):
             index = self.slot_combo.findData(str(last['slot']))
             if index >= 0:
                 self.slot_combo.setCurrentIndex(index)
+        # 若显式传入了待提签需求（如右键单条/多选提签），且上次使用的签族过滤后不包含它们，
+        # 自动切到第一个包含目标需求的签族，避免目标需求被系统过滤隐藏。
+        if self._selected_ids and self._profiles:
+            cur_profile = self._current_profile() or {}
+            cur_ids = {
+                requirement_identity(r)
+                for r in requirement_candidates_for_profile(self._all_requirements, cur_profile)
+            }
+            if not (cur_ids & self._selected_ids):
+                for idx, candidate_profile in enumerate(self._profiles):
+                    cand_ids = {
+                        requirement_identity(r)
+                        for r in requirement_candidates_for_profile(self._all_requirements, candidate_profile)
+                    }
+                    if cand_ids & self._selected_ids:
+                        self.profile_combo.blockSignals(True)
+                        self.profile_combo.setCurrentIndex(idx)
+                        self.profile_combo.blockSignals(False)
+                        break
         self._reload_requirements()
         if last.get('owner'):
             self.owner_edit.setText(last.get('owner') or '')
@@ -453,23 +503,149 @@ class TicketSubmitDialog(QDialog):
         self.sql_check.setChecked(False)
         self._refresh_preview()
 
+    @staticmethod
+    def _req_search_corpus(req: dict) -> str:
+        sys_parts = req.get('systems') if isinstance(req.get('systems'), list) else []
+        return ' '.join(
+            str(part or '')
+            for part in (req.get('code'), req.get('title'), req.get('system'), *sys_parts, req.get('status'))
+            if part
+        )
+
+    def _on_req_item_changed(self, item: QListWidgetItem):
+        req = item.data(Qt.ItemDataRole.UserRole)
+        rid = requirement_identity(req) if isinstance(req, dict) else ''
+        if rid:
+            self._user_touched_checks = True
+            if item.checkState() == Qt.CheckState.Checked:
+                self._checked_ids.add(rid)
+            else:
+                self._checked_ids.discard(rid)
+        self._refresh_req_count()
+
     def _reload_requirements(self):
         profile = self._current_profile()
         if profile:
             self.owner_edit.setText(profile.get('owner_default') or '')
-        items = requirement_candidates_for_profile(self._all_requirements, profile or {})
+        show_all = bool(getattr(self, 'show_all_req_check', None) and self.show_all_req_check.isChecked())
+        profile_items = requirement_candidates_for_profile(self._all_requirements, profile or {})
+        profile_ids = {requirement_identity(r) for r in profile_items}
+        if show_all:
+            items = list(self._all_requirements)
+            self._hidden_by_profile = []
+        else:
+            # 显式传入的待提签需求（如右键提签）即便系统不在当前签族里也必须展示并预勾选
+            items = list(profile_items)
+            extra_selected = [
+                r for r in self._all_requirements
+                if requirement_identity(r) in self._selected_ids and requirement_identity(r) not in profile_ids
+            ]
+            items = extra_selected + items
+            shown_ids = {requirement_identity(r) for r in items}
+            self._hidden_by_profile = [
+                r for r in self._all_requirements
+                if requirement_identity(r) not in shown_ids
+            ]
+
+        # 排序：先按最近修改/创建时间倒序，再把已勾选需求置顶，刚改完名称或编码的需求立刻在顶部可见
+        items.sort(key=lambda r: str(r.get('updated_at') or r.get('created_at') or ''), reverse=True)
+        if self._user_touched_checks:
+            items.sort(key=lambda r: 0 if requirement_identity(r) in self._checked_ids else 1)
+
         self.req_list.blockSignals(True)
         self.req_list.clear()
+        first_checked = None
         for req in items:
-            label = ' '.join(part for part in (req.get('code'), req.get('title')) if part) or '未命名'
+            rid = requirement_identity(req)
+            base_label = ' '.join(part for part in (req.get('code'), req.get('title')) if part) or '未命名'
+            sys_names = [
+                str(s).strip()
+                for s in (req.get('systems') if isinstance(req.get('systems'), list) else ([req.get('system')] if req.get('system') else []))
+                if str(s).strip()
+            ]
+            if rid not in profile_ids and sys_names:
+                label = f"{base_label}  [{' / '.join(sys_names)}]"
+            else:
+                label = base_label
             item = QListWidgetItem(label)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            checked = not self._selected_ids or requirement_identity(req) in self._selected_ids
+            checked = (not self._user_touched_checks) or (rid in self._checked_ids)
             item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
             item.setData(Qt.ItemDataRole.UserRole, req)
+            item.setData(Qt.ItemDataRole.UserRole + 1, self._req_search_corpus(req))
+            if sys_names:
+                item.setToolTip(f"{base_label}\n系统：{'、'.join(sys_names)}")
             self.req_list.addItem(item)
+            if checked and first_checked is None:
+                first_checked = item
         self.req_list.blockSignals(False)
+        self._filter_requirement_items()
+        if first_checked is not None and not first_checked.isHidden():
+            self.req_list.scrollToItem(first_checked)
         self._refresh_preview()
+
+    def _filter_requirement_items(self, _text: str = ''):
+        from tools.pinyin_search import match_query
+        query = self.req_search_edit.text().strip() if hasattr(self, 'req_search_edit') else ''
+        for index in range(self.req_list.count()):
+            item = self.req_list.item(index)
+            if not query:
+                item.setHidden(False)
+                continue
+            haystack = str(item.data(Qt.ItemDataRole.UserRole + 1) or item.text() or '')
+            item.setHidden(not match_query(haystack, query))
+        self._refresh_req_count()
+
+    def _select_visible_requirements(self):
+        self._user_touched_checks = True
+        self.req_list.blockSignals(True)
+        for index in range(self.req_list.count()):
+            item = self.req_list.item(index)
+            if not item.isHidden():
+                item.setCheckState(Qt.CheckState.Checked)
+                req = item.data(Qt.ItemDataRole.UserRole)
+                rid = requirement_identity(req) if isinstance(req, dict) else ''
+                if rid:
+                    self._checked_ids.add(rid)
+        self.req_list.blockSignals(False)
+        self._refresh_req_count()
+
+    def _clear_checked_requirements(self):
+        self._user_touched_checks = True
+        self._checked_ids.clear()
+        self.req_list.blockSignals(True)
+        for index in range(self.req_list.count()):
+            self.req_list.item(index).setCheckState(Qt.CheckState.Unchecked)
+        self.req_list.blockSignals(False)
+        self._refresh_req_count()
+
+    def _refresh_req_count(self):
+        if not hasattr(self, 'req_count_label'):
+            return
+        total = self.req_list.count()
+        checked = 0
+        visible = 0
+        for index in range(total):
+            item = self.req_list.item(index)
+            if item.checkState() == Qt.CheckState.Checked:
+                checked += 1
+            if not item.isHidden():
+                visible += 1
+        query = self.req_search_edit.text().strip() if hasattr(self, 'req_search_edit') else ''
+        hidden_other = len(self._hidden_by_profile)
+        extra = ''
+        if hidden_other > 0:
+            if query:
+                from tools.pinyin_search import match_query
+                hidden_hits = sum(1 for r in self._hidden_by_profile if match_query(self._req_search_corpus(r), query))
+                if hidden_hits > 0:
+                    extra = f' · 其他系统另有 {hidden_hits} 条匹配（勾选「显示全部系统」可查看）'
+            else:
+                extra = f' · 另有 {hidden_other} 条属其他系统（勾选「显示全部系统」可查看）'
+        if visible < total:
+            self.req_count_label.setText(f'已选 {checked} · 当前匹配 {visible}/{total}{extra}')
+        else:
+            self.req_count_label.setText(f'已选 {checked}/{total}{extra}')
 
     def _checked_requirements(self):
         result = []

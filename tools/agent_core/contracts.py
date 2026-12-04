@@ -245,6 +245,9 @@ class AgentEventType(str, Enum):
     TOOL_CALL = "tool_call"
     TOOL_STARTED = "tool_started"
     TOOL_RESULT = "tool_result"
+    APPROVAL_REQUIRED = "approval_required"
+    PLAN_SUBMITTED = "plan_submitted"
+    CONTEXT_COMPACTED = "context_compacted"
     BUDGET = "budget"
     NEEDS_CLARIFICATION = "needs_clarification"
     FINAL = "final"
@@ -368,18 +371,54 @@ class CancellationToken:
     arrive after the run has become inactive.
     """
 
-    __slots__ = ("_event", "_lock", "_reason")
+    __slots__ = ("_event", "_lock", "_reason", "_listeners")
 
     def __init__(self) -> None:
         self._event = threading.Event()
         self._lock = threading.Lock()
         self._reason = "cancelled"
+        self._listeners: list[Callable[[str], None]] = []
 
     def cancel(self, reason: str = "cancelled") -> None:
+        callbacks: list[Callable[[str], None]] = []
+        actual_reason = ""
         with self._lock:
             if not self._event.is_set():
                 self._reason = str(reason) or "cancelled"
+                actual_reason = self._reason
                 self._event.set()
+                callbacks = list(self._listeners)
+                self._listeners.clear()
+        for callback in callbacks:
+            try:
+                callback(actual_reason)
+            except Exception:
+                pass
+
+    def add_listener(self, callback: Callable[[str], None]) -> None:
+        """Register a one-shot listener notified immediately on cancellation."""
+        if not callable(callback):
+            return
+        already = False
+        actual_reason = ""
+        with self._lock:
+            if self._event.is_set():
+                already = True
+                actual_reason = self._reason
+            else:
+                self._listeners.append(callback)
+        if already:
+            try:
+                callback(actual_reason)
+            except Exception:
+                pass
+
+    def remove_listener(self, callback: Callable[[str], None]) -> None:
+        with self._lock:
+            try:
+                self._listeners.remove(callback)
+            except ValueError:
+                pass
 
     def is_cancelled(self) -> bool:
         return self._event.is_set()
@@ -451,9 +490,11 @@ class AgentRunResult:
     error: str | None = None
     budget: Mapping[str, Any] = field(default_factory=dict)
     failure_reason: str | None = None
+    terminal_kind: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "events", tuple(self.events))
         object.__setattr__(self, "messages", tuple(dict(message) for message in self.messages))
         object.__setattr__(self, "tool_results", tuple(self.tool_results))
         object.__setattr__(self, "budget", _copy_mapping(self.budget))
+        object.__setattr__(self, "terminal_kind", str(self.terminal_kind or self.failure_reason or self.status.value))

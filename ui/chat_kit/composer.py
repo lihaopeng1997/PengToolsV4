@@ -85,6 +85,69 @@ def install_autogrow_plain_edit(
     return flt
 
 
+class ImeEnterGuard(QObject):
+    """Shared IME preedit-aware Enter-to-send filter for plain text composers.
+
+    Ensures pressing Enter while a Chinese/CJK IME candidate window is open
+    commits the composed word instead of prematurely triggering send.
+    """
+
+    def __init__(
+        self,
+        edit: QPlainTextEdit,
+        on_send,
+        *,
+        can_send=None,
+        newline_modifiers=None,
+    ) -> None:
+        super().__init__(edit)
+        self._edit = edit
+        self._on_send = on_send
+        self._can_send = can_send
+        self._newline_modifiers = (
+            newline_modifiers
+            if newline_modifiers is not None
+            else (Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.AltModifier)
+        )
+        self._composing = False
+        edit.installEventFilter(self)
+
+    @property
+    def is_composing(self) -> bool:
+        return self._composing
+
+    def eventFilter(self, watched, event):  # noqa: N802
+        if watched is self._edit:
+            ev_type = event.type()
+            if ev_type == QEvent.Type.InputMethod:
+                self._composing = bool(event.preeditString())
+            elif ev_type == QEvent.Type.FocusOut:
+                self._composing = False
+            elif ev_type == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
+                if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                    if self._composing or bool(event.modifiers() & self._newline_modifiers):
+                        return False
+                    if event.isAutoRepeat():
+                        return True
+                    if self._can_send is None or bool(self._can_send()):
+                        self._on_send()
+                    return True
+        return super().eventFilter(watched, event)
+
+
+def install_ime_enter_guard(
+    edit: QPlainTextEdit,
+    on_send,
+    *,
+    can_send=None,
+    newline_modifiers=None,
+) -> ImeEnterGuard:
+    """Install shared IME-safe Enter-to-send handling on a QPlainTextEdit."""
+    guard = ImeEnterGuard(edit, on_send, can_send=can_send, newline_modifiers=newline_modifiers)
+    edit._ime_enter_guard = guard
+    return guard
+
+
 class ModelPillButton(QPushButton):
     """胶囊式模型选择器（点击向上弹出模型菜单，选定后在输入框左下方实时展示当前模型）。"""
 

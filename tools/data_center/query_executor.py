@@ -12,6 +12,7 @@ import time
 from typing import Any
 
 from .contracts import CancellationToken, QueryRequest, QueryResult, ToolResult
+from .safe_diag import SafeDbDiagnosticExtractor
 from .session_manager import Session, SessionManager
 from .sql_policy import SQLDecision, SQLPolicy
 
@@ -116,6 +117,7 @@ class _Task:
     future: Future[QueryResult] | None = None
     timed_out: bool = False
     timer: threading.Timer | None = None
+    driver: Any = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -329,17 +331,21 @@ class QueryExecutor:
         """Request cooperative cancellation and suppress late callbacks."""
 
         qid = str(query_id or "").strip()
+        driver: Any = None
         with self._lock:
             task = self._tasks.get(qid)
             if task is None:
                 return False
             if str(reason or "").strip().casefold() == "timeout":
                 task.timed_out = True
+            driver = task.driver
             _cancel_token(task.token, reason)
             future = task.future
             if future is not None and future.cancel():
                 self._tasks.pop(qid, None)
-            return True
+        if driver is not None:
+            _cancel_driver(driver)
+        return True
 
     cancel_query = cancel
     stop = cancel
@@ -349,24 +355,48 @@ class QueryExecutor:
             task = self._tasks.get(str(query_id or "").strip())
             return task is not None and (task.future is None or not task.future.done())
 
+    def pending_retired_count(self) -> int:
+        """Number of active/unwound tasks whose drivers have not finished closing yet."""
+        with self._lock:
+            return len(self._tasks)
+
     def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
         with self._lock:
             if self._shutdown:
                 return
             self._shutdown = True
             tasks = tuple(self._tasks.values())
+            drivers = [task.driver for task in tasks if task.driver is not None]
         for task in tasks:
             _cancel_token(task.token, "executor_shutdown")
+        if wait:
+            for driver in drivers:
+                _cancel_driver(driver)
+        else:
+            # Never block a non-blocking shutdown caller if a third-party DB driver's
+            # cancel() stalls on a dead socket; dispatch bounded daemon cancel helpers.
+            for idx, driver in enumerate(drivers):
+                helper = threading.Thread(
+                    target=_cancel_driver,
+                    args=(driver,),
+                    name=f"dc-driver-cancel-{idx}",
+                    daemon=True,
+                )
+                helper.start()
         self._pool.shutdown(wait=wait, cancel_futures=cancel_futures)
 
     close = shutdown
 
     def _deadline_cancel(self, task: _Task) -> None:
+        driver: Any = None
         with self._lock:
             if self._tasks.get(task.spec.query_id) is not task:
                 return
             task.timed_out = True
+            driver = task.driver
         _cancel_token(task.token, "timeout")
+        if driver is not None:
+            _cancel_driver(driver)
 
     def _run(self, task: _Task) -> QueryResult:
         spec = task.spec
@@ -394,6 +424,8 @@ class QueryExecutor:
             driver = _create_driver(factory, session)
             if driver is None:
                 return _failure_result("CAPABILITY_UNAVAILABLE", spec.query_id)
+            with self._lock:
+                task.driver = driver
             if _is_cancelled(task.token):
                 return _terminal(task, "CANCELLED")
             query = ReadOnlyQuery(
@@ -451,15 +483,26 @@ class QueryExecutor:
                 return _terminal(task, "TIMEOUT")
             if _is_cancelled(task.token):
                 return _terminal(task, "CANCELLED")
+            safe_diag = str(getattr(exc, "safe_diagnostic", "") or "").strip()
+            if not safe_diag:
+                extracted = SafeDbDiagnosticExtractor.extract(exc)
+                if extracted is not None:
+                    safe_diag = extracted.format_for_model()
+            if safe_diag:
+                return _failure_result("QUERY_FAILED", spec.query_id, f"SAFE_DIAG:{safe_diag}")
             return _failure_result("QUERY_FAILED", spec.query_id, _sanitize_sql_diagnostic(exc))
         finally:
             if timer is not None:
                 timer.cancel()
-            if driver is not None:
-                _close_driver(driver)
             with self._lock:
-                if self._tasks.get(spec.query_id) is task:
-                    self._tasks.pop(spec.query_id, None)
+                task.driver = None
+            try:
+                if driver is not None:
+                    _close_driver(driver)
+            finally:
+                with self._lock:
+                    if self._tasks.get(spec.query_id) is task:
+                        self._tasks.pop(spec.query_id, None)
 
     def _approved_sql(self, spec: QuerySpec, session: Session, supplied: SQLDecision | None) -> str | None:
         decision = supplied
@@ -861,6 +904,19 @@ def _sanitize_sql_diagnostic(raw: Any) -> str:
     prefix = "SQL 执行报错：" if not text.startswith("SQL 执行") else ""
     combined = f"{prefix}{text}"
     return combined[:200]
+
+
+def _cancel_driver(driver: Any) -> None:
+    if driver is None:
+        return
+    for name in ("cancel", "request_cancel"):
+        method = getattr(driver, name, None)
+        if callable(method):
+            try:
+                method()
+            except Exception:
+                pass
+            return
 
 
 def _failure_result(code: str, query_id: str = "", error_message: str = "") -> QueryResult:

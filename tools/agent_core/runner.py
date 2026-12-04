@@ -15,9 +15,7 @@ from copy import deepcopy
 import json
 import logging
 import math
-import threading
 import time
-import unicodedata
 import uuid
 from typing import Any, Callable
 
@@ -42,6 +40,19 @@ from .contracts import (
     ToolResult,
     stable_json,
 )
+from .deadline import RunDeadlineToken
+from .hooks import (
+    BeforeTurnOutcome,
+    DefaultHarnessHooks,
+    HarnessHooks,
+    HookDecision,
+    LegacyCallbackHookAdapter,
+    NoToolDecision,
+    PostToolAction,
+    TurnLoopSnapshot,
+    VerifyOutcome,
+    unfinished_work_announcement,
+)
 from .model_adapter import MalformedToolCallError, ModelDeadlineExceeded, ModelTransportError
 from .request_budget import RequestInputLimitExceeded
 from .streaming import ToolArgumentsError
@@ -50,15 +61,6 @@ from .text_protocol import has_text_tool_syntax, prepare_text_tool_calls, resolv
 logger = get_logger(__name__)
 
 
-# A model that only announces the next step is not finished. Continue in this
-# same run instead of returning that sentence as the answer.
-_CONTINUE_ANNOUNCEMENT = (
-    "请直接调用工具继续执行，不要只描述计划。"
-)
-_CONTINUE_EMPTY = (
-    "上一条没有可见回答，也没有成功的查询结果。"
-    "请调用工具查出数据后再用简短中文回答，不要空回复。"
-)
 _REPAIR_PARSE = (
     "上一条的工具调用格式无法识别，不能当作最终回答。"
     "请改用完整标记重新调用允许的工具："
@@ -75,91 +77,17 @@ _TOOL_FAILURE_TEXT = {
     "empty_output": "模型没有输出内容",
 }
 _MAX_TOOL_FORMAT_RETRIES = 2
-_MAX_ANNOUNCEMENT_CONTINUATIONS = 2
-# A host may reject a text answer as structurally incomplete (for example a
-# heading and an event ID with no cause or next step).  The reason is carried
-# into one more turn so the model can repair its own answer.
-_CONTINUE_INCOMPLETE_PREFIX = "上一条回答不完整："
-_CONTINUE_INCOMPLETE = (
-    _CONTINUE_INCOMPLETE_PREFIX
-    + "{reason}。请重新给出完整回答，包含已确认现象、可能原因、缺失证据和下一步检查；"
-    "不要只补一句结论，没有把握的部分明确标注为推断。"
-)
-_COLON_MARKERS = ("让我", "我来", "我再", "接下来", "继续读", "继续看", "继续查", "继续分析", "先读", "先看", "我先", "现在我将", "下面我", "我需要")
-_LOOSE_PREFIXES = (
-    "让我", "我来", "我先", "我再", "我需要", "现在我将", "现在我来", "现在我",
-    "接下来我", "接下来让", "接下来", "下面我", "下面让", "好的，我", "好的，让",
-    "明白，我", "明白了，我", "需要继续",
-)
-_DIRECT_ACTION_PREFIXES = (
-    "先看", "先读", "先查", "先检查", "先查看", "先了解",
-    "继续看", "继续读", "继续查", "继续查看", "继续读取", "继续分析", "继续检查",
-    "接下来看", "接下来读", "接下来查", "接下来查看", "接下来读取", "接下来分析",
-)
-_ACTION_STARTS = ("查", "搜", "看", "读", "检查", "分析", "核对", "验证", "执行", "调用", "确认", "定位", "打开", "获取", "尝试", "了解", "浏览")
-_CONTINUE_STUB_AFTER_TOOLS = (
-    "你刚才只输出了一句简短过渡语，既没有调用工具也没有给出完整分析结论。"
-    "如果还需要继续读取代码或搜索文件，请立刻输出工具调用；"
-    "如果现有证据已经足够，请直接输出完整、结构化的最终结论（包含关键类/方法/计算流程）。"
-)
-_COLON_ONLY_PREFIXES = ("下面", "接下来")
-_MAX_UNFINISHED_CONTINUATIONS = 3
 
 
-def unfinished_work_announcement(text: str) -> bool:
-    """Short turn that only announces the next action (e.g. after a period/comma) and stops without calling a tool."""
-
-    body = str(text or "").strip()
-    if not body or len(body) > 240 or body.count("\n") > 2:
-        return False
-    if body[-1] in ":：" and (
-        any(marker in body for marker in _COLON_MARKERS)
-        or body.startswith(_COLON_ONLY_PREFIXES)
-    ):
-        return True
-    # Inspect both the full text and the trailing sentence/clause after 。/！/；/，/\n
-    # so turns like "找到了批改保费计算相关的文件。让我读取核心的批改计算服务和API。" continue automatically.
-    core = body.rstrip("。 ")
-    if not core or body.endswith(("！", "!", "？", "?")):
-        return False
-    clauses = [body]
-    import re as _re
-    parts = [p.strip() for p in _re.split(r"[。；;，,\n]+", core) if p.strip()]
-    if parts:
-        last_part = parts[-1]
-        tail_punct = "。" if body.endswith("。") else ""
-        candidate = last_part + tail_punct
-        if candidate not in clauses:
-            clauses.append(candidate)
-    for idx, clause in enumerate(clauses):
-        clean_clause = clause.strip()
-        if not clean_clause:
-            continue
-        if clean_clause.startswith(_DIRECT_ACTION_PREFIXES):
-            if clean_clause[-1] == "。" or not unicodedata.category(clean_clause[-1]).startswith("P"):
-                return True
-        action = next((clean_clause[len(prefix):].lstrip() for prefix in _LOOSE_PREFIXES if clean_clause.startswith(prefix)), "")
-        if not action:
-            continue
-        if idx == 0 and any(mark in action.rstrip("。") for mark in "。，,；;\n"):
-            continue
-        if action.startswith(_ACTION_STARTS) or action.startswith(("重新", "继续", "先", "进一步", "深入", "全面")):
-            if clean_clause[-1] == "。":
-                return True
-            if not unicodedata.category(clean_clause[-1]).startswith("P"):
-                return True
-    return False
-
-
-def _intranet_soft_mode() -> bool:
-    """In intranet mode an incomplete answer is annotated, not retried."""
-
-    try:
-        from tools.intranet_mode import is_intranet_open
-        return bool(is_intranet_open())
-    except Exception as exc:
-        logger.debug('INTRANET_MODE_CHECK_FAILED: %s', type(exc).__name__)
-        return False
+def _bounded_assistant_draft(raw: str, *, head: int = 600, tail: int = 600) -> str:
+    """Keep a bounded assistant draft so retry prompts preserve strict role alternation."""
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        return "[工具调用格式异常，未解析成功]"
+    if len(cleaned) <= head + tail + 32:
+        return cleaned
+    omitted = len(cleaned) - head - tail
+    return f"{cleaned[:head]}\n…（已省略中间 {omitted} 字）…\n{cleaned[-tail:]}"
 
 
 # Identical consecutive read-only calls: remind on the 3rd, stop on the 5th.
@@ -234,7 +162,12 @@ def _definition_name(item: Any) -> str:
     return ""
 
 
-def _tool_format_feedback(error: MalformedToolCallError, allowed_names: set[str]) -> tuple[dict, str]:
+def _tool_format_feedback(
+    error: MalformedToolCallError,
+    allowed_names: set[str],
+    *,
+    extra_hint: str = "",
+) -> tuple[dict, str]:
     finish_reason = error.finish_reason
     known_finish = {"length", "stop", "tool_calls", "function_call", "max_tokens", "content_filter"}
     tool_name = error.tool_name if error.tool_name in allowed_names else None
@@ -247,16 +180,15 @@ def _tool_format_feedback(error: MalformedToolCallError, allowed_names: set[str]
         feedback = "模型输出达到长度上限，本次工具调用被截断。请缩小单次调用的参数。"
     elif reason == "missing_terminal":
         feedback = "本次工具响应没有收到可用于执行的结束信号。请重发完整的一批调用。"
-    elif tool_name in {"write_file", "edit_file"} and (argument_bytes or 0) > 6144:
-        reason = "large_file_arguments"
-        feedback = "未收到明确长度终止信号，可能存在超长截断或引号未转义。请缩小单次写入体积。"
+    elif (argument_bytes or 0) > 6144:
+        reason = "large_tool_arguments"
+        feedback = "未收到明确长度终止信号，可能存在超长截断或引号未转义。请缩小单次调用参数体积。"
     elif reason == "missing_tool_name":
         feedback = "本次工具调用缺少工具名称。请提供已登记的完整工具名。"
     else:
         feedback = "本次工具参数无法解析为完整的 JSON 对象。"
-    if ("write_file" in allowed_names
-            and reason in {"tool_argument_bytes", "output_length", "large_file_arguments"}):
-        feedback += "生成长文件时，优先使用 write_file(append=true) 分节追加。"
+    if extra_hint:
+        feedback += str(extra_hint)
     return {
         "failure_kind": reason,
         "finish_reason": finish_reason if finish_reason in known_finish else None,
@@ -318,6 +250,8 @@ class AgentRunner:
         context_planner: ContextPlanner | None = None,
         answer_validator: Callable[[str], str | None] | None = None,
         delivery_check: Callable[[Sequence[ToolResult]], tuple[bool, str]] | None = None,
+        hooks: HarnessHooks | None = None,
+        trajectory_recorder: Any = None,
     ) -> None:
         self.model_adapter = model_adapter or model
         self.tool_registry = tool_registry or tools
@@ -326,14 +260,19 @@ class AgentRunner:
         self.budget_limits = budget_limits
         self.cancellation = cancellation or CancellationToken()
         self.on_event = on_event or event_sink
-        self.is_query_tool = is_query_tool or (lambda _call: False)
-        self.is_repeatable_tool = is_repeatable_tool or (lambda _call: False)
+        reg_is_query = getattr(self.tool_registry, "is_query", None)
+        reg_is_repeatable = getattr(self.tool_registry, "is_repeatable", None)
+        self.is_query_tool = is_query_tool or (reg_is_query if callable(reg_is_query) else (lambda _call: False))
+        self.is_repeatable_tool = (
+            is_repeatable_tool
+            or (reg_is_repeatable if callable(reg_is_repeatable) else (lambda _call: False))
+        )
         self.authorize_tool_batch = authorize_tool_batch
         self.context_planner = context_planner
-        # Host-supplied completeness check.  Returning a reason rejects the
-        # answer; returning None/"" accepts it.  Generic runs stay unchanged.
-        self.answer_validator = answer_validator or (lambda _text: None)
+        self.answer_validator = answer_validator
         self.delivery_check = delivery_check
+        self.hooks = hooks
+        self.trajectory_recorder = trajectory_recorder
 
     def cancel(self, reason: str = "cancelled") -> None:
         """Request one-way cancellation of the currently associated run."""
@@ -443,11 +382,25 @@ class AgentRunner:
                 except Exception as exc:
                     log_failure(logger, 'TOOL_EVIDENCE_DISABLE_FAILED', exc, level=logging.WARNING)
 
-        token = cancellation or self.cancellation
-        self.cancellation = token
+        parent_token = cancellation or self.cancellation
+        self.cancellation = parent_token
         run_budget = self._new_budget(budget)
+        token = RunDeadlineToken(
+            parent_token,
+            max_duration_s=run_budget.limits.max_duration_s,
+        )
         tool_failure_guard = self._new_tool_failure_guard()
-        programming = getattr(context, "domain", "data_center") == "programming"
+        final_answer_override = (
+            self._final_query_answer
+            if type(self)._final_query_answer is not AgentRunner._final_query_answer
+            else None
+        )
+        effective_hooks = LegacyCallbackHookAdapter(
+            delegate=self.hooks,
+            answer_validator=self.answer_validator,
+            delivery_check=self.delivery_check,
+            final_query_answer=final_answer_override,
+        )
         source_messages = messages if messages is not None else initial_messages
         private_history = any("reasoning_content" in item for item in (source_messages or ()))
         # Private continuation belongs only to an adapter. Reject it at the
@@ -485,6 +438,7 @@ class AgentRunner:
         terminal_text = ""
         terminal_error: str | None = None
         terminal_failure_reason: str | None = None
+        terminal_kind_value = ""
         active_tool_calls: tuple[ToolCall, ...] | None = None
         paired_tool_call_indexes: set[int] = set()
 
@@ -555,7 +509,7 @@ class AgentRunner:
             if event.event_type not in {"model_text_delta", "model_reasoning_delta", "budget", "tool_call"}:
                 info = event.payload
                 log_agent_event(
-                    event.event_type, run_id=context.run_id, domain=getattr(context, 'domain', 'data_center'),
+                    event.event_type, run_id=context.run_id, domain=getattr(context, 'domain', 'generic'),
                     sequence=event.sequence, turn_index=info.get('turn_index'),
                     tool=info.get('tool_name') or info.get('name'), ok=info.get('ok'), code=info.get('code'),
                     status=info.get('status'), reason=info.get('error'), verified=info.get('verified'),
@@ -608,8 +562,9 @@ class AgentRunner:
             event_type: AgentEventType | None = None,
             payload: Mapping[str, Any] | None = None,
             failure_reason: str | None = None,
+            terminal_kind: str = "",
         ) -> AgentRunResult:
-            nonlocal closed, terminal_status, terminal_text, terminal_error, terminal_failure_reason
+            nonlocal closed, terminal_status, terminal_text, terminal_error, terminal_failure_reason, terminal_kind_value
             if closed:
                 return AgentRunResult(
                     status=terminal_status or status,
@@ -620,14 +575,17 @@ class AgentRunner:
                     error=terminal_error,
                     budget=budget_payload(),
                     failure_reason=terminal_failure_reason,
+                    terminal_kind=terminal_kind_value,
                 )
             append_unstarted_tool_pairs()
             terminal_status = status
             terminal_text = text
             terminal_error = error
             terminal_failure_reason = failure_reason or None
+            terminal_kind_value = str(terminal_kind or failure_reason or status.value)
             final_payload: dict[str, Any] = {
                 "status": status.value,
+                "terminal_kind": terminal_kind_value,
                 "text": text,
                 "error": error,
                 "budget": budget_payload(),
@@ -646,6 +604,7 @@ class AgentRunner:
                     # Private transport cleanup cannot change the terminal
                     # result or leak into the public event stream.
                     log_failure(logger, 'MODEL_RELEASE_RUN_FAILED', exc, level=logging.WARNING)
+            token.close()
             closed = True
             return AgentRunResult(
                 status=status,
@@ -656,6 +615,7 @@ class AgentRunner:
                 error=error,
                 budget=budget_payload(),
                 failure_reason=terminal_failure_reason,
+                terminal_kind=terminal_kind_value,
             )
 
         def interrupted_response(text: str, finish_reason: str | None = None) -> AgentRunResult:
@@ -741,12 +701,22 @@ class AgentRunner:
             total_announcement_continuations = 0
             tool_calls_executed_in_run = 0
 
-            def repair_tool_format(error: MalformedToolCallError, turn_index: int) -> dict:
+            def repair_tool_format(
+                error: MalformedToolCallError,
+                turn_index: int,
+                *,
+                raw_draft: str = "",
+            ) -> dict:
                 nonlocal tool_format_repairs
-                details, feedback = _tool_format_feedback(error, allowed_names)
+                try:
+                    extra_hint = str(effective_hooks.format_repair_hint(error, frozenset(allowed_names)) or "")
+                except Exception:
+                    extra_hint = ""
+                details, feedback = _tool_format_feedback(error, allowed_names, extra_hint=extra_hint)
                 will_retry = tool_format_repairs < _MAX_TOOL_FORMAT_RETRIES
                 if will_retry:
                     tool_format_repairs += 1
+                    append_transient("assistant", _bounded_assistant_draft(raw_draft))
                     append_transient("user", feedback)
                 details.update(
                     code="MODEL_FAILED", turn_index=turn_index, retry=tool_format_repairs,
@@ -761,6 +731,18 @@ class AgentRunner:
                     break
                 if token.is_cancelled():
                     return cancellation_result()
+
+                before = effective_hooks.before_turn(turn_index, context)
+                if isinstance(before, BeforeTurnOutcome) and before.defer_reason:
+                    if before.payload:
+                        emit(AgentEventType.BUDGET, before.payload)
+                    if token.is_cancelled():
+                        return cancellation_result()
+                    return budget_result(before.defer_reason, extra_payload=before.payload)
+                if isinstance(before, str) and before.strip():
+                    if token.is_cancelled():
+                        return cancellation_result()
+                    return budget_result(before.strip())
 
                 owner_state = query_owner_state()
                 if owner_state != "idle":
@@ -787,12 +769,14 @@ class AgentRunner:
                 # have finished synchronously before control can reach here.
                 # Pruning the request must never erase the canonical transcript.
                 max_request_bytes = None
+                last_plan_estimate_tokens = 0
                 if self.context_planner is not None:
                     plan = self.context_planner.plan(
                         system_prompt=input_repr,
                         messages=working_messages,
                         tools=definitions,
                     )
+                    last_plan_estimate_tokens = int(getattr(plan.estimate, "tokens", 0) or 0)
                     log_agent_event('context_plan', run_id=context.run_id,
                                     status=plan.status, reason=plan.reason,
                                     input_estimate=plan.estimate.tokens,
@@ -809,6 +793,14 @@ class AgentRunner:
                         "messages_dropped": plan.messages_dropped,
                         "reason": plan.reason,
                     })
+                    if plan.messages_dropped > 0:
+                        emit(AgentEventType.CONTEXT_COMPACTED, {
+                            "turn_index": turn_index,
+                            "messages_kept": plan.messages_kept,
+                            "messages_dropped": plan.messages_dropped,
+                            "input_estimate": plan.estimate.tokens,
+                            "reason": plan.reason,
+                        })
                     if token.is_cancelled():
                         return cancellation_result()
                     if plan.status != "ready":
@@ -962,7 +954,7 @@ class AgentRunner:
                         reason = run_budget.exhausted_reason()
                         if reason in {"time", "bytes", "input_chars", "output_tokens"}:
                             return budget_result(reason)
-                        details = repair_tool_format(error, turn_index)
+                        details = repair_tool_format(error, turn_index, raw_draft="".join(turn_text_parts))
                         if details["will_retry"]:
                             continue
                     log_failure(logger, 'MODEL_FAILED', error)
@@ -1022,6 +1014,21 @@ class AgentRunner:
                 elif visible_text:
                     run_budget.add_output_tokens(_estimate_tokens(visible_text))
 
+                # Online calibration of WeightedCharTokenEstimator using gateway prompt_tokens.
+                prompt_tokens = turn.usage.get("prompt_tokens", turn.usage.get("input_tokens"))
+                if (
+                    self.context_planner is not None
+                    and last_plan_estimate_tokens > 0
+                    and prompt_tokens is not None
+                ):
+                    est_obj = getattr(self.context_planner, "estimator", None)
+                    calibrator = getattr(est_obj, "calibrate", None)
+                    if callable(calibrator):
+                        try:
+                            calibrator(last_plan_estimate_tokens, int(prompt_tokens))
+                        except (TypeError, ValueError):
+                            pass
+
                 if run_budget.exhausted_reason() in {"bytes", "output_tokens", "input_chars"}:
                     return budget_result(run_budget.exhausted_reason())
 
@@ -1032,40 +1039,61 @@ class AgentRunner:
                 if not calls and enforce_closed_set:
                     if not has_text_tool_syntax(source) and has_text_tool_syntax(visible_text):
                         source = visible_text
-                    prepared, failure = prepare_text_tool_calls(source, allowed_names)
+                    prepared, failure = prepare_text_tool_calls(source, allowed_names, tool_schemas=definitions)
                 incomplete_batch = (calls or prepared is not None or failure is not None) and (
                     turn.response_complete is False or finish_reason in {"length", "max_tokens", "content_filter"}
                 )
                 argument_error = text_tool_argument_error(prepared, self.model_adapter) if prepared else None
-                if argument_error is not None or incomplete_batch or (failure == "parse_failed" and programming):
+                if argument_error is not None or incomplete_batch:
                     error = MalformedToolCallError(
                         argument_error or ToolArgumentsError("incomplete or invalid tool batch", reason=(
                             "missing_terminal" if incomplete_batch else "invalid_arguments"
                         )), finish_reason=turn.finish_reason or None, stage="finalize",
                     )
-                    details = repair_tool_format(error, turn_index)
+                    details = repair_tool_format(error, turn_index, raw_draft=source)
                     if details["will_retry"]:
                         continue
                     return finish(
                         AgentStatus.FAILED, error=_safe_error("MODEL_FAILED", error),
-                        event_type=AgentEventType.FAILED, payload=details,
+                        event_type=AgentEventType.FAILED, terminal_kind="model_failed", payload=details,
                     )
                 if not calls and enforce_closed_set:
                     if failure:
-                        if tool_format_repairs < _MAX_TOOL_FORMAT_RETRIES:
+                        will_retry = tool_format_repairs < _MAX_TOOL_FORMAT_RETRIES
+                        if will_retry:
                             tool_format_repairs += 1
-                            stored = str(source or "").strip()
-                            if stored:
-                                append_transient("assistant", stored)
+                            append_transient("assistant", _bounded_assistant_draft(source))
                             repair = _REPAIR_PARSE if failure == "parse_failed" else _REPAIR_REJECTED
                             append_transient("user", repair)
+                            emit("tool_format_error", {
+                                "code": "MODEL_FAILED",
+                                "failure_kind": failure,
+                                "finish_reason": turn.finish_reason or None,
+                                "turn_index": turn_index,
+                                "retry": tool_format_repairs,
+                                "completed_steps": sum(result.ok for result in tool_results),
+                                "dispatched": False,
+                                "will_retry": True,
+                            })
                             continue
+                        emit("tool_format_error", {
+                            "code": "MODEL_FAILED",
+                            "failure_kind": failure,
+                            "finish_reason": turn.finish_reason or None,
+                            "turn_index": turn_index,
+                            "retry": tool_format_repairs,
+                            "completed_steps": sum(result.ok for result in tool_results),
+                            "dispatched": False,
+                            "will_retry": False,
+                        })
                         answer = _TOOL_FAILURE_TEXT.get(failure) or _TOOL_FAILURE_TEXT["parse_failed"]
                         return finish(
-                            AgentStatus.COMPLETED,
+                            AgentStatus.FAILED,
                             text=answer,
-                            event_type=AgentEventType.FINAL,
+                            error=failure.upper(),
+                            event_type=AgentEventType.FAILED,
                             failure_reason=failure,
+                            terminal_kind=failure,
                             payload={
                                 "model_id": turn.model_id,
                                 "reasoning_summary": "".join(reasoning_parts),
@@ -1089,6 +1117,7 @@ class AgentRunner:
                             AgentStatus.NEEDS_CLARIFICATION,
                             text=visible_text,
                             event_type=AgentEventType.NEEDS_CLARIFICATION,
+                            terminal_kind="needs_clarification",
                             payload={"question": visible_text},
                         )
                     if finish_reason in _LENGTH_REASONS:
@@ -1103,95 +1132,120 @@ class AgentRunner:
                             text="".join(all_displayed_text),
                             error="TOOL_CALL_INCOMPLETE",
                             event_type=AgentEventType.FAILED,
+                            terminal_kind="tool_call_incomplete",
                         )
                     if turn.response_complete is False or finish_reason == "content_filter":
                         return interrupted_response(visible_text, turn.finish_reason)
-                    announced = (
-                        unfinished_work_announcement(visible_text)
-                        or unfinished_work_announcement(complete_text)
+
+                    snapshot = TurnLoopSnapshot(
+                        turn_index=turn_index,
+                        question=question,
+                        visible_text=visible_text,
+                        complete_text=complete_text,
+                        tools_executed_in_run=tool_calls_executed_in_run,
+                        announcement_continuations=announcement_continuations,
+                        total_announcement_continuations=total_announcement_continuations,
+                        unfinished_continuations=unfinished_continuations,
+                        tool_results=tuple(tool_results),
+                        context=context,
                     )
-                    stripped_visible = str(visible_text or "").strip()
+                    no_tool = effective_hooks.on_no_tool_turn(turn, snapshot)
                     log_agent_event(
                         'turn_no_tool_decision',
                         run_id=context.run_id,
                         turn_index=turn_index,
-                        text_chars=len(stripped_visible),
-                        announced=bool(announced),
+                        text_chars=len(str(visible_text or "").strip()),
+                        announced=bool(no_tool.payload.get("announced")),
                         tools_so_far=tool_calls_executed_in_run,
                         cont_count=announcement_continuations,
                     )
-                    if (
-                        announced
-                        and announcement_continuations < _MAX_ANNOUNCEMENT_CONTINUATIONS
-                        and total_announcement_continuations < 16
-                    ):
-                        announcement_continuations += 1
-                        total_announcement_continuations += 1
-                        spoken = visible_text if stripped_visible else complete_text
-                        working_messages.append({"role": "assistant", "content": spoken})
-                        append_transient("user", _CONTINUE_ANNOUNCEMENT)
-                        continue
-                    if (
-                        not str(visible_text or "").strip()
-                        and unfinished_continuations < _MAX_UNFINISHED_CONTINUATIONS
-                    ):
-                        unfinished_continuations += 1
-                        append_transient("user", _CONTINUE_EMPTY)
-                        continue
-                    empty_failure = None
-                    if not str(visible_text or "").strip():
-                        visible_text = _TOOL_FAILURE_TEXT["empty_output"]
-                        empty_failure = "empty_output"
-                    answer_gap = ""
-                    try:
-                        answer_gap = str(self.answer_validator(visible_text) or "")
-                    except Exception:
-                        answer_gap = ""  # A host validator must not fail a finished run.
-                    if answer_gap:
-                        if _intranet_soft_mode():
-                            # Soft mode: show the answer with a one-line note.
-                            visible_text = (
-                                visible_text + "\n\n> 分析可能不完整：" + answer_gap
-                                + "（内网模式：未强制重写）"
+                    if no_tool.action == "continue_transient":
+                        if no_tool.counter_kind == "announcement":
+                            announcement_continuations += 1
+                            total_announcement_continuations += 1
+                        elif no_tool.counter_kind == "unfinished":
+                            unfinished_continuations += 1
+                        if no_tool.record_assistant_draft:
+                            spoken = (
+                                no_tool.annotated_text
+                                if no_tool.annotated_text is not None
+                                else (visible_text or complete_text)
                             )
-                        else:
-                            if visible_text:
-                                working_messages.append({"role": "assistant", "content": visible_text})
-                            if unfinished_continuations < _MAX_UNFINISHED_CONTINUATIONS:
-                                unfinished_continuations += 1
-                                append_transient("user", _CONTINUE_INCOMPLETE.format(reason=answer_gap))
-                                continue
-                            return finish(
-                                AgentStatus.FAILED,
-                                text=visible_text,
-                                error="INCOMPLETE_ANSWER:" + answer_gap,
-                                event_type=AgentEventType.FAILED,
-                                payload={"incomplete": True, "reason": answer_gap},
-                            )
+                            if spoken:
+                                working_messages.append({"role": "assistant", "content": spoken})
+                        elif working_messages and working_messages[-1].get("role") == "user":
+                            append_transient("assistant", "[空回复]")
+                        append_transient("user", no_tool.feedback_prompt)
+                        continue
+                    if no_tool.action == "fail":
+                        return finish(
+                            AgentStatus.FAILED,
+                            text=no_tool.annotated_text if no_tool.annotated_text is not None else visible_text,
+                            error=no_tool.error_code or "INCOMPLETE_ANSWER",
+                            event_type=AgentEventType.FAILED,
+                            terminal_kind="incomplete_answer",
+                            payload=no_tool.payload,
+                        )
+                    if no_tool.annotated_text is not None:
+                        visible_text = no_tool.annotated_text
+                    empty_failure = no_tool.failure_reason
                     verification = query_verification(answer_complete=not empty_failure)
-                    if not empty_failure:
-                        visible_text = self._final_query_answer(question, visible_text, tool_results, verification)
-                    if self.delivery_check is not None:
-                        delivered, detail = self.delivery_check(tool_results)
-                        if token.is_cancelled():
-                            return cancellation_result()
-                        if not delivered:
-                            if not delivery_retry:
-                                delivery_retry = True
-                                if visible_text:
-                                    append_transient("assistant", visible_text)
-                                append_transient("user", detail + " 请核对磁盘进度后完成交付，保留已经写入的内容。")
-                                continue
-                            return finish(AgentStatus.FAILED, text=detail, error="ARTIFACT_INCOMPLETE",
-                                          event_type=AgentEventType.FAILED, payload={"code": "ARTIFACT_INCOMPLETE"})
-                        visible_text = (visible_text + "\n\n" + detail).strip()
+                    outcome = effective_hooks.verify_completion(
+                        visible_text,
+                        tuple(tool_results),
+                        context,
+                        question=question,
+                        verification=verification if not empty_failure else None,
+                    )
+                    if token.is_cancelled():
+                        return cancellation_result()
+                    if outcome.verification_updates:
+                        verification.update(dict(outcome.verification_updates))
+                    if not outcome.accepted:
+                        if not delivery_retry:
+                            delivery_retry = True
+                            append_transient("assistant", _bounded_assistant_draft(visible_text))
+                            append_transient("user", outcome.retry_feedback)
+                            continue
+                        err_code = outcome.error_code or "ARTIFACT_INCOMPLETE"
+                        return finish(
+                            AgentStatus.FAILED,
+                            text=outcome.final_text or "",
+                            error=err_code,
+                            event_type=AgentEventType.FAILED,
+                            terminal_kind=err_code.lower(),
+                            payload={"code": err_code},
+                        )
+                    if outcome.final_text is not None:
+                        visible_text = outcome.final_text
                     if visible_text:
                         working_messages.append({"role": "assistant", "content": visible_text})
+                    if self.trajectory_recorder is not None and getattr(self.trajectory_recorder, "enabled", False):
+                        try:
+                            from .trajectory import build_turn_trajectory
+                            cap = getattr(self.model_adapter, "capability", getattr(self.model_adapter, "effective_capability", "unknown"))
+                            self.trajectory_recorder.record_turn(
+                                build_turn_trajectory(
+                                    run_id=context.run_id,
+                                    turn_index=turn_index,
+                                    protocol_mode=str(getattr(cap, "value", cap) or "unknown"),
+                                    system_prompt=input_repr,
+                                    token_estimate=last_plan_estimate_tokens or _estimate_tokens(visible_text),
+                                    sse_frames=({"kind": "text", "text": visible_text},) if visible_text else (),
+                                    parsed_tool_calls=(),
+                                    tool_results_meta=(),
+                                    hook_decisions=("verify_completion:accepted",),
+                                    finish_reason=finish_reason,
+                                )
+                            )
+                        except Exception:
+                            pass
                     return finish(
                         AgentStatus.COMPLETED,
                         text=visible_text,
                         event_type=AgentEventType.FINAL,
                         failure_reason=empty_failure,
+                        terminal_kind=empty_failure or "completed",
                         payload={
                             "model_id": turn.model_id,
                             "reasoning_summary": "".join(reasoning_parts),
@@ -1314,50 +1368,9 @@ class AgentRunner:
                             payload={"reason": "USER_CANCELLED_PLAN", "partial": True},
                         )
 
-                # A clarification request is a control message. It stops the
-                # run before invoking the injected registry so the host can
-                # collect a user choice and start a fresh run.
-                clarification = next(
-                    (call for call in calls if call.name == "request_clarification"),
-                    None,
-                )
-                if clarification is not None:
-                    question = str(clarification.arguments.get("question") or "").strip()
-                    if not question:
-                        return finish(
-                            AgentStatus.POLICY_BLOCKED,
-                            text="".join(all_displayed_text),
-                            error="ARGUMENT_INVALID",
-                            event_type=AgentEventType.FAILED,
-                            payload={"policy_blocked": True},
-                        )
-                    candidates = clarification.arguments.get("candidate_ids", ())
-                    if not isinstance(candidates, (list, tuple)):
-                        candidates = ()
-                    emit(
-                        AgentEventType.TOOL_CALL,
-                        {
-                            "turn_index": turn_index,
-                            "call_id": clarification.call_id,
-                            "name": clarification.name,
-                            "arguments": dict(clarification.arguments),
-                        },
-                    )
-                    return finish(
-                        AgentStatus.NEEDS_CLARIFICATION,
-                        text=question,
-                        event_type=AgentEventType.NEEDS_CLARIFICATION,
-                        payload={
-                            "question": question,
-                            "candidate_ids": list(candidates),
-                            "call_id": clarification.call_id,
-                        },
-                    )
-
-                # Preserve assistant.tool_calls before any tool result is added;
-                # the next model request then has a valid OpenAI-style pair.
-                # A text-protocol recovery replaces the streamed markup with the
-                # prose it wants kept.  Prefer that text over the raw deltas.
+                # Prepare assistant.tool_calls lazily so control halts (e.g.
+                # clarification or plan handoff) on the first call do not leave
+                # dangling NOT_STARTED tool pairs in working_messages.
                 stored_text = complete_text if calls and complete_text != visible_text else visible_text
                 assistant_call_message: dict[str, Any] = {
                     "role": "assistant",
@@ -1374,9 +1387,16 @@ class AgentRunner:
                         for call in calls
                     ],
                 }
-                working_messages.append(assistant_call_message)
-                active_tool_calls = calls
-                paired_tool_call_indexes = set()
+                assistant_appended = False
+
+                def ensure_assistant_tool_message() -> None:
+                    nonlocal assistant_appended, active_tool_calls, paired_tool_call_indexes
+                    if not assistant_appended:
+                        working_messages.append(assistant_call_message)
+                        active_tool_calls = calls
+                        paired_tool_call_indexes = set()
+                        assistant_appended = True
+
                 batch_commit_records: list[dict[str, Any]] = []
 
                 for call_index, call in enumerate(calls):
@@ -1385,10 +1405,100 @@ class AgentRunner:
                     owner_state = query_owner_state()
                     if owner_state != "idle":
                         return defer_for_query_owner(owner_state)
+
+                    pre_decision = effective_hooks.pre_tool_use(call, context)
+                    if pre_decision.action == "halt_clarify":
+                        emit(
+                            AgentEventType.TOOL_CALL,
+                            {"turn_index": turn_index, "call_id": call.call_id, "name": call.name, "arguments": dict(call.arguments)},
+                        )
+                        return finish(
+                            AgentStatus.NEEDS_CLARIFICATION,
+                            text=pre_decision.question,
+                            event_type=AgentEventType.NEEDS_CLARIFICATION,
+                            terminal_kind="needs_clarification",
+                            payload={
+                                "question": pre_decision.question,
+                                "candidate_ids": list(pre_decision.candidate_ids),
+                                "call_id": call.call_id,
+                                **pre_decision.payload,
+                            },
+                        )
+                    if pre_decision.action == "halt_plan":
+                        emit(
+                            AgentEventType.TOOL_CALL,
+                            {"turn_index": turn_index, "call_id": call.call_id, "name": call.name, "arguments": dict(call.arguments)},
+                        )
+                        plan_payload = {
+                            "plan_summary": pre_decision.plan_summary,
+                            "plan_steps": list(pre_decision.plan_steps),
+                            "call_id": call.call_id,
+                            **pre_decision.payload,
+                        }
+                        emit(AgentEventType.PLAN_SUBMITTED, plan_payload)
+                        return finish(
+                            AgentStatus.COMPLETED,
+                            text=pre_decision.plan_summary,
+                            event_type=AgentEventType.FINAL,
+                            terminal_kind="plan_submitted",
+                            payload=plan_payload,
+                        )
+                    if pre_decision.action == "halt_policy_blocked":
+                        return finish(
+                            AgentStatus.POLICY_BLOCKED,
+                            text="".join(all_displayed_text),
+                            error=pre_decision.error_code or "POLICY_DENIED",
+                            event_type=AgentEventType.FAILED,
+                            terminal_kind="policy_blocked",
+                            payload={"policy_blocked": True, **pre_decision.payload},
+                        )
+                    if pre_decision.action == "halt_cancelled":
+                        code = pre_decision.error_code or "CANCELLED"
+                        return finish(
+                            AgentStatus.CANCELLED,
+                            text="".join(all_displayed_text),
+                            error=code,
+                            event_type=AgentEventType.CANCELLED,
+                            terminal_kind=code.lower(),
+                            payload={"reason": code, "partial": True, **pre_decision.payload},
+                        )
+
+                    ensure_assistant_tool_message()
                     emit(
                         AgentEventType.TOOL_CALL,
                         {"turn_index": turn_index, "call_id": call.call_id, "name": call.name, "arguments": dict(call.arguments)},
                     )
+
+                    if pre_decision.action == "deny_with_result":
+                        denied_result = pre_decision.result or ToolResult(ok=False, code="POLICY_DENIED", data=None)
+                        try:
+                            run_budget.reserve_tool_call()
+                        except BudgetExceeded as exhausted:
+                            return budget_result(exhausted.reason)
+                        call_cache[call.call_id] = ((call.name, call.argument_key), denied_result)
+                        tool_results.append(denied_result)
+                        message = denied_result.as_model_message(call.call_id)
+                        append_tool_result_pair(call, denied_result, call_index, message=message)
+                        run_budget.add_bytes(message["content"])
+                        emit(AgentEventType.TOOL_RESULT, {
+                            "turn_index": turn_index, "call_id": call.call_id, "name": call.name,
+                            **denied_result.as_dict(), **denied_result.limits, "dispatched": False,
+                        })
+                        if token.is_cancelled():
+                            return cancellation_result()
+                        if pre_decision.payload.get("stop_run"):
+                            stop_code = str(pre_decision.payload.get("stop_error") or denied_result.code or "TOOL_BLOCKED")
+                            return finish(
+                                AgentStatus.FAILED,
+                                error=stop_code,
+                                event_type=AgentEventType.FAILED,
+                                terminal_kind=stop_code.lower(),
+                                payload={"code": stop_code, **denied_result.limits},
+                            )
+                        reason = run_budget.exhausted_reason()
+                        if reason in {"time", "bytes", "input_chars", "output_tokens"}:
+                            return budget_result(reason)
+                        continue
 
                     if call.call_id in reminder_call_ids:
                         reminder = ToolResult(ok=False, code="REPEATED_CALL", data={"message": _REPEAT_REMINDER})
@@ -1471,11 +1581,10 @@ class AgentRunner:
                     else:
                         tool_error = None
 
-                    # The programming registry can attest to a file mutation
-                    # already committed on disk. Still suppress late reads and
-                    # database results, and always end the cancelled run below.
-                    committed_file = programming and result.ok and result.limits.get("file_change_committed") is True
-                    if token.is_cancelled() and not committed_file:
+                    # A host hook can attest to a mutation already committed on
+                    # disk. Still suppress late reads/queries, and end the run.
+                    committed_mutation = effective_hooks.should_preserve_committed_result(call, result, context)
+                    if token.is_cancelled() and not committed_mutation:
                         if not result.ok and result.code in {"TIMEOUT", "CANCELLED"}:
                             safe_result = ToolResult(
                                 ok=False,
@@ -1516,8 +1625,6 @@ class AgentRunner:
                         result.ok
                         and result.query_id
                         and self.is_query_tool(call)
-                        and call.name.strip().casefold()
-                        not in {"search_objects", "describe_object"}
                     ):
                         verified_query_ids.append(str(result.query_id))
                     result_message = result.as_model_message(call.call_id)
@@ -1546,10 +1653,27 @@ class AgentRunner:
                         },
                     )
                     emit(AgentEventType.BUDGET, {"budget": budget_payload()})
-                    if programming and not result.ok and result.code == "USER_DECLINED_FILE_CHANGE":
+                    post_action = effective_hooks.post_tool_use(call, result, context)
+                    if post_action.action == "emit_plan":
+                        emit(AgentEventType.PLAN_SUBMITTED, post_action.payload)
+                    elif post_action.action == "halt_cancelled":
+                        code = post_action.error_code or result.code or "CANCELLED"
                         return finish(
-                            AgentStatus.CANCELLED, error=result.code, event_type=AgentEventType.CANCELLED,
-                            payload={"code": result.code, "partial": True},
+                            AgentStatus.CANCELLED,
+                            error=code,
+                            event_type=AgentEventType.CANCELLED,
+                            terminal_kind=code.lower(),
+                            payload={"code": code, "partial": True, **post_action.payload},
+                        )
+                    elif post_action.action == "halt_failed":
+                        code = post_action.error_code or result.code or "TOOL_FAILED"
+                        return finish(
+                            AgentStatus.FAILED,
+                            text=post_action.text,
+                            error=code,
+                            event_type=AgentEventType.FAILED,
+                            terminal_kind=code.lower(),
+                            payload={"code": code, **post_action.payload},
                         )
                     if token.is_cancelled():
                         return cancellation_result()
@@ -1585,6 +1709,33 @@ class AgentRunner:
                         # the already paired canonical result or run outcome.
                         disable_tool_evidence()
 
+                if self.trajectory_recorder is not None and getattr(self.trajectory_recorder, "enabled", False):
+                    try:
+                        from .trajectory import build_turn_trajectory
+                        cap = getattr(self.model_adapter, "capability", getattr(self.model_adapter, "effective_capability", "unknown"))
+                        self.trajectory_recorder.record_turn(
+                            build_turn_trajectory(
+                                run_id=context.run_id,
+                                turn_index=turn_index,
+                                protocol_mode=str(getattr(cap, "value", cap) or "unknown"),
+                                system_prompt=input_repr,
+                                token_estimate=last_plan_estimate_tokens or _estimate_tokens(visible_text),
+                                sse_frames=({"kind": "text", "text": visible_text},) if visible_text else (),
+                                parsed_tool_calls=tuple(
+                                    {"call_id": c.call_id, "name": c.name, "arguments": dict(c.arguments)}
+                                    for c in calls
+                                ),
+                                tool_results_meta=tuple(
+                                    {"name": c.name, "ok": bool(call_cache[c.call_id][1].ok), "code": str(call_cache[c.call_id][1].code)}
+                                    for c in calls if c.call_id in call_cache
+                                ),
+                                hook_decisions=("tool_batch:committed",),
+                                finish_reason=finish_reason,
+                            )
+                        )
+                    except Exception:
+                        pass
+
                 active_tool_calls = None
                 paired_tool_call_indexes = set()
 
@@ -1604,6 +1755,8 @@ class AgentRunner:
                 error=_safe_error("RUN_FAILED", error),
                 event_type=AgentEventType.FAILED,
             )
+        finally:
+            token.close()
 
 
 def run_agent(
@@ -1624,4 +1777,4 @@ DataCenterAgent = AgentRunner
 Agent = AgentRunner
 
 
-__all__ = ["Agent", "AgentRunner", "DataCenterAgent", "run_agent"]
+__all__ = ["Agent", "AgentRunner", "DataCenterAgent", "run_agent", "unfinished_work_announcement"]

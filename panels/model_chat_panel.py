@@ -15,7 +15,7 @@ from PyQt6.QtCore import QRect, QRectF, QSize, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QCursor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import (
     QApplication, QComboBox, QDialog, QFileDialog, QFrame,
-    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem,
     QMenu, QPushButton, QSplitter, QStyle, QStyledItemDelegate, QToolTip, QVBoxLayout, QWidget,
 )
 
@@ -24,9 +24,9 @@ from tools import harness_project
 from tools.agent_core.contracts import CancellationToken
 from tools.intranet_llm import list_enabled_items, ping_model
 from tools.model_chat_store import (
-    ChatContextTooLargeError, MAX_CONTEXT_CHARS,
-    append_message, create_session, delete_session, load_index,
-    load_session, rename_session, search_sessions, trim_messages_for_request,
+    ChatContextTooLargeError, MAX_CONTEXT_CHARS, MAX_TEXT_ATTACHMENT_CHARS,
+    append_message, create_session, delete_session, format_truncated_text_attachment,
+    load_index, load_session, rename_session, search_sessions, trim_messages_for_request,
     update_message,
 )
 from tools.sql_guard import redact_error
@@ -37,9 +37,11 @@ from ui.motion import play_dialog_enter
 from ui.field_metrics import size_line, size_pick_combo
 from ui.page_chrome import make_empty_state, make_page_header, make_page_toolbar
 from ui.chat_kit import ChatController, ChatView, Composer, format_chat_clock
+from ui.skill_manager_dialog import SkillManagerDialog
 from ui.splitter_prefs import install_splitter_prefs
 
 MAX_TEXT_FILE_SIZE = 256 * 1024  # 256 KB
+# MAX_TEXT_ATTACHMENT_CHARS imported from tools.model_chat_store (single source of truth)
 MAX_IMAGE_FILE_SIZE = 4 * 1024 * 1024  # 4 MB
 MAX_ATTACHMENTS = 5
 CHAT_BUBBLE_RATIO = 0.72
@@ -63,12 +65,21 @@ class _SessionCardDelegate(QStyledItemDelegate):
     """为模型聊天会话列表绘制清晰的圆角卡片分隔、标题层级与模型/消息数徽章。"""
 
     def sizeHint(self, option, index):  # noqa: N802
-        return QSize(max(120, option.rect.width()), 58)
+        # 返回最小正宽度，让 QListView 按当前 viewport 宽度自适应铺满，
+        # 避免 uniformItemSizes 缓存初始较宽尺寸导致卡片横向延伸并出现水平滚动条。
+        return QSize(1, 58)
 
     def paint(self, painter: QPainter, option, index):  # noqa: N802
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = option.rect.adjusted(2, 2, -2, -2)
+        view = option.widget
+        if view is not None and hasattr(view, 'viewport'):
+            viewport = view.viewport()
+            if viewport is not None and viewport.width() > 0:
+                max_right = viewport.width() - 7
+                if rect.right() > max_right:
+                    rect.setRight(max(rect.left() + 40, max_right))
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
 
@@ -236,6 +247,8 @@ class ModelChatPanel(QWidget):
         self._worker = None
         self._stale_workers: list[_ChatWorker] = []
         self._ping_worker = None
+        self._stale_ping_workers: list[_PingWorker] = []
+        self._closing = False
         self._live_answer = ''
         self._pending_body = None
         self._session = None
@@ -331,6 +344,9 @@ class ModelChatPanel(QWidget):
         self.session_list.setObjectName('chat-session-list')
         self.session_list.setSpacing(4)
         self.session_list.setUniformItemSizes(True)
+        self.session_list.setResizeMode(QListView.ResizeMode.Adjust)
+        self.session_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.session_list.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.session_list.setMouseTracking(True)
         self.session_list.setItemDelegate(_SessionCardDelegate(self.session_list))
         self.session_list.currentItemChanged.connect(self._on_session_changed)
@@ -427,8 +443,18 @@ class ModelChatPanel(QWidget):
         menu.addSeparator()
         zh = self.language == 'zh'
         ping_act = menu.addAction('⚡ 测试当前模型连通性' if zh else '⚡ Test model connectivity')
-        ping_act.setEnabled(self.model_combo.count() > 0)
+        ping_act.setEnabled(self.model_combo.count() > 0 and not self._is_ping_running())
         ping_act.triggered.connect(self._ping_current)
+
+    def _is_ping_running(self) -> bool:
+        worker = getattr(self, '_ping_worker', None)
+        if worker is not None:
+            try:
+                if worker.isRunning():
+                    return True
+            except RuntimeError:
+                self._ping_worker = None
+        return any(w.isRunning() for w in list(getattr(self, '_stale_ping_workers', ())))
 
     def set_language(self, language):
         self.language = language
@@ -483,13 +509,18 @@ class ModelChatPanel(QWidget):
         zh = self.language == 'zh'
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         from tools.document_reader import MAX_DOCUMENT_FILE_SIZE, is_document_file, read_document_file
+        from ui.file_dialog import get_open_file_names
         start = get_dialog_start_dir('model_chat_attachment')
-        paths, _ = QFileDialog.getOpenFileNames(
+        paths, _ = get_open_file_names(
             self,
             '选择文档或文本文件' if zh else 'Pick documents or text files',
             start,
-            'Documents & Text (*.txt *.sql *.py *.json *.md *.csv *.log *.yaml *.yml *.xml *.sh *.conf *.env *.xlsx *.xlsm *.xls *.docx *.pptx *.pdf);;All Files (*)',
-            options=QFileDialog.Option.DontUseNativeDialog,
+            (
+                '文档与文本 (*.txt *.sql *.py *.json *.md *.csv *.log *.yaml *.yml *.xml *.sh *.conf *.env *.xlsx *.xlsm *.xls *.docx *.pptx *.pdf);;所有文件 (*.*)'
+                if zh else
+                'Documents & Text (*.txt *.sql *.py *.json *.md *.csv *.log *.yaml *.yml *.xml *.sh *.conf *.env *.xlsx *.xlsm *.xls *.docx *.pptx *.pdf);;All Files (*)'
+            ),
+            language=self.language,
         )
         if not paths:
             return
@@ -501,7 +532,7 @@ class ModelChatPanel(QWidget):
             try:
                 fname = os.path.basename(p)
                 if is_document_file(p):
-                    doc = read_document_file(p, max_file_size=MAX_DOCUMENT_FILE_SIZE, max_chars=MAX_TEXT_FILE_SIZE)
+                    doc = read_document_file(p, max_file_size=MAX_DOCUMENT_FILE_SIZE, max_chars=MAX_TEXT_ATTACHMENT_CHARS)
                     if not doc.get('ok'):
                         show_warning(
                             self,
@@ -527,7 +558,10 @@ class ModelChatPanel(QWidget):
                         f'File "{fname}" is not supported text or Office document and was not attached.',
                     )
                     continue
-                self._text_attachments.append({'name': fname, 'content': res.get('text', '')})
+                content_text, _clipped = format_truncated_text_attachment(
+                    fname, str(res.get('text', '') or ''), max_chars=MAX_TEXT_ATTACHMENT_CHARS,
+                )
+                self._text_attachments.append({'name': fname, 'content': content_text})
             except Exception as exc:
                 show_warning(self, '读取失败' if zh else 'Read failed', str(exc))
         self._refresh_attachment_bar()
@@ -543,11 +577,14 @@ class ModelChatPanel(QWidget):
             )
             return
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
+        from ui.file_dialog import get_open_file_names
         start = get_dialog_start_dir('model_chat_image')
-        paths, _ = QFileDialog.getOpenFileNames(
-            self, '选择图片' if zh else 'Pick images',
-            start, 'Image Files (*.png *.jpg *.jpeg *.webp *.gif)',
-            options=QFileDialog.Option.DontUseNativeDialog,
+        paths, _ = get_open_file_names(
+            self,
+            '选择图片' if zh else 'Pick images',
+            start,
+            '图片文件 (*.png *.jpg *.jpeg *.webp *.gif)' if zh else 'Image Files (*.png *.jpg *.jpeg *.webp *.gif)',
+            language=self.language,
         )
         if not paths:
             return
@@ -660,6 +697,7 @@ class ModelChatPanel(QWidget):
             count = item.get('message_count', 0)
             updated = str(item.get('updated_at') or '')
             lw = QListWidgetItem(f"{title} ({count})\n{model}")
+            lw.setToolTip(f"{title}\n{model}" if model else title)
             lw.setData(Qt.ItemDataRole.UserRole, item.get('id'))
             lw.setData(Qt.ItemDataRole.UserRole + 1, {
                 'title': title,
@@ -933,6 +971,15 @@ class ModelChatPanel(QWidget):
     def _on_chat_done_for_gen(self, gen: int, worker) -> None:
         if worker in self._stale_workers:
             self._stale_workers.remove(worker)
+        if worker is not None:
+            try:
+                worker.deleteLater()
+            except RuntimeError:
+                pass
+        if getattr(self, '_closing', False):
+            if self._worker is worker:
+                self._worker = None
+            return
         if gen != getattr(self, '_request_gen', 0):
             if self._stop_requested and not self._stale_workers and not self._is_running:
                 self._stop_requested = False
@@ -1115,6 +1162,8 @@ class ModelChatPanel(QWidget):
         self.ping_btn.update()
 
     def _ping_current(self):
+        if getattr(self, '_closing', False) or self._is_ping_running():
+            return
         model = self._current_model()
         zh = self.language == 'zh'
         if model is None:
@@ -1125,16 +1174,87 @@ class ModelChatPanel(QWidget):
         self.ping_btn.setEnabled(False)
         self.ping_status.setText('正在测试…' if zh else 'Testing…')
         self._set_ping_state('testing', '◌ 测试中…' if zh else '◌ Testing…', '正在测试连通性…' if zh else 'Testing connectivity…')
-        self._ping_worker = _PingWorker(cfg)
-        self._ping_worker.completed.connect(self._on_ping)
-        self._ping_worker.finished.connect(lambda: self.ping_btn.setEnabled(True))
-        self._ping_worker.start()
+        worker = _PingWorker(cfg)
+        self._ping_worker = worker
+        worker.completed.connect(lambda payload, w=worker: self._on_ping(payload, w))
+        worker.finished.connect(lambda w=worker: self._on_ping_finished(w))
+        worker.start()
+
+    def _on_ping_finished(self, worker) -> None:
+        if worker in self._stale_ping_workers:
+            self._stale_ping_workers.remove(worker)
+        if self._ping_worker is worker:
+            self._ping_worker = None
+        if worker is not None:
+            try:
+                worker.deleteLater()
+            except RuntimeError:
+                pass
+        if not getattr(self, '_closing', False):
+            self.ping_btn.setEnabled(True)
+
+    def agent_is_running(self) -> bool:
+        workers = list(self._stale_workers) + list(self._stale_ping_workers)
+        if self._worker is not None:
+            workers.append(self._worker)
+        if self._ping_worker is not None:
+            workers.append(self._ping_worker)
+        for worker in workers:
+            try:
+                if worker.isRunning():
+                    return True
+            except RuntimeError:
+                continue
+        return False
+
+    def agent_shutdown_cleanup(self) -> bool:
+        """Cancel active chat/ping workers without blocking the GUI thread."""
+        self._closing = True
+        self._request_gen = int(getattr(self, '_request_gen', 0)) + 1
+        self._stop_requested = True
+        if self._worker is not None:
+            try:
+                self._worker.cancel()
+            except Exception:
+                pass
+            if self._worker not in self._stale_workers:
+                self._stale_workers.append(self._worker)
+            self._worker = None
+        for worker in list(self._stale_workers):
+            try:
+                worker.cancel()
+            except Exception:
+                pass
+            try:
+                if not worker.isRunning():
+                    self._stale_workers.remove(worker)
+                    worker.deleteLater()
+            except RuntimeError:
+                if worker in self._stale_workers:
+                    self._stale_workers.remove(worker)
+        if self._ping_worker is not None:
+            if self._ping_worker not in self._stale_ping_workers:
+                self._stale_ping_workers.append(self._ping_worker)
+            self._ping_worker = None
+        for worker in list(self._stale_ping_workers):
+            try:
+                if not worker.isRunning():
+                    self._stale_ping_workers.remove(worker)
+                    worker.deleteLater()
+            except RuntimeError:
+                if worker in self._stale_ping_workers:
+                    self._stale_ping_workers.remove(worker)
+        return not self.agent_is_running()
 
     def _open_skill_manager(self):
-        dialog = _SkillManagerDialog(self, language=self.language)
+        dialog = SkillManagerDialog(self, language=self.language)
         dialog.exec()
 
-    def _on_ping(self, payload: dict):
+    def _on_ping(self, payload: dict, worker=None):
+        if getattr(self, '_closing', False):
+            return
+        if worker is not None and self._ping_worker is not None and worker is not self._ping_worker:
+            return
         zh = self.language == 'zh'
         data = payload if isinstance(payload, dict) else {}
         name = data.get('name') or ''
@@ -1154,219 +1274,3 @@ class ModelChatPanel(QWidget):
             )
             self.ping_status.setText(detail)
             self._set_ping_state('fail', '● 失败' if zh else '● Failed', detail)
-
-
-class _SkillManagerDialog(QDialog):
-    """skill 管理：内置 + 用户自定义任务的列表 / 新增 / 删除 / 启停 / 编辑。"""
-
-    def __init__(self, parent=None, language='zh'):
-        super().__init__(parent)
-        self.language = language
-        self.zh = language == 'zh'
-        self.setWindowTitle('skill 管理' if self.zh else 'Skills')
-        clamp_dialog_geometry(self, 860, 600, min_width=560, min_height=420)
-        self._setup_ui()
-        self._reload()
-
-    def _setup_ui(self):
-        root = QVBoxLayout(self)
-        root.setContentsMargins(16, 16, 16, 16)
-        root.setSpacing(10)
-
-        self.manifest_warning = QLabel()
-        self.manifest_warning.setWordWrap(True)
-        self.manifest_warning.hide()
-        root.addWidget(self.manifest_warning)
-        self.list_widget = QListWidget()
-        self.list_widget.setProperty('prismDialogList', True)
-        self.list_widget.currentItemChanged.connect(self._on_selection_changed)
-        root.addWidget(self.list_widget, 1)
-
-        btns = QHBoxLayout()
-        self.add_btn = QPushButton('新增' if self.zh else 'Add')
-        apply_button(self.add_btn, 'secondary', compact=True)
-        self.add_btn.clicked.connect(self._add)
-        self.edit_btn = QPushButton('编辑' if self.zh else 'Edit')
-        apply_button(self.edit_btn, 'ghost', compact=True)
-        self.edit_btn.clicked.connect(self._edit)
-        self.toggle_btn = QPushButton('停用' if self.zh else 'Disable')
-        apply_button(self.toggle_btn, 'ghost', compact=True)
-        self.toggle_btn.clicked.connect(self._toggle)
-        self.delete_btn = QPushButton('删除' if self.zh else 'Delete')
-        apply_button(self.delete_btn, 'ghost', compact=True)
-        self.delete_btn.clicked.connect(self._delete)
-        self.close_btn = QPushButton('关闭' if self.zh else 'Close')
-        apply_button(self.close_btn, 'secondary', compact=True)
-        self.close_btn.clicked.connect(self.accept)
-        btns.addWidget(self.add_btn)
-        btns.addWidget(self.edit_btn)
-        btns.addWidget(self.toggle_btn)
-        btns.addWidget(self.delete_btn)
-        btns.addStretch(1)
-        btns.addWidget(self.close_btn)
-        root.addLayout(btns)
-
-        self._on_selection_changed()
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        play_dialog_enter(self)
-
-    def _current_task(self) -> dict | None:
-        item = self.list_widget.currentItem()
-        if item is None:
-            return None
-        data = item.data(Qt.ItemDataRole.UserRole)
-        return data if isinstance(data, dict) else None
-
-    def _reload(self):
-        warning = ''
-        try:
-            tasks = harness_project.list_tasks(strict=True)
-        except harness_project.SkillManifestError as exc:
-            tasks = []
-            warning = str(exc) if self.zh else 'The skill manifest could not be read. Repair skills.json or restore a backup.'
-        self.manifest_warning.setText(warning)
-        self.manifest_warning.setVisible(bool(warning))
-        self.add_btn.setEnabled(not warning)
-        self.list_widget.blockSignals(True)
-        self.list_widget.clear()
-        for task in tasks:
-            label = self._format_task(task)
-            item = QListWidgetItem(label)
-            item.setData(Qt.ItemDataRole.UserRole, task)
-            self.list_widget.addItem(item)
-        self.list_widget.blockSignals(False)
-        if self.list_widget.count():
-            self.list_widget.setCurrentRow(0)
-        self._on_selection_changed()
-
-    def _format_task(self, task: dict) -> str:
-        source = '内置' if task.get('builtin') else '用户'
-        state = '启用' if task.get('enabled', True) else '停用'
-        scope = {'agent_workbench': 'Agent 工作台', 'quick_task': '快捷任务'}.get(task.get('scope'), '未知入口')
-        title = task.get('title') or task.get('task') or ''
-        desc = task.get('desc') or ''
-        parts = [f'{title}（{task.get("task")}）', source, state, scope]
-        if desc:
-            parts.append(desc)
-        return ' · '.join(parts)
-
-    def _on_selection_changed(self, *_args):
-        task = self._current_task()
-        has = task is not None
-        self.edit_btn.setEnabled(has)
-        self.toggle_btn.setEnabled(has)
-        self.delete_btn.setEnabled(has and not task.get('builtin', False))
-        if has:
-            self.toggle_btn.setText(
-                '停用' if (task.get('enabled', True) and self.zh) else
-                '启用' if self.zh else
-                'Disable' if task.get('enabled', True) else 'Enable'
-            )
-
-    def _add(self):
-        zh = self.zh
-        from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
-        start = get_dialog_start_dir('model_chat_skill_md')
-        path, _filter = QFileDialog.getOpenFileName(
-            self, '选择 .md skill 文件' if zh else 'Pick .md skill file',
-            start, 'Markdown (*.md)',
-        )
-        if not path:
-            return
-        remember_dialog_path('model_chat_skill_md', path)
-        task_name, ok = QInputDialog.getText(
-            self, 'task 名' if zh else 'Task name',
-            'task 名（如 mongo.query）：' if zh else 'Task name (e.g. mongo.query):',
-        )
-        if not ok or not str(task_name).strip():
-            return
-        task_name = str(task_name).strip()
-        title, ok = QInputDialog.getText(
-            self, '标题' if zh else 'Title',
-            '标题：' if zh else 'Title:',
-            text=task_name,
-        )
-        if not ok:
-            return
-        desc, ok = QInputDialog.getText(
-            self, '描述' if zh else 'Description',
-            '描述：' if zh else 'Description:',
-        )
-        if not ok:
-            return
-        scope_options = ['快捷任务', 'Agent 工作台'] if zh else ['Quick tasks', 'Agent workbench']
-        entry, ok = QInputDialog.getItem(
-            self, '适用入口' if zh else 'Skill entry',
-            '用于' if zh else 'Use in', scope_options, 0, False,
-        )
-        if not ok:
-            return
-        scope = 'agent_workbench' if entry == scope_options[1] else 'quick_task'
-        try:
-            harness_project.import_task(path, task_name, str(title).strip(), str(desc).strip(), scope=scope)
-        except (OSError, ValueError) as exc:
-            show_error(self, 'skill 管理' if zh else 'Skills', str(exc))
-            return
-        self._reload()
-
-    def _edit(self):
-        task = self._current_task()
-        if task is None:
-            return
-        zh = self.zh
-        title, ok = QInputDialog.getText(
-            self, '标题' if zh else 'Title',
-            '标题：' if zh else 'Title:',
-            text=str(task.get('title') or ''),
-        )
-        if not ok:
-            return
-        desc, ok = QInputDialog.getText(
-            self, '描述' if zh else 'Description',
-            '描述：' if zh else 'Description:',
-            text=str(task.get('desc') or ''),
-        )
-        if not ok:
-            return
-        try:
-            harness_project.update_task(task.get('task'), title=str(title).strip(), desc=str(desc).strip())
-        except ValueError as exc:
-            show_error(self, 'skill 管理' if zh else 'Skills', str(exc))
-            return
-        self._reload()
-
-    def _toggle(self):
-        task = self._current_task()
-        if task is None:
-            return
-        zh = self.zh
-        enabled = not bool(task.get('enabled', True))
-        try:
-            harness_project.update_task(task.get('task'), enabled=enabled)
-        except ValueError as exc:
-            show_error(self, 'skill 管理' if zh else 'Skills', str(exc))
-            return
-        self._reload()
-
-    def _delete(self):
-        task = self._current_task()
-        if task is None or task.get('builtin', False):
-            return
-        zh = self.zh
-        if not confirm_action(
-            self,
-            '删除 skill' if zh else 'Delete skill',
-            f'确定删除用户 skill「{task.get("title") or task.get("task")}」？'
-            if zh else f'Delete user skill "{task.get("title") or task.get("task")}"?',
-            confirm_text='确认删除' if zh else 'Delete',
-            danger=True,
-        ):
-            return
-        try:
-            harness_project.remove_task(task.get('task'), delete_file=True)
-        except (OSError, ValueError) as exc:
-            show_error(self, 'skill 管理' if zh else 'Skills', str(exc))
-            return
-        self._reload()

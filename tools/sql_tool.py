@@ -598,21 +598,173 @@ def _alter_add_rollbacks(table_name, body):
     return columns
 
 
+_VOLATILE_SQL_TOKENS = frozenset({
+    'SYSDATE', 'SYSTIMESTAMP', 'CURRENT_DATE', 'CURRENT_TIMESTAMP',
+    'LOCALTIMESTAMP', 'USER', 'UID', 'ROWNUM', 'ROWID',
+})
+
+
+def _is_volatile_insert_value(value: str) -> bool:
+    """判断 INSERT 值是否为运行时动态表达式或过长文本（不适合放入精确等值 WHERE）。"""
+    cleaned = (value or '').strip()
+    upper = cleaned.upper()
+    if not upper:
+        return True
+    if upper in _VOLATILE_SQL_TOKENS:
+        return True
+    if upper.endswith('.NEXTVAL') or upper.endswith('.CURRVAL'):
+        return True
+    if re.match(r'^[A-Z_][A-Z0-9_$#]*\s*\(', upper):
+        return True
+    # 超长字符串/CLOB 字面量不宜拼进等值 WHERE（Oracle CLOB 不支持 = 且极易误截断）
+    if cleaned.startswith("'") and cleaned.endswith("'") and len(cleaned) > 160:
+        return True
+    return False
+
+
+def _build_insert_where(columns, values):
+    """为 INSERT 构造更可靠的回滚/验证 WHERE 条件，返回 (conditions, skipped_cols)。"""
+    conditions = []
+    skipped = []
+    for column, value in zip(columns, values):
+        col = column.strip()
+        val = value.strip()
+        upper_value = val.upper()
+        if not col:
+            continue
+        if upper_value == 'NULL':
+            conditions.append(f'{col} IS NULL')
+        elif _is_volatile_insert_value(val):
+            skipped.append(col)
+        else:
+            conditions.append(f'{col} = {val}')
+    return conditions, skipped
+
+
+def _rollback_single_insert(table_name, cols_raw, vals_raw):
+    columns = [item.strip() for item in _split_csv(cols_raw)]
+    values = [item.strip() for item in _split_csv(vals_raw)]
+    conditions, skipped = _build_insert_where(columns, values)
+    if conditions:
+        note = '-- 请确认回滚条件（建议核对主键/唯一键）'
+        if skipped:
+            note += f'；已自动跳过动态/长文本列：{", ".join(skipped[:6])}'
+        return f'{note}\nDELETE FROM {table_name} WHERE ' + ' AND '.join(conditions) + ';'
+    return f'-- [必须人工补充] INSERT 值均为动态表达式，无法自动确定回滚条件\nDELETE FROM {table_name} WHERE <请填写主键条件>;'
+
+
+def _rollback_insert_all(orig_stmt):
+    """解析 Oracle INSERT ALL INTO t1 (...) VALUES (...) INTO t2 (...) VALUES (...) SELECT 1 FROM DUAL。"""
+    clauses = list(
+        re.finditer(
+            r'\bINTO\s+([^\s(]+)\s*\(([^)]*)\)\s*VALUES\s*\((.*?)\)(?=\s+(?:INTO|SELECT)\b|\s*$)',
+            orig_stmt,
+            re.IGNORECASE | re.DOTALL,
+        )
+    )
+    if not clauses:
+        return '-- [必须人工补充] 无法解析 INSERT ALL 分支，请按目标表补充 DELETE 回滚'
+    parts = []
+    for m in reversed(clauses):
+        parts.append(_rollback_single_insert(m.group(1), m.group(2), m.group(3)))
+    return '\n\n'.join(parts)
+
+
+def _parse_merge(statement):
+    """轻量解析 MERGE INTO <table> [alias] USING ... ON (<cond>) ..."""
+    text = statement.strip().rstrip(';')
+    m = re.match(
+        r'^\s*MERGE\s+INTO\s+([^\s(]+)(?:\s+(?!USING\b)([A-Za-z_][A-Za-z0-9_$#]*))?\s+USING\b',
+        text,
+        re.IGNORECASE,
+    )
+    if not m:
+        return None
+    table_name = m.group(1).strip()
+    alias = (m.group(2) or '').strip()
+    # 提取顶层 ON (...) 条件
+    on_match = re.search(r'\bON\s*\(', text, re.IGNORECASE)
+    on_cond = ''
+    if on_match:
+        start = on_match.end()
+        depth = 1
+        in_str = False
+        idx = start
+        while idx < len(text) and depth > 0:
+            ch = text[idx]
+            if ch == "'":
+                if in_str and idx + 1 < len(text) and text[idx + 1] == "'":
+                    idx += 2
+                    continue
+                in_str = not in_str
+            elif not in_str:
+                if ch == '(':
+                    depth += 1
+                elif ch == ')':
+                    depth -= 1
+            idx += 1
+        if depth == 0:
+            on_cond = text[start:idx - 1].strip()
+    upper = text.upper()
+    has_update = bool(re.search(r'\bWHEN\s+MATCHED\s+THEN\s+UPDATE\b', upper))
+    has_insert = bool(re.search(r'\bWHEN\s+NOT\s+MATCHED\s+THEN\s+INSERT\b', upper))
+    return table_name, alias, on_cond, has_update, has_insert
+
+
 def generate_rollback(orig_stmt, upper_stmt):
-    m = re.match(r'^\s*CREATE\s+TABLE\s+(\S+)', upper_stmt)
+    # 无需回滚的事务控制或纯查询语句直接跳过，避免回滚脚本充斥无意义占位注释
+    if re.match(r'^\s*(COMMIT|ROLLBACK|SELECT|SET\s+)\b', upper_stmt):
+        return ''
+
+    m = re.match(r'^\s*CREATE\s+(?:GLOBAL\s+TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(\S+)', upper_stmt)
     if m:
         table = _clean_ident(m.group(1))
-        parts = _create_table_constraint_rollbacks(table, orig_stmt)
-        parts.append(f'DROP TABLE {table};')
-        return '\n'.join(parts)
+        return f'DROP TABLE {table};'
 
-    m = re.match(r'^\s*CREATE\s+(UNIQUE\s+)?INDEX\s+(\S+)', upper_stmt)
+    m = re.match(
+        r'^\s*CREATE\s+(?:(?:UNIQUE|BITMAP)\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?(\S+)',
+        upper_stmt,
+    )
     if m:
-        return f'DROP INDEX {m.group(2)};'
+        return f'DROP INDEX {_clean_ident(m.group(1))};'
 
-    m = re.match(r'^\s*CREATE\s+SEQUENCE\s+(\S+)', upper_stmt)
+    m = re.match(r'^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:FORCE\s+|NOFORCE\s+)?VIEW\s+(\S+)', upper_stmt)
     if m:
-        return f'DROP SEQUENCE {m.group(1)};'
+        view = _clean_ident(m.group(1))
+        return f'-- 若升级前该视图已存在，请改为原 CREATE OR REPLACE VIEW {view}\nDROP VIEW {view};'
+
+    m = re.match(r'^\s*CREATE\s+MATERIALIZED\s+VIEW\s+(\S+)', upper_stmt)
+    if m:
+        return f'DROP MATERIALIZED VIEW {_clean_ident(m.group(1))};'
+
+    m = re.match(r'^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(PUBLIC\s+)?SYNONYM\s+(\S+)', upper_stmt)
+    if m:
+        pub = 'PUBLIC ' if m.group(1) else ''
+        return f'DROP {pub}SYNONYM {_clean_ident(m.group(2))};'
+
+    m = re.match(r'^\s*CREATE\s+(?:OR\s+REPLACE\s+)?TRIGGER\s+(\S+)', upper_stmt)
+    if m:
+        return f'DROP TRIGGER {_clean_ident(m.group(1))};'
+
+    m = re.match(r'^\s*CREATE\s+SEQUENCE\s+(?:IF\s+NOT\s+EXISTS\s+)?(\S+)', upper_stmt)
+    if m:
+        return f'DROP SEQUENCE {_clean_ident(m.group(1))};'
+
+    m = re.match(
+        r'^\s*ALTER\s+TABLE\s+(\S+)\s+RENAME\s+COLUMN\s+(\S+)\s+TO\s+(\S+)\s*$',
+        orig_stmt.strip().rstrip(';'),
+        re.I,
+    )
+    if m:
+        return f'ALTER TABLE {_clean_ident(m.group(1))} RENAME COLUMN {_clean_ident(m.group(3))} TO {_clean_ident(m.group(2))};'
+
+    m = re.match(
+        r'^\s*ALTER\s+TABLE\s+(\S+)\s+RENAME\s+TO\s+(\S+)\s*$',
+        orig_stmt.strip().rstrip(';'),
+        re.I,
+    )
+    if m:
+        return f'ALTER TABLE {_clean_ident(m.group(2))} RENAME TO {_clean_ident(m.group(1))};'
 
     m = re.match(r'^\s*ALTER\s+TABLE\s+(\S+)\s+ADD(?:\s+COLUMN)?\s+(.+?)\s*$', orig_stmt, re.I | re.S)
     if m:
@@ -620,38 +772,66 @@ def generate_rollback(orig_stmt, upper_stmt):
         columns = _alter_add_rollbacks(table_name, m.group(2))
         return '\n'.join(columns) or f'-- [必须人工补充] 无法解析 ALTER TABLE {table_name} ADD 的回滚列'
 
-    if re.match(r'^\s*ALTER\s+TABLE\s+\S+\s+MODIFY', upper_stmt):
-        return ('-- [必须人工补充] MODIFY 无法从升级 SQL 推断修改前的数据类型\n'
-                f'-- 原升级语句：{orig_stmt.rstrip(";")}\n'
-                '-- ALTER TABLE <表名> MODIFY (<字段> <升级前类型>);')
+    if re.match(r'^\s*ALTER\s+TABLE\s+\S+\s+MODIFY\b', upper_stmt):
+        return (
+            '-- [必须人工补充] MODIFY 无法从升级 SQL 推断修改前的数据类型\n'
+            f'-- 原升级语句：{orig_stmt.rstrip(";")}\n'
+            '-- ALTER TABLE <表名> MODIFY (<字段> <升级前类型>);'
+        )
 
-    if re.match(r'^\s*DROP\s+TABLE', upper_stmt):
+    if re.match(r'^\s*ALTER\s+TABLE\s+\S+\s+DROP\b', upper_stmt):
+        return (
+            '-- [必须人工补充] ALTER DROP 无法自动恢复被删除的列/约束及历史数据\n'
+            f'-- 原升级语句：{orig_stmt.rstrip(";")}'
+        )
+
+    if re.match(r'^\s*DROP\s+TABLE\b', upper_stmt):
         return f'-- [必须人工补充] DROP TABLE 无法自动恢复，请填写原 CREATE TABLE\n-- {orig_stmt.rstrip(";")}'
+
+    m = re.match(r'^\s*GRANT\s+(.+?)\s+ON\s+(\S+)\s+TO\s+(.+?)\s*$', orig_stmt.strip().rstrip(';'), re.I | re.S)
+    if m:
+        return f'REVOKE {m.group(1).strip()} ON {m.group(2).strip()} FROM {m.group(3).strip()};'
+
+    if re.match(r'^\s*INSERT\s+ALL\b', upper_stmt):
+        return _rollback_insert_all(orig_stmt)
 
     match = re.match(
         r'^\s*INSERT\s+INTO\s+([^\s(]+)\s*\((.*?)\)\s*VALUES\s*\((.*)\)\s*$',
         orig_stmt, re.IGNORECASE | re.DOTALL
     )
     if match:
+        return _rollback_single_insert(match.group(1), match.group(2), match.group(3))
+
+    match = re.match(
+        r'^\s*INSERT\s+INTO\s+([^\s(]+)(?:\s*\((.*?)\))?\s+(?:SELECT|WITH)\b',
+        orig_stmt, re.IGNORECASE | re.DOTALL,
+    )
+    if match:
         table_name = match.group(1)
-        columns = [item.strip() for item in _split_csv(match.group(2))]
-        values = [item.strip() for item in _split_csv(match.group(3))]
-        conditions = []
-        for column, value in zip(columns, values):
-            upper_value = value.upper()
-            if upper_value == 'NULL':
-                conditions.append(f'{column} IS NULL')
-            elif re.match(r'^[A-Z_][A-Z0-9_$#]*\s*\(', upper_value):
-                continue
-            else:
-                conditions.append(f'{column}={value}')
-        if conditions:
-            return f'DELETE FROM {table_name} WHERE ' + ' AND '.join(conditions) + ';\n-- 请确认回滚条件'
-        return f'-- INSERT 无法自动确定回滚条件：DELETE FROM {table_name} WHERE <条件>;'
+        return (
+            '-- [必须人工补充] INSERT ... SELECT 批量写入，请按本次导入条件补充回滚 DELETE\n'
+            f'-- 原语句：{orig_stmt.strip().splitlines()[0][:120]}\n'
+            f'DELETE FROM {table_name} WHERE <请填写本次写入数据的定位条件>;'
+        )
 
     match = re.match(r'^\s*INSERT\s+INTO\s+([^\s(]+)', orig_stmt, re.IGNORECASE)
     if match:
-        return f'-- 无法确定列名：DELETE FROM {match.group(1)} WHERE <条件>;'
+        return f'-- [必须人工补充] 无法确定列名：DELETE FROM {match.group(1)} WHERE <请填写主键条件>;'
+
+    merge_info = _parse_merge(orig_stmt)
+    if merge_info:
+        table_name, _alias, on_cond, has_update, has_insert = merge_info
+        lines = [
+            f'-- [必须人工补充] MERGE INTO {table_name} 回滚需区分「新增行」与「更新行」',
+            f'-- 关联键条件：{on_cond or "<见原 MERGE ON 条件>"}',
+        ]
+        if has_insert:
+            lines.append(f'-- 1) 删除本次 MERGE 新插入的记录：')
+            lines.append(f'DELETE FROM {table_name} WHERE <请填写本次新增记录的主键条件>;')
+        if has_update:
+            lines.append('-- 2) 还原本次 MERGE 更新的记录（需提前通过验证 SQL 留存升级前原值）：')
+            lines.append(f'-- UPDATE {table_name} SET <字段> = <升级前原值> WHERE <主键条件>;')
+        return '\n'.join(lines)
 
     update = _parse_update(orig_stmt)
     if update:
@@ -681,10 +861,7 @@ def generate_rollback(orig_stmt, upper_stmt):
         )
 
     if re.match(r'^\s*COMMENT\s+ON\b', upper_stmt):
-        return '-- COMMENT 语句通常无需回滚；如覆盖了旧注释，请在此补充原注释'
-
-    if re.match(r'^\s*(COMMIT|SELECT)\b', upper_stmt):
-        return '-- 此语句无需生成回滚'
+        return ''
 
     return f'-- [必须人工补充] 无法自动生成回滚\n-- 原语句：{orig_stmt.rstrip(";")}'
 
@@ -833,20 +1010,12 @@ def _insert_condition(statement):
     table_name = match.group(1)
     columns = [item.strip() for item in _split_csv(match.group(2))]
     values = [item.strip() for item in _split_csv(match.group(3))]
-    conditions = []
-    for column, value in zip(columns, values):
-        upper_value = value.upper()
-        if upper_value == 'NULL':
-            conditions.append(f'{column} IS NULL')
-        elif re.match(r'^[A-Z_][A-Z0-9_$#]*\s*\(', upper_value) or upper_value in ('SYSDATE', 'SYSTIMESTAMP'):
-            continue
-        else:
-            conditions.append(f'{column}={value}')
+    conditions, _skipped = _build_insert_where(columns, values)
     return table_name, ' AND '.join(conditions)
 
 
 def generate_verification_sql(sql):
-    """生成独立验证脚本，并为 UPDATE/DELETE 提供升级前原值留存查询。"""
+    """生成独立验证脚本，并为 UPDATE/DELETE/MERGE 提供升级前原值留存查询。"""
     statements = split_statements(strip_comments(sql))
     before, after = [], []
     for index, statement in enumerate(statements, 1):
@@ -856,6 +1025,21 @@ def generate_verification_sql(sql):
             table, condition = insert
             where = condition or '<请填写能唯一定位新增记录的条件>'
             after.append(f'-- [{index}] INSERT 执行后验证\nSELECT * FROM {table} WHERE {where};')
+            continue
+        merge_info = _parse_merge(statement)
+        if merge_info:
+            table, _alias, on_cond, has_update, _has_insert = merge_info
+            cond_hint = on_cond or '<请填写 MERGE 关联主键条件>'
+            if has_update:
+                before.append(
+                    f'-- [{index}] MERGE 升级前原值留存（回滚必需，请保存查询结果）\n'
+                    f'-- 原 ON 条件：{cond_hint}\n'
+                    f'SELECT * FROM {table} WHERE <请按 MERGE 主键条件查询升级前记录>;'
+                )
+            after.append(
+                f'-- [{index}] MERGE 执行后验证\n'
+                f'SELECT * FROM {table} WHERE <请按 MERGE 主键条件验证写入结果>;'
+            )
             continue
         update = _parse_update(statement)
         if update:
@@ -1049,13 +1233,18 @@ def _format_path(template, system, env, sql_type, category, date_str):
     return path.replace('/', os.sep).replace('\\\\', os.sep).strip('/\\\\')
 
 
-def build_sql_package(sql, system, env, date_str):
-    """按 20260629 SVN 样本构建升级、回滚及独立验证文件计划。"""
+def build_sql_package(sql, system, env, date_str, *, rollback_overrides=None):
+    """按 20260629 SVN 样本构建升级、回滚及独立验证文件计划。
+
+    rollback_overrides: 可选 dict（键支持 'DDL' / 'DML' / 'ALL' 或 relative_path），
+    用于保留用户在预览区手工编辑或通过 AI 生成的回滚 SQL。
+    """
     sql = strip_connection_header(sql)
     sql, _ = deduplicate_sql_statements(sql)
     split = split_mixed_sql(sql)
     title = system.get('sql_title', system['name'])
     author = system.get('script_author', '李浩鹏')
+    overrides = rollback_overrides if isinstance(rollback_overrides, dict) else {}
     artifacts = []
     for category, category_sql in (('DDL', split['ddl']), ('DML', split['dml'])):
         if not category_sql.strip():
@@ -1064,6 +1253,17 @@ def build_sql_package(sql, system, env, date_str):
         rollback_name = f'{author}-【{title}】回滚SQL.sql'
         upgrade_dir = get_output_path(system, env, '升级SQL', category, date_str)
         rollback_dir = get_output_path(system, env, '回滚SQL', category, date_str)
+        rollback_rel = os.path.join(rollback_dir, rollback_name)
+        custom_rollback = (
+            overrides.get(rollback_rel)
+            or overrides.get(category)
+            or overrides.get(category.lower())
+            or overrides.get('ALL')
+        )
+        if custom_rollback and str(custom_rollback).strip():
+            rollback_body = strip_connection_header(str(custom_rollback)).rstrip()
+        else:
+            rollback_body = generate_reverse_sql(category_sql).rstrip()
         artifacts.extend([
             {
                 'kind': 'upgrade', 'category': category,
@@ -1072,8 +1272,8 @@ def build_sql_package(sql, system, env, date_str):
             },
             {
                 'kind': 'rollback', 'category': category,
-                'relative_path': os.path.join(rollback_dir, rollback_name),
-                'content': generate_file_header(system, env) + generate_reverse_sql(category_sql).rstrip() + '\n',
+                'relative_path': rollback_rel,
+                'content': generate_file_header(system, env) + (rollback_body + '\n' if rollback_body else ''),
             },
         ])
     validation_template = system.get('validation_template', '{日期}/验证SQL/{系统目录}')
@@ -1086,9 +1286,11 @@ def build_sql_package(sql, system, env, date_str):
     return artifacts
 
 
-def export_sql_package(output_root, sql, system, env, date_str):
+def export_sql_package(output_root, sql, system, env, date_str, *, rollback_overrides=None):
     written = []
-    for artifact in build_sql_package(sql, system, env, date_str):
+    for artifact in build_sql_package(
+        sql, system, env, date_str, rollback_overrides=rollback_overrides
+    ):
         path = os.path.join(output_root, artifact['relative_path'])
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, 'w', encoding='utf-8-sig', newline='\n') as stream:

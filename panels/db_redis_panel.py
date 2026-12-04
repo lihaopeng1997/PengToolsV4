@@ -175,6 +175,39 @@ class _RedisWorker(QThread):
             self.completed.emit(kind, payload)
 
 
+class _RedisAiDraftWorker(QThread):
+    completed = pyqtSignal(int, str)
+    failed = pyqtSignal(int, str)
+
+    def __init__(self, generation: int, messages: list[dict], cfg: dict):
+        super().__init__()
+        from tools.agent_core import CancellationToken
+
+        self.generation = int(generation)
+        self.messages = list(messages)
+        self.cfg = dict(cfg)
+        self.cancellation = CancellationToken()
+
+    def cancel(self):
+        self.cancellation.cancel()
+
+    def run(self):
+        from tools.intranet_llm import chat_completions
+        try:
+            reply = chat_completions(
+                self.messages,
+                cfg=self.cfg,
+                cancellation=self.cancellation,
+            )
+            if self.cancellation.is_cancelled():
+                return
+            self.completed.emit(self.generation, str(reply or ''))
+        except Exception as exc:
+            if self.cancellation.is_cancelled():
+                return
+            self.failed.emit(self.generation, redact_error(str(exc)))
+
+
 class RedisWorkbenchPanel(QWidget):
     def __init__(self, language='zh', *, data_center_agent_options=None, data_center_history_options=None):
         super().__init__()
@@ -187,6 +220,9 @@ class RedisWorkbenchPanel(QWidget):
         self._worker = None
         self._bg_worker = None
         self._legacy_workers = set()
+        self._ai_worker = None
+        self._stale_ai_workers = set()
+        self._ai_request_gen = 0
         self._workbench_shutdown_requested = False
         self._query_status_workers = {}
         self._query_status_sequence = 0
@@ -901,7 +937,30 @@ class RedisWorkbenchPanel(QWidget):
 
     def agent_shutdown_cleanup(self) -> bool:
         host = getattr(self, 'data_center_agent', None)
-        return True if host is None else bool(host.agent_shutdown_cleanup())
+        host_ok = True if host is None else bool(host.agent_shutdown_cleanup())
+        self._ai_request_gen += 1
+        if self._ai_worker is not None:
+            try:
+                self._ai_worker.cancel()
+            except Exception:
+                pass
+            self._stale_ai_workers.add(self._ai_worker)
+            self._ai_worker = None
+        still_running = False
+        for worker in list(self._stale_ai_workers):
+            try:
+                worker.cancel()
+            except Exception:
+                pass
+            try:
+                if worker.isRunning():
+                    still_running = True
+                else:
+                    self._stale_ai_workers.discard(worker)
+                    worker.deleteLater()
+            except RuntimeError:
+                self._stale_ai_workers.discard(worker)
+        return host_ok and (not still_running)
 
     def _track_legacy_worker(self, worker):
         self._legacy_workers.add(worker)
@@ -1511,13 +1570,22 @@ class RedisWorkbenchPanel(QWidget):
                 self.ai_banner.setText('📌 未连接，AI 仅能生成通用 Redis 命令' if zh else 'Not connected')
 
     def _ai_send(self):
+        zh = self.language == 'zh'
+        if self._ai_worker is not None and self._ai_worker.isRunning():
+            self._ai_request_gen += 1
+            self._ai_worker.cancel()
+            self._stale_ai_workers.add(self._ai_worker)
+            self._ai_worker = None
+            self.ai_send_btn.setText('发送' if zh else 'Send')
+            self.ai_output.setPlainText('已停止生成。' if zh else 'Generation stopped.')
+            return
         text = self.ai_input.toPlainText().strip()
         if not text:
             return
-        from tools.intranet_llm import chat_completions, is_enabled, load_ai_local
+        from tools.intranet_llm import is_enabled, load_ai_local
         if not is_enabled():
             self.ai_output.setPlainText(
-                '未启用内网模型，请先在设置中配置。' if self.language == 'zh' else 'No intranet model configured.'
+                '未启用内网模型，请先在设置中配置。' if zh else 'No intranet model configured.'
             )
             return
         cfg = load_ai_local()
@@ -1528,16 +1596,42 @@ class RedisWorkbenchPanel(QWidget):
             '你是内网 Redis 助手。基于用户描述生成 Redis 命令或 Lua 脚本，'
             '只输出命令/脚本和简短说明，不要自动执行，不要包含删除生产数据的危险命令。'
         )
-        self.ai_output.setPlainText('生成中…' if self.language == 'zh' else 'Generating…')
-        try:
-            reply = chat_completions(
-                [{'role': 'system', 'content': system},
-                 {'role': 'user', 'content': context + text}],
-                cfg=cfg,
-            )
-        except Exception as exc:
-            reply = redact_error(str(exc))
+        self._ai_request_gen += 1
+        gen = self._ai_request_gen
+        self.ai_output.setPlainText('生成中…' if zh else 'Generating…')
+        self.ai_send_btn.setText('停止' if zh else 'Stop')
+        worker = _RedisAiDraftWorker(
+            gen,
+            [{'role': 'system', 'content': system}, {'role': 'user', 'content': context + text}],
+            cfg,
+        )
+        self._ai_worker = worker
+        worker.completed.connect(self._on_ai_draft_completed)
+        worker.failed.connect(self._on_ai_draft_failed)
+        worker.finished.connect(lambda w=worker: self._on_ai_draft_finished(w))
+        worker.start()
+
+    def _on_ai_draft_completed(self, gen: int, reply: str):
+        if gen != self._ai_request_gen or self._workbench_shutdown_requested:
+            return
         self.ai_output.setPlainText(reply)
+
+    def _on_ai_draft_failed(self, gen: int, err: str):
+        if gen != self._ai_request_gen or self._workbench_shutdown_requested:
+            return
+        self.ai_output.setPlainText(err)
+
+    def _on_ai_draft_finished(self, worker):
+        self._stale_ai_workers.discard(worker)
+        if self._ai_worker is worker:
+            self._ai_worker = None
+            if not self._workbench_shutdown_requested:
+                self.ai_send_btn.setText('发送' if self.language == 'zh' else 'Send')
+        if worker is not None:
+            try:
+                worker.deleteLater()
+            except RuntimeError:
+                pass
 
     # ── Worker 调度 ───────────────────────────────────────────────────────
 

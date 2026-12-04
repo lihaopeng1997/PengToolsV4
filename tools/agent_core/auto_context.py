@@ -13,7 +13,9 @@ from dataclasses import replace
 
 from .context import ContextLimits, ContextPlanner, ConservativeTokenEstimator, _strict_json_bytes
 
-DEFAULT_CONTEXT_INPUT_BYTES = 500 * 1024
+# Conservative default ceiling (~24K-30K tokens for mixed CJK/code text) so
+# unknown intranet 32K-window models compact before triggering gateway HTTP 400.
+DEFAULT_CONTEXT_INPUT_BYTES = 96 * 1024
 _CONSTRAINT = re.compile(r'必须|不要|不得|禁止|不能|只能|仅限|保留|要求|\b(?:must|never|only|preserve|do not)\b', re.I)
 _RECEIPT_FIELDS = ('ok', 'code', 'error', 'query_id', 'evidence_id', 'tool', 'path',
                    'truncated', 'next_offset', 'start_offset', 'char_count', 'total_chars')
@@ -78,35 +80,49 @@ def _compact_content(content: str, byte_limit: int, *, user: bool = False) -> st
 
 
 class AutoCompactingContextPlanner(ContextPlanner):
-    """At 80% usage, aim for 60%, with a separate unchanged wire ceiling.
+    """Hysteresis compaction: trigger at 80% ceiling, compact in one shot to 50% watermark.
 
-First remove old complete exchanges with the ordinary planner. If retained
-history itself is too large, abbreviate tool observations and older messages
-in a request-only copy. Never split exchanges or change calls/arguments.
-Memory/evidence wrappers may restore their bounded, source-checked ledgers.
-"""
+    First removes old paired turns/complete exchanges with the ordinary planner
+    so subsequent turns enjoy KV-Cache prefix stability. If retained history
+    itself is still too large, abbreviates tool observations and older messages
+    in a request-only copy without mutating canonical history or the latest user
+    request.
+    """
 
     def plan(self, *, system_prompt, messages, tools, pending=False, pinned_indexes=()):
+        from .token_estimator import WeightedCharTokenEstimator
+
         base = super().plan(system_prompt=system_prompt, messages=messages, tools=tools,
                             pending=pending, pinned_indexes=pinned_indexes)
-        if (pending or type(self.estimator) is not ConservativeTokenEstimator
+        is_byte_estimator = type(self.estimator) is ConservativeTokenEstimator
+        is_weighted_estimator = isinstance(self.estimator, WeightedCharTokenEstimator)
+        if (pending or not (is_byte_estimator or is_weighted_estimator)
                 or (base.status != 'ready' and base.reason != 'context_anchors_too_large')):
             return base
         ceiling = self._input_budget()
+        # Hysteresis trigger: do not compact until usage exceeds 80% of ceiling.
         if base.status == 'ready' and not base.messages_dropped and base.estimate.tokens <= ceiling * 4 // 5:
             return base
 
         # Leave room for transport-only JSON fields and private continuation.
-        reserve = min(32 * 1024, max(0, ceiling // 10))
-        hard = ContextPlanner(replace(self.limits, input_token_limit=max(1, ceiling - reserve)))
-        soft = ContextPlanner(replace(self.limits, input_token_limit=max(1, ceiling * 3 // 5)))
+        reserve = min(32 * 1024, max(0, ceiling // 10)) if is_byte_estimator else max(0, ceiling // 10)
+        hard = ContextPlanner(
+            replace(self.limits, input_token_limit=max(1, ceiling - reserve)),
+            estimator=self.estimator,
+        )
+        # Compact down to 50% watermark in one shot to preserve KV-Cache stability on following turns.
+        soft = ContextPlanner(
+            replace(self.limits, input_token_limit=max(1, ceiling // 2)),
+            estimator=self.estimator,
+        )
 
         def planned(planner, candidate):
             return planner.plan(system_prompt=system_prompt, messages=candidate, tools=tools,
                                 pinned_indexes=pinned_indexes)
 
         def finish(plan, changed=False):
-            return replace(plan, max_request_bytes=int(ceiling),
+            req_bytes = int(ceiling) if is_byte_estimator else plan.max_request_bytes
+            return replace(plan, max_request_bytes=req_bytes,
                            reason='auto_compacted' if changed or plan.messages_dropped else plan.reason)
 
         compact = planned(soft, messages)
@@ -145,8 +161,8 @@ Memory/evidence wrappers may restore their bounded, source-checked ledgers.
         return base if base.status == 'ready' else best
 
 
-def default_context_planner(*, output_reserve_tokens=4096):
+def default_context_planner(*, input_token_limit: int = DEFAULT_CONTEXT_INPUT_BYTES, output_reserve_tokens=4096):
     return AutoCompactingContextPlanner(ContextLimits(
-        input_token_limit=DEFAULT_CONTEXT_INPUT_BYTES,
+        input_token_limit=input_token_limit,
         output_reserve_tokens=output_reserve_tokens,
     ))

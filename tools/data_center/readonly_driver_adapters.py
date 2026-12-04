@@ -12,16 +12,21 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import inspect
+import sys
 import threading
 import time
 from types import MappingProxyType
 from typing import Any
 
+from .lob_values import detach_oracle_row
+from .manual_session import ManualSessionError
+from .safe_diag import SafeDbDiagnosticExtractor
 from .sql_policy import SQLDecision, SQLPolicy
 
 
 MAX_ROW_LIMIT = 100
 MAX_METADATA_ROW_LIMIT = 200
+DEFAULT_MAX_LOB_ROW_BYTES = 256 * 1024
 
 
 class ReadOnlyDriverError(RuntimeError):
@@ -30,10 +35,18 @@ class ReadOnlyDriverError(RuntimeError):
     code = "READONLY_DRIVER_ERROR"
     result_unknown = False
 
-    def __init__(self, message: str | None = None, *, code: str | None = None, result_unknown: bool | None = None) -> None:
+    def __init__(
+        self,
+        message: str | None = None,
+        *,
+        code: str | None = None,
+        result_unknown: bool | None = None,
+        safe_diagnostic: str = "",
+    ) -> None:
         self.code = str(code or self.code)
         if result_unknown is not None:
             self.result_unknown = bool(result_unknown)
+        self.safe_diagnostic = str(safe_diagnostic or "").strip()
         super().__init__(str(message or self.code))
 
 
@@ -275,14 +288,18 @@ def _remaining(deadline: float | None) -> float | None:
 
 
 def _safe_call(method: Any, *args: Any) -> Any:
-    """Call a driver method without ever returning its exception text."""
+    """Call a driver method without ever returning its raw exception text."""
 
     try:
         return method(*args)
     except ReadOnlyDriverError:
         raise
-    except Exception:
-        raise ReadOnlyQueryError(code="READONLY_DRIVER_CALL_FAILED") from None
+    except Exception as exc:
+        diag = SafeDbDiagnosticExtractor.extract(exc)
+        raise ReadOnlyQueryError(
+            code="READONLY_DRIVER_CALL_FAILED",
+            safe_diagnostic=diag.format_for_model() if diag is not None else "",
+        ) from None
 
 
 class DBAPIReadOnlyAdapter:
@@ -295,6 +312,7 @@ class DBAPIReadOnlyAdapter:
         *,
         max_row_limit: int = MAX_ROW_LIMIT,
         sql_policy: SQLPolicy | Any | None = None,
+        max_lob_row_bytes: int = DEFAULT_MAX_LOB_ROW_BYTES,
     ) -> None:
         canonical = canonical_provider(provider)
         try:
@@ -310,12 +328,15 @@ class DBAPIReadOnlyAdapter:
         self.strategy = strategy
         self._connection = connection
         self._max_row_limit = int(max_row_limit)
+        self._max_lob_row_bytes = max(1024, int(max_lob_row_bytes))
         # The adapter is a second, driver-adjacent enforcement boundary.  It
         # must validate direct calls itself; a lexical prefix check cannot
         # distinguish executable comments, nested writes, or unknown UDFs.
         self._sql_policy = sql_policy if sql_policy is not None else SQLPolicy()
         self._owner_thread: int | None = None
         self._state = "new"
+        self._retired = False
+        self._cancel_lock = threading.Lock()
         self._cancel_method_name: str | None = None
         self._timeout_method_name: str | None = None
 
@@ -339,19 +360,20 @@ class DBAPIReadOnlyAdapter:
         return self._owner_thread
 
     @property
+    def retired(self) -> bool:
+        return self._retired
+
+    @property
     def supports_cancel(self) -> bool:
-        # QueryExecutor currently cancels only its worker token.  Calling a
-        # DB-API ``cancel`` method from another thread has no owner-safe
-        # channel, so exposing a method-shaped capability would overpromise.
-        return False
+        return self._cancel_method_name is not None
 
     @property
     def capabilities(self) -> ReadOnlyDriverCapabilities:
         return ReadOnlyDriverCapabilities(
             provider=self.provider,
             dialect=self.dialect,
-            supports_cancel=False,
-            cancel_method=None,
+            supports_cancel=self.supports_cancel,
+            cancel_method=self._cancel_method_name,
             supports_timeout=self._timeout_method_name is not None,
             timeout_method=self._timeout_method_name,
         )
@@ -443,10 +465,13 @@ class DBAPIReadOnlyAdapter:
             raise
         except TimeoutError:
             raise ReadOnlyTimeout(code="TIMEOUT", result_unknown=sent_to_server) from None
-        except Exception:
-            if sent_to_server:
-                raise ReadOnlyQueryError(code="READONLY_QUERY_FAILED") from None
-            raise ReadOnlyQueryError(code="READONLY_QUERY_FAILED") from None
+        except Exception as exc:
+            diag = SafeDbDiagnosticExtractor.extract(exc)
+            raise ReadOnlyQueryError(
+                code="READONLY_QUERY_FAILED",
+                result_unknown=sent_to_server,
+                safe_diagnostic=diag.format_for_model() if diag is not None else "",
+            ) from None
         finally:
             self._close_cursor(cursor)
 
@@ -484,7 +509,13 @@ class DBAPIReadOnlyAdapter:
             elif operation == "describe_constraints":
                 template = CATALOG_TEMPLATES.get(provider_key)
                 sql = getattr(template, "constraints_sql", "") if template is not None else ""
-            elif operation in {"directory_databases", "directory_schemas", "directory_objects"}:
+            elif operation in {
+                "directory_databases",
+                "directory_schemas",
+                "directory_objects",
+                "directory_category_objects",
+                "directory_category_routines",
+            }:
                 template = DIRECTORY_TEMPLATES.get(provider_key)
                 directory_operation = operation[len("directory_"):]
                 sql = getattr(template, f"{directory_operation}_sql", "") if template is not None else ""
@@ -541,8 +572,13 @@ class DBAPIReadOnlyAdapter:
             raise
         except TimeoutError:
             raise ReadOnlyTimeout(code="TIMEOUT", result_unknown=sent_to_server) from None
-        except Exception:
-            raise ReadOnlyQueryError(code="READONLY_QUERY_FAILED", result_unknown=sent_to_server) from None
+        except Exception as exc:
+            diag = SafeDbDiagnosticExtractor.extract(exc)
+            raise ReadOnlyQueryError(
+                code="READONLY_QUERY_FAILED",
+                result_unknown=sent_to_server,
+                safe_diagnostic=diag.format_for_model() if diag is not None else "",
+            ) from None
         finally:
             self._close_cursor(cursor)
 
@@ -553,29 +589,40 @@ class DBAPIReadOnlyAdapter:
     query_read_only = execute_readonly
 
     def cancel(self) -> CancellationStatus:
-        """Report cooperative cancellation without touching a DB-API driver.
+        """Request thread-safe query cancellation or retire the connection lease.
 
-        The caller may be the UI/host thread while the query owns the
-        connection in a worker.  Until QueryExecutor supplies an owner-safe
-        cancellation channel, invoking a driver method here would race the
-        owner and could affect the wrong statement.  Keep the status honest
-        and leave token cancellation to QueryExecutor.
+        For Oracle drivers that expose thread-safe ``connection.cancel()``
+        (``oracledb`` / ``cx_Oracle`` or explicitly flagged connections), call
+        it safely from any thread.  For non-cancelable drivers (MySQL/PyODBC/
+        Dameng), never race the worker thread on raw sockets; mark the lease
+        retired so the connection is closed on unwind and never reused.
         """
 
-        if self._owner_thread is not None and self._owner_thread != threading.get_ident():
-            return CancellationStatus(False, False, True, "CANCEL_UNSUPPORTED")
-        self._assert_ready()
-        return CancellationStatus(False, False, True, "CANCEL_UNSUPPORTED")
+        with self._cancel_lock:
+            if self._state in {"closed", "failed"}:
+                return CancellationStatus(False, False, False, "READONLY_CLOSED")
+            if self._cancel_method_name == "cancel":
+                cancel_fn = getattr(self._connection, "cancel", None)
+                if callable(cancel_fn):
+                    try:
+                        cancel_fn()
+                        return CancellationStatus(True, True, True, "CANCEL_REQUESTED", method="cancel")
+                    except Exception:
+                        self._retired = True
+                        return CancellationStatus(True, False, True, "CANCEL_FAILED_LEASE_RETIRED")
+            self._retired = True
+            return CancellationStatus(True, False, True, "LEASE_RETIRED")
 
     request_cancel = cancel
 
     def close(self) -> None:
         """Rollback and close on the owning worker; never commit."""
 
-        if self._state in {"closed", "failed"}:
-            return
-        self._assert_owner()
-        self._state = "closed"
+        with self._cancel_lock:
+            if self._state in {"closed", "failed"}:
+                return
+            self._assert_owner()
+            self._state = "closed"
         self._rollback_and_close()
 
     disconnect = close
@@ -664,7 +711,7 @@ class DBAPIReadOnlyAdapter:
         self._assert_owner()
         if self._state == "new":
             raise ReadOnlyInitializationError(code="READONLY_INIT_REQUIRED")
-        if self._state in {"failed", "closed"}:
+        if self._state in {"failed", "closed"} or self._retired:
             raise ReadOnlyClosedError(code="READONLY_CLOSED")
         if self._state != "ready":
             raise ReadOnlyInitializationError(code="READONLY_INIT_FAILED")
@@ -716,10 +763,15 @@ class DBAPIReadOnlyAdapter:
             self._close_cursor(cursor)
 
     def _resolve_capabilities(self) -> None:
-        # No driver cancellation method is trusted until an owner-safe
-        # QueryExecutor channel exists.  Keep this explicitly empty even for
-        # providers whose DB-API object happens to expose ``cancel``.
         self._cancel_method_name = None
+        cancel_fn = getattr(self._connection, "cancel", None)
+        conn_module = str(getattr(type(self._connection), "__module__", "") or "").lower()
+        if callable(cancel_fn) and self.provider in {"oracle", "oceanbase_oracle"} and (
+            conn_module.startswith("oracledb")
+            or conn_module.startswith("cx_oracle")
+            or bool(getattr(self._connection, "supports_threadsafe_cancel", False))
+        ):
+            self._cancel_method_name = "cancel"
         for name in self.strategy.timeout_attributes:
             try:
                 getattr(self._connection, name)
@@ -774,7 +826,46 @@ class DBAPIReadOnlyAdapter:
                     raise ReadOnlyCancelled(code="CANCELLED")
                 if deadline is not None and _remaining(deadline) == 0:
                     raise ReadOnlyTimeout(code="TIMEOUT")
-        return rows[:limit], len(rows) > limit
+        bounded = rows[:limit]
+        truncated = len(rows) > limit
+        if "oracledb" in sys.modules:
+            def _cancel_or_expired() -> bool:
+                return _is_cancelled(token) or (deadline is not None and _remaining(deadline) == 0)
+
+            detached: list[Any] = []
+            for row in bounded:
+                if _is_cancelled(token):
+                    raise ReadOnlyCancelled(code="CANCELLED")
+                if deadline is not None and _remaining(deadline) == 0:
+                    raise ReadOnlyTimeout(code="TIMEOUT")
+                if isinstance(row, Sequence) and not isinstance(row, (str, bytes, bytearray)):
+                    try:
+                        detached.append(
+                            detach_oracle_row(
+                                row,
+                                max_bytes=self._max_lob_row_bytes,
+                                cancelled=_cancel_or_expired,
+                            )
+                        )
+                    except ManualSessionError as exc:
+                        code = str(exc or "").strip().upper()
+                        if code == "CANCELLED":
+                            if deadline is not None and _remaining(deadline) == 0:
+                                raise ReadOnlyTimeout(code="TIMEOUT") from None
+                            raise ReadOnlyCancelled(code="CANCELLED") from None
+                        safe_diag = (
+                            "LOB 字段体积超过只读单行安全限制，请改用 SUBSTR 或 DBMS_LOB.SUBSTR 截断读取。"
+                            if code == "RESULT_VALUE_LIMIT"
+                            else ""
+                        )
+                        raise ReadOnlyQueryError(
+                            code=code or "READONLY_QUERY_FAILED",
+                            safe_diagnostic=safe_diag,
+                        ) from None
+                else:
+                    detached.append(row)
+            bounded = detached
+        return bounded, truncated
 
     def _close_cursor(self, cursor: Any) -> None:
         if cursor is None:

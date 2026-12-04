@@ -14,10 +14,27 @@ from config import MODEL_CHAT_DIR, ensure_config_dir
 INDEX_NAME = 'index.json'
 MAX_CONTEXT_MESSAGES = 30
 MAX_CONTEXT_CHARS = 32000
+MAX_TEXT_ATTACHMENT_CHARS = max(4000, MAX_CONTEXT_CHARS - 2000)
 SYSTEM_PROMPT = (
     '你是内网助手。不要索要或复述密码、Token、连接串、抓包报文或客户隐私。'
     '用户若粘贴了敏感内容，只给出一般性帮助，不要把它写入你的假设为事实。'
 )
+
+
+def format_truncated_text_attachment(name: str, text: str, *, max_chars: int = MAX_TEXT_ATTACHMENT_CHARS) -> tuple[str, bool]:
+    """Align large (up to 256KB) text attachments with the per-turn context budget."""
+    raw = str(text or '')
+    limit = max(1024, int(max_chars))
+    if len(raw) <= limit:
+        return raw, False
+    head = limit * 2 // 3
+    tail = max(0, limit - head)
+    clipped = (
+        raw[:head]
+        + f'\n[... 附件「{name}」已按单轮上下文上限截断，原长 {len(raw)} 字符，以下为末尾节选 ...]\n'
+        + (raw[-tail:] if tail else '')
+    )
+    return clipped, True
 
 
 class ChatContextTooLargeError(ValueError):
@@ -272,21 +289,39 @@ def update_message(session_id: str, message_id: str, **fields) -> dict | None:
 
 def trim_messages_for_request(messages, *, max_messages: int = MAX_CONTEXT_MESSAGES,
                               max_chars: int = MAX_CONTEXT_CHARS, regenerate: bool = False) -> tuple[list[dict], bool]:
-    """Keep the latest question and the newest complete history that fits."""
+    """Keep the latest question and the newest complete history that fits.
+
+    Drops pending/failed entries, empty stopped messages, and superseded
+    regenerate branches (retaining only the newest valid assistant reply per
+    user turn so strict role-alternation gateways never receive duplicate
+    assistant branches).
+    """
 
     turns: list[list[dict]] = []
     trimmed = False
     for item in messages or []:
-        if not isinstance(item, dict) or str(item.get('status') or '').lower() in {'pending', 'failed'}:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get('status') or '').strip().lower()
+        if status in {'pending', 'failed'}:
             continue
         role = item.get('role')
         if role not in ('user', 'assistant'):
             continue
-        row = {'role': role, 'content': str(item.get('content') or '')}
+        content = str(item.get('content') or '')
+        if status == 'stopped' and not content.strip():
+            trimmed = True
+            continue
+        row = {'role': role, 'content': content}
         if role == 'user':
             turns.append([row])
         elif turns:
-            turns[-1].append(row)
+            # Supersede earlier regenerated assistant branch on the same user turn.
+            if len(turns[-1]) >= 2:
+                turns[-1][1] = row
+                trimmed = True
+            else:
+                turns[-1].append(row)
         else:
             trimmed = True
 
@@ -308,6 +343,10 @@ def trim_messages_for_request(messages, *, max_messages: int = MAX_CONTEXT_MESSA
     message_count = len(latest)
     char_count = latest_chars
     for turn in reversed(turns[:-1]):
+        # Drop orphaned historical user-only turns so request history never contains user->user.
+        if len(turn) < 2:
+            trimmed = True
+            continue
         turn_chars = sum(len(row['content']) for row in turn)
         if message_count + len(turn) > max_messages or char_count + turn_chars > max_chars:
             trimmed = True

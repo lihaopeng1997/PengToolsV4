@@ -3999,7 +3999,7 @@ class MainWindow(QMainWindow):
         """Cancel agents on already-created panels and report whether every thread ended."""
         complete = True
         first_error = ''
-        for attr in ('agent_workbench_panel', _DATA_CENTER_ATTR) + DB_ATTRS:
+        for attr in ('agent_workbench_panel', 'model_chat_panel', _DATA_CENTER_ATTR) + DB_ATTRS:
             panel = getattr(self, attr, None)
             if panel is None:
                 continue

@@ -21,7 +21,7 @@ from .host_metadata import MAX_METADATA_PAGE, MetadataHost, MetadataTarget
 from .readonly_driver_adapters import canonical_provider
 
 
-MAX_TREE_PAGE = 50
+MAX_TREE_PAGE = 150
 MAX_PENDING_REQUESTS = 64
 MAX_METADATA_HOSTS = 16
 MAX_NOSQL_TARGETS = 16
@@ -34,6 +34,35 @@ MAX_CURSOR_REGISTRY_BYTES = 64 * 1024
 MAX_TREE_NODE_IDENTITY_BYTES = 4096
 MAX_TREE_NAME_BYTES = 1024
 TREE_TTL_SECONDS = 15 * 60
+
+_ORACLE_CATEGORIES = (
+    "table",
+    "view",
+    "materialized_view",
+    "procedure",
+    "function",
+    "sequence",
+    "package",
+)
+_MYSQL_CATEGORIES = (
+    "table",
+    "view",
+    "procedure",
+    "function",
+)
+_RELATIONAL_OBJECT_KINDS = frozenset(
+    {
+        "table",
+        "view",
+        "materialized_view",
+        "procedure",
+        "function",
+        "sequence",
+        "package",
+    }
+)
+_LEAF_KINDS = _RELATIONAL_OBJECT_KINDS | frozenset({"redis_key", "mongo_collection"})
+_ALL_NODE_KINDS = _LEAF_KINDS | frozenset({"database", "schema", "category", "mongo_database"})
 
 _KNOWN_PROVIDERS = frozenset(
     {
@@ -721,24 +750,54 @@ class ObjectTreeService:
         cancellation: _Cancellation,
     ) -> tuple[list[dict[str, Any]], Any, str, list[str], str]:
         provider = target.provider
-        if record.kind in {"table", "view", "redis_key", "mongo_collection"}:
+        if record.kind in _LEAF_KINDS:
             return [], None, "none", [], ""
         if provider == "dameng":
             return [], None, "none", ["dameng_directory_unavailable_readonly_connector_not_wired"], "目录浏览暂不可用：达梦关系库目录模板尚未接线。"
         if provider not in _KNOWN_PROVIDERS:
             return [], None, "none", ["provider_directory_unavailable"], "当前连接类型尚无对象目录适配器。"
         if provider in {"oracle", "mysql", "oceanbase_oracle", "oceanbase_mysql"}:
-            if record.kind in {"table", "view"}:
-                return [], None, "none", [], ""
+            if provider in {"mysql", "oceanbase_mysql"} and record.kind == "database":
+                categories = [
+                    {
+                        "kind": "category",
+                        "name": cat,
+                        "identity": cat,
+                        "database": record.database,
+                        "schema": "",
+                        "actionable": True,
+                    }
+                    for cat in _MYSQL_CATEGORIES
+                ]
+                return categories, None, "none", [], ""
+            if provider in {"oracle", "oceanbase_oracle"} and record.kind == "schema":
+                categories = [
+                    {
+                        "kind": "category",
+                        "name": cat,
+                        "identity": cat,
+                        "database": record.database,
+                        "schema": record.schema,
+                        "actionable": True,
+                    }
+                    for cat in _ORACLE_CATEGORIES
+                ]
+                return categories, None, "none", [], ""
             host = self._metadata_host(target)
-            if provider in {"mysql", "oceanbase_mysql"}:
+            if record.kind == "category":
+                parent_kind = "category"
+                object_kind = str(record.identity or record.name or "").strip().casefold()
+            elif provider in {"mysql", "oceanbase_mysql"}:
                 parent_kind = "root" if record.kind == "root" else "database"
+                object_kind = ""
             else:
                 parent_kind = "root" if record.kind == "root" else "schema"
+                object_kind = ""
             result = host.directory_children(
                 parent_kind,
                 database=record.database,
                 schema=record.schema,
+                object_kind=object_kind,
                 offset=int(cursor_record.backend_cursor) if cursor_record and cursor_record.backend_kind == "offset" else 0,
                 page_size=page_size,
                 cancellation=cancellation,
@@ -751,9 +810,10 @@ class ObjectTreeService:
             if next_offset is not None and (isinstance(next_offset, bool) or not isinstance(next_offset, int)):
                 raise ObjectTreeError("QUERY_FAILED", "database directory cursor is invalid")
             normalized: list[dict[str, Any]] = []
+            allowed_kinds = {"database", "schema"} | _RELATIONAL_OBJECT_KINDS
             for item in entries[:page_size]:
                 kind = str(item.get("kind", ""))
-                if kind not in {"database", "schema", "table", "view"}:
+                if kind not in allowed_kinds:
                     continue
                 identity = item.get("name")
                 name = _directory_name(identity)
@@ -765,13 +825,14 @@ class ObjectTreeService:
             return normalized, next_offset, "offset", [], ""
         if provider in {"redis", "mongodb"}:
             lease, database = self._nosql_lease(target, record.database, cancellation)
+            nosql_limit = min(int(page_size), 50)
             if provider == "redis":
                 parent_kind = "redis_root" if record.kind == "root" else "redis_key"
                 page = lease._directory_children(
                     parent_kind,
                     prefix=record.prefix,
                     cursor=cursor_record.backend_cursor if cursor_record and cursor_record.backend_kind == "nosql" else None,
-                    limit=page_size,
+                    limit=nosql_limit,
                     cancellation=cancellation,
                 )
             else:
@@ -780,7 +841,7 @@ class ObjectTreeService:
                     parent_kind,
                     database=record.database,
                     cursor=cursor_record.backend_cursor if cursor_record and cursor_record.backend_kind == "nosql" else None,
-                    limit=page_size,
+                    limit=nosql_limit,
                     cancellation=cancellation,
                 )
             self._verify_nosql_target(target)
@@ -960,7 +1021,7 @@ class ObjectTreeService:
         self._nodes.move_to_end(parent.node_ref)
         kind = str(entry.get("kind", ""))
         name = _directory_name(entry.get("name"))
-        if name is None or kind not in {"database", "schema", "table", "view", "redis_key", "mongo_database", "mongo_collection"}:
+        if name is None or kind not in _ALL_NODE_KINDS:
             return None
         identity = entry.get("identity")
         actionable = bool(entry.get("actionable", identity is not None))
@@ -992,8 +1053,13 @@ class ObjectTreeService:
             schema = ""
         elif kind == "schema":
             schema = identity if isinstance(identity, str) else name
-        elif kind in {"table", "view"} and not schema and parent_record.kind == "database":
+        elif kind == "category":
             database = parent_record.database
+            schema = parent_record.schema
+        elif kind in _RELATIONAL_OBJECT_KINDS:
+            if not schema and parent_record.kind in {"database", "category"}:
+                database = parent_record.database
+                schema = parent_record.schema
         if kind == "mongo_database" and isinstance(identity, str):
             database = identity
         if target.provider == "redis" and isinstance(identity, bytes):

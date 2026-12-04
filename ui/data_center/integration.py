@@ -48,6 +48,9 @@ _RELATIONAL_PROVIDERS = {"oracle", "mysql", "oceanbase_oracle", "oceanbase_mysql
 _NOSQL_PROVIDERS = {"redis", "mongodb"}
 
 
+_LINEAGE_UNSET = object()
+
+
 @dataclass(frozen=True, slots=True)
 class _AgentResultTarget:
     connection_id: str
@@ -59,6 +62,16 @@ class _AgentResultTarget:
     target_label: str
     model_label: str
     intent: str
+
+    def scope_key(self) -> tuple[str, str, str, str, str, tuple[str, ...]]:
+        return (
+            self.connection_id,
+            self.profile_revision,
+            self.provider,
+            self.mode,
+            self.database,
+            tuple(self.schema_allowlist),
+        )
 
 
 class _CatalogThread(QThread):
@@ -230,8 +243,8 @@ class DataCenterWorkbenchAgent(QWidget):
         self.model_combo.currentIndexChanged.connect(self._on_selection_changed)
         self.schema_combo.currentIndexChanged.connect(self._on_selection_changed)
         self.agent_panel.new_conversation_requested.connect(self._on_new_conversation)
-        self.agent_panel.put_sql_requested.connect(self._on_put_sql_requested)
-        self.agent_panel.run_sql_requested.connect(self._on_run_sql_requested)
+        self.agent_panel.put_sql_with_lineage_requested.connect(self._on_put_sql_with_lineage_requested)
+        self.agent_panel.run_sql_with_lineage_requested.connect(self._on_run_sql_with_lineage_requested)
         self.agent_panel.prompt_send_requested.connect(self._on_prompt_requested)
 
         self.refresh_models()
@@ -460,6 +473,7 @@ class DataCenterWorkbenchAgent(QWidget):
         if model_choice is None:
             return
         intent = str(self.mode_combo.currentData() or "query")
+        selection: Mapping[str, Any] | None = None
         connection_choice: ConnectionChoice | None = None
         target_label = (
             "草稿模式 · 不访问数据库" if self._language == "zh" else "Draft mode · no database access"
@@ -511,6 +525,20 @@ class DataCenterWorkbenchAgent(QWidget):
             self._conversation_generation += 1
         self._snapshot = snapshot
         self._connection_choice = connection_choice
+        active_scope_key = (
+            (
+                connection_choice.connection_id,
+                connection_choice.revision,
+                connection_choice.provider,
+                connection_choice.mode,
+                connection_choice.database,
+                tuple(connection_choice.schema_allowlist),
+            )
+            if connection_choice is not None and intent != "draft"
+            else None
+        )
+        if hasattr(self.agent_panel, "sync_bubble_target_lineage"):
+            self.agent_panel.sync_bubble_target_lineage(active_scope_key)
         self._sync_panel_display_context()
         # Keep completed output visibly attached to the target that produced
         # it while a future controller is prepared for the newly selected tab.
@@ -518,17 +546,23 @@ class DataCenterWorkbenchAgent(QWidget):
             self._apply_last_run_status()
         elif self._last_result_target is None:
             self._show_result_target(snapshot)
-        schema_snapshot = selection.get("schema_snapshot") if isinstance(selection, Mapping) else None
-        recent_error_context = str(selection.get("recent_error_context") or "").strip() if isinstance(selection, Mapping) else ""
-        if isinstance(schema_snapshot, Mapping) and hasattr(self.agent_panel, "set_known_tables"):
-            table_names = []
-            for obj in schema_snapshot.get("objects") or ():
-                if isinstance(obj, Mapping):
-                    name = str(obj.get("name") or "").strip()
-                    owner = str(obj.get("owner") or "").strip()
-                    if name:
-                        table_names.append(f"{owner}.{name}" if owner else name)
-            self.agent_panel.set_known_tables(table_names)
+        if intent == "draft":
+            schema_snapshot = None
+            recent_error_context = ""
+            if hasattr(self.agent_panel, "set_known_tables"):
+                self.agent_panel.set_known_tables([])
+        else:
+            schema_snapshot = selection.get("schema_snapshot") if isinstance(selection, Mapping) else None
+            recent_error_context = str(selection.get("recent_error_context") or "").strip() if isinstance(selection, Mapping) else ""
+            if isinstance(schema_snapshot, Mapping) and hasattr(self.agent_panel, "set_known_tables"):
+                table_names = []
+                for obj in schema_snapshot.get("objects") or ():
+                    if isinstance(obj, Mapping):
+                        name = str(obj.get("name") or "").strip()
+                        owner = str(obj.get("owner") or "").strip()
+                        if name:
+                            table_names.append(f"{owner}.{name}" if owner else name)
+                self.agent_panel.set_known_tables(table_names)
         controller = DataCenterAgentController(
             self.agent_panel,
             snapshot,
@@ -603,6 +637,8 @@ class DataCenterWorkbenchAgent(QWidget):
             model_label=snapshot.model,
             intent=str(context.intent or "query"),
         )
+        if hasattr(self.agent_panel, "bind_run_target_lineage"):
+            self.agent_panel.bind_run_target_lineage(self._last_result_target)
         self._show_result_target(snapshot)
         self._set_status(
             f"正在运行，固定目标：{self._display_target_label(snapshot.target, snapshot.context.intent, internal_unbound=not snapshot.context.connection_id and snapshot.context.intent != 'draft')} · {snapshot.model}"
@@ -610,9 +646,23 @@ class DataCenterWorkbenchAgent(QWidget):
             f"Running with fixed target: {self._display_target_label(snapshot.target, snapshot.context.intent, internal_unbound=not snapshot.context.connection_id and snapshot.context.intent != 'draft')} · {snapshot.model}"
         )
 
-    def _can_handoff_sql(self, *, action_zh: str = "放入编辑器", action_en: str = "inserting") -> bool:
-        result_target = self._last_result_target
-        if result_target is None or not result_target.connection_id:
+    def _can_handoff_sql(
+        self,
+        *,
+        action_zh: str = "放入编辑器",
+        action_en: str = "inserting",
+        lineage: object = _LINEAGE_UNSET,
+        require_bound_connection: bool = False,
+    ) -> bool:
+        result_target = self._last_result_target if lineage is _LINEAGE_UNSET else lineage
+        if result_target is None or not getattr(result_target, "connection_id", ""):
+            if require_bound_connection:
+                self._set_status(
+                    f"草稿或未绑定连接的 SQL 不能直接{action_zh}；请先确认目标连接并放入编辑器核对。"
+                    if self._language == "zh" else
+                    f"Unbound or draft SQL cannot be used for {action_en} directly; insert into the editor and confirm the target connection first."
+                )
+                return False
             return True
         selection = self._safe_selection()
         profile = selection.get("profile") if isinstance(selection, Mapping) else None
@@ -647,22 +697,40 @@ class DataCenterWorkbenchAgent(QWidget):
             return False
         return True
 
-    @pyqtSlot(str)
-    def _on_put_sql_requested(self, text: str) -> None:
+    @pyqtSlot(str, object)
+    def _on_put_sql_with_lineage_requested(self, text: str, lineage: object) -> None:
         value = str(text or "").strip()
-        if not value or not self._can_handoff_sql(action_zh="放入编辑器", action_en="inserting"):
+        if not value or not self._can_handoff_sql(
+            action_zh="放入编辑器",
+            action_en="inserting",
+            lineage=lineage,
+            require_bound_connection=False,
+        ):
             return
         self._put_sql(value)
 
-    @pyqtSlot(str)
-    def _on_run_sql_requested(self, text: str) -> None:
+    @pyqtSlot(str, object)
+    def _on_run_sql_with_lineage_requested(self, text: str, lineage: object) -> None:
         value = str(text or "").strip()
-        if not value or not self._can_handoff_sql(action_zh="执行", action_en="executing"):
+        if not value or not self._can_handoff_sql(
+            action_zh="执行",
+            action_en="executing",
+            lineage=lineage,
+            require_bound_connection=True,
+        ):
             return
         if callable(self._run_sql):
             self._run_sql(value)
         else:
             self._put_sql(value)
+
+    @pyqtSlot(str)
+    def _on_put_sql_requested(self, text: str) -> None:
+        self._on_put_sql_with_lineage_requested(text, self._last_result_target)
+
+    @pyqtSlot(str)
+    def _on_run_sql_requested(self, text: str) -> None:
+        self._on_run_sql_with_lineage_requested(text, self._last_result_target)
 
     def _safe_selection(self) -> Mapping[str, Any] | None:
         try:

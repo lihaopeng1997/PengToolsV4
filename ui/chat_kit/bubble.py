@@ -297,6 +297,7 @@ class MessageBubble(QWidget):
     artifact_open_requested = pyqtSignal(str)
     artifact_reveal_requested = pyqtSignal(str)
     artifact_preview_requested = pyqtSignal(str)
+    rollback_requested = pyqtSignal(str)
 
     def __init__(self, message: dict, parent=None, *, sql_actions: bool = False):
         super().__init__(parent)
@@ -320,7 +321,8 @@ class MessageBubble(QWidget):
         else:
             self.meta.setObjectName('chat-meta')
             label = str(self.message.get('label') or ('系统提示' if self.role == 'system' else 'AI 助手'))
-            self.meta.setText(f'{label} · {clock}' if clock else label)
+            self._base_meta_text = f'{label} · {clock}' if clock else label
+            self.meta.setText(self._base_meta_text)
             model = str(self.message.get('model') or self.message.get('config_name') or '')
             if model:
                 self.meta.setToolTip(model)
@@ -368,6 +370,12 @@ class MessageBubble(QWidget):
         self.copy_btn = QPushButton('复制')
         self.copy_btn.setObjectName('chat-copy-btn')
         self.copy_btn.clicked.connect(self._copy_body)
+        self._rollback_run_id = ''
+        self.rollback_btn = QPushButton('撤销本轮修改')
+        self.rollback_btn.setObjectName('chat-rollback-btn')
+        self.rollback_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.rollback_btn.clicked.connect(self._emit_rollback)
+        self.rollback_btn.hide()
         if user:
             self.user_text = QLabel(str(self.message.get('content') or ''))
             self.user_text.setTextFormat(Qt.TextFormat.PlainText)
@@ -390,8 +398,9 @@ class MessageBubble(QWidget):
             self._actions_host = QWidget()
             actions = QHBoxLayout(self._actions_host)
             actions.setContentsMargins(0, 0, 0, 0)
-            actions.setSpacing(4)
+            actions.setSpacing(6)
             actions.addStretch(1)
+            actions.addWidget(self.rollback_btn, 0)
             actions.addWidget(self.copy_btn, 0)
             box.addWidget(self._actions_host)
             self.markdown.set_markdown(str(self.message.get('content') or ''))
@@ -410,6 +419,26 @@ class MessageBubble(QWidget):
             row.addWidget(self.card, 0)
             row.addStretch(1)
         root.addLayout(row)
+
+    def set_target_lineage(self, target_label: str, *, stale: bool = False) -> None:
+        """Tag an assistant bubble with its immutable target DB/scope and stale state."""
+        if self.role == 'user':
+            return
+        base = getattr(self, '_base_meta_text', '') or self.meta.text()
+        label = str(target_label or '').strip()
+        if stale and label:
+            self.meta.setText(f'{base} · [已切库: {label}]')
+            self.meta.setToolTip(f'此回答生成于 {label}，与当前选中连接/范围不一致，禁止直接执行 SQL')
+        elif label:
+            self.meta.setText(f'{base} · {label}')
+            self.meta.setToolTip(f'固定目标：{label}')
+        else:
+            self.meta.setText(base)
+        self.card.setProperty('staleTarget', bool(stale))
+        style = self.card.style()
+        if style is not None:
+            style.unpolish(self.card)
+            style.polish(self.card)
 
     def _sync_user_width(self) -> None:
         if self.role != 'user':
@@ -565,6 +594,46 @@ class MessageBubble(QWidget):
             self._artifacts_layout.addWidget(row_frame)
         self._artifacts_host.show()
         self._sync_assistant_width()
+
+    def append_stream_delta(self, delta: str) -> None:
+        """Incrementally append plain streaming text without rebuilding the document."""
+        if self.role == 'user' or not delta:
+            return
+        self.markdown.append_plain_delta(delta)
+
+    def set_rollback_run(self, run_id: str, *, zh: bool = True, file_count: int = 0) -> None:
+        """Expose a lightweight run-level shadow-checkpoint rollback trigger on this bubble."""
+        if self.role == 'user':
+            return
+        rid = str(run_id or '').strip()
+        self._rollback_run_id = rid
+        if not rid:
+            self.rollback_btn.hide()
+            return
+        if zh:
+            label = f'撤销本轮修改（{file_count} 个文件）' if file_count > 0 else '撤销本轮修改'
+        else:
+            label = f'Undo changes ({file_count} files)' if file_count > 0 else 'Undo changes'
+        self.rollback_btn.setText(label)
+        self.rollback_btn.setEnabled(True)
+        self.rollback_btn.show()
+        if hasattr(self, '_actions_host'):
+            self._actions_host.show()
+
+    def mark_rolled_back(self, *, zh: bool = True) -> None:
+        self._rollback_run_id = ''
+        self.rollback_btn.setText('已撤销修改' if zh else 'Reverted')
+        self.rollback_btn.setEnabled(False)
+
+    def mark_rollback_expired(self, *, zh: bool = True) -> None:
+        self._rollback_run_id = ''
+        self.rollback_btn.setText('备份已过期' if zh else 'Backup expired')
+        self.rollback_btn.setEnabled(False)
+        self.rollback_btn.hide()
+
+    def _emit_rollback(self) -> None:
+        if self._rollback_run_id:
+            self.rollback_requested.emit(self._rollback_run_id)
 
     def show_error(self, reason: str, tip: str = '') -> None:
         self.thinking.hide()

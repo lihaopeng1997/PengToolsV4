@@ -645,6 +645,9 @@ def _failure(code: str, message: str) -> NoSQLDecision:
     return NoSQLDecision(False, code=str(code), message=str(message))
 
 
+# Unified safe operator set (single source of truth shared with policy.py).
+MONGO_SAFE_OPERATORS: frozenset[str] = MONGO_SAFE_EXPRESSIONS | MONGO_PIPELINE_STAGES
+
 # Friendly aliases for callers that use the tool names as function prefixes.
 validate_redis_read = validate_redis_request
 validate_mongo_read = validate_mongo_request
@@ -659,6 +662,7 @@ __all__ = [
     "MONGO_PIPELINE_STAGES",
     "MONGO_READ_OPERATIONS",
     "MONGO_SAFE_EXPRESSIONS",
+    "MONGO_SAFE_OPERATORS",
     "NoSQLDecision",
     "NoSQLPolicy",
     "NoSQLPolicyError",

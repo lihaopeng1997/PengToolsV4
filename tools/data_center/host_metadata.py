@@ -33,7 +33,7 @@ from .readonly_driver_adapters import canonical_provider
 
 MAX_METADATA_PAGE = 120
 MAX_METADATA_ROWS = 200
-MAX_DIRECTORY_PAGE = 50
+MAX_DIRECTORY_PAGE = 150
 MAX_CURSOR_ENTRIES = 128
 MAX_OBJECT_ENTRIES = 512
 MAX_CURSOR_AGE_SECONDS = 15 * 60
@@ -329,92 +329,128 @@ class DirectoryTemplate:
     databases_sql: str = ""
     schemas_sql: str = ""
     objects_sql: str = ""
+    category_objects_sql: str = ""
+    category_routines_sql: str = ""
+
+
+_ORACLE_DIR_SCHEMAS_SQL = """SELECT owner FROM (
+  SELECT q.owner, ROWNUM rn
+  FROM (
+    SELECT DISTINCT owner
+    FROM all_objects
+    WHERE object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW', 'PROCEDURE', 'FUNCTION', 'SEQUENCE', 'PACKAGE')
+      AND subobject_name IS NULL
+    ORDER BY owner
+  ) q
+  WHERE ROWNUM <= :1
+)
+WHERE rn > :2"""
+
+_ORACLE_DIR_OBJECTS_SQL = """SELECT object_name, object_type FROM (
+  SELECT q.object_name, q.object_type, ROWNUM rn
+  FROM (
+    SELECT object_name, object_type
+    FROM all_objects
+    WHERE owner = :1
+      AND object_type IN ('TABLE', 'VIEW')
+      AND subobject_name IS NULL
+    ORDER BY object_name, object_type
+  ) q
+  WHERE ROWNUM <= :2
+)
+WHERE rn > :3"""
+
+_ORACLE_DIR_CATEGORY_OBJECTS_SQL = """SELECT object_name, object_type FROM (
+  SELECT q.object_name, q.object_type, ROWNUM rn
+  FROM (
+    SELECT object_name, object_type
+    FROM all_objects
+    WHERE owner = :1
+      AND object_type = :2
+      AND subobject_name IS NULL
+    ORDER BY object_name
+  ) q
+  WHERE ROWNUM <= :3
+)
+WHERE rn > :4"""
+
+_MYSQL_DIR_DATABASES_SQL = """SELECT SCHEMA_NAME
+FROM information_schema.SCHEMATA
+WHERE SCHEMA_NAME NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
+ORDER BY SCHEMA_NAME
+LIMIT %s OFFSET %s"""
+
+_MYSQL_DIR_OBJECTS_SQL = """SELECT TABLE_NAME, TABLE_TYPE
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA = %s
+ORDER BY TABLE_NAME, TABLE_TYPE
+LIMIT %s OFFSET %s"""
+
+_MYSQL_DIR_CATEGORY_OBJECTS_SQL = """SELECT TABLE_NAME, TABLE_TYPE
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA = %s
+  AND TABLE_TYPE = %s
+ORDER BY TABLE_NAME
+LIMIT %s OFFSET %s"""
+
+_MYSQL_DIR_CATEGORY_ROUTINES_SQL = """SELECT ROUTINE_NAME, ROUTINE_TYPE
+FROM information_schema.ROUTINES
+WHERE ROUTINE_SCHEMA = %s
+  AND ROUTINE_TYPE = %s
+ORDER BY ROUTINE_NAME
+LIMIT %s OFFSET %s"""
+
+_ORACLE_CATEGORY_TYPE_MAP: Mapping[str, str] = MappingProxyType({
+    "table": "TABLE",
+    "view": "VIEW",
+    "materialized_view": "MATERIALIZED VIEW",
+    "procedure": "PROCEDURE",
+    "function": "FUNCTION",
+    "sequence": "SEQUENCE",
+    "package": "PACKAGE",
+})
+
+_MYSQL_CATEGORY_TABLE_MAP: Mapping[str, str] = MappingProxyType({
+    "table": "BASE TABLE",
+    "view": "VIEW",
+})
+
+_MYSQL_CATEGORY_ROUTINE_MAP: Mapping[str, str] = MappingProxyType({
+    "procedure": "PROCEDURE",
+    "function": "FUNCTION",
+})
 
 
 DIRECTORY_TEMPLATES: Mapping[str, DirectoryTemplate] = MappingProxyType({
     "oracle": DirectoryTemplate(
         "oracle",
         "oracle",
-        schemas_sql="""SELECT owner FROM (
-  SELECT q.owner, ROWNUM rn
-  FROM (
-    SELECT DISTINCT owner
-    FROM all_objects
-    WHERE object_type IN ('TABLE', 'VIEW') AND subobject_name IS NULL
-    ORDER BY owner
-  ) q
-  WHERE ROWNUM <= :1
-)
-WHERE rn > :2""",
-        objects_sql="""SELECT object_name, object_type FROM (
-  SELECT q.object_name, q.object_type, ROWNUM rn
-  FROM (
-    SELECT object_name, object_type
-    FROM all_objects
-    WHERE owner = :1
-      AND object_type IN ('TABLE', 'VIEW')
-      AND subobject_name IS NULL
-    ORDER BY object_name, object_type
-  ) q
-  WHERE ROWNUM <= :2
-)
-WHERE rn > :3""",
+        schemas_sql=_ORACLE_DIR_SCHEMAS_SQL,
+        objects_sql=_ORACLE_DIR_OBJECTS_SQL,
+        category_objects_sql=_ORACLE_DIR_CATEGORY_OBJECTS_SQL,
     ),
     "oceanbase_oracle": DirectoryTemplate(
         "oceanbase_oracle",
         "oracle",
-        schemas_sql="""SELECT owner FROM (
-  SELECT q.owner, ROWNUM rn
-  FROM (
-    SELECT DISTINCT owner
-    FROM all_objects
-    WHERE object_type IN ('TABLE', 'VIEW') AND subobject_name IS NULL
-    ORDER BY owner
-  ) q
-  WHERE ROWNUM <= :1
-)
-WHERE rn > :2""",
-        objects_sql="""SELECT object_name, object_type FROM (
-  SELECT q.object_name, q.object_type, ROWNUM rn
-  FROM (
-    SELECT object_name, object_type
-    FROM all_objects
-    WHERE owner = :1
-      AND object_type IN ('TABLE', 'VIEW')
-      AND subobject_name IS NULL
-    ORDER BY object_name, object_type
-  ) q
-  WHERE ROWNUM <= :2
-)
-WHERE rn > :3""",
+        schemas_sql=_ORACLE_DIR_SCHEMAS_SQL,
+        objects_sql=_ORACLE_DIR_OBJECTS_SQL,
+        category_objects_sql=_ORACLE_DIR_CATEGORY_OBJECTS_SQL,
     ),
     "mysql": DirectoryTemplate(
         "mysql",
         "mysql",
-        databases_sql="""SELECT SCHEMA_NAME
-FROM information_schema.SCHEMATA
-WHERE SCHEMA_NAME NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
-ORDER BY SCHEMA_NAME
-LIMIT %s OFFSET %s""",
-        objects_sql="""SELECT TABLE_NAME, TABLE_TYPE
-FROM information_schema.TABLES
-WHERE TABLE_SCHEMA = %s
-ORDER BY TABLE_NAME, TABLE_TYPE
-LIMIT %s OFFSET %s""",
+        databases_sql=_MYSQL_DIR_DATABASES_SQL,
+        objects_sql=_MYSQL_DIR_OBJECTS_SQL,
+        category_objects_sql=_MYSQL_DIR_CATEGORY_OBJECTS_SQL,
+        category_routines_sql=_MYSQL_DIR_CATEGORY_ROUTINES_SQL,
     ),
     "oceanbase_mysql": DirectoryTemplate(
         "oceanbase_mysql",
         "mysql",
-        databases_sql="""SELECT SCHEMA_NAME
-FROM information_schema.SCHEMATA
-WHERE SCHEMA_NAME NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
-ORDER BY SCHEMA_NAME
-LIMIT %s OFFSET %s""",
-        objects_sql="""SELECT TABLE_NAME, TABLE_TYPE
-FROM information_schema.TABLES
-WHERE TABLE_SCHEMA = %s
-ORDER BY TABLE_NAME, TABLE_TYPE
-LIMIT %s OFFSET %s""",
+        databases_sql=_MYSQL_DIR_DATABASES_SQL,
+        objects_sql=_MYSQL_DIR_OBJECTS_SQL,
+        category_objects_sql=_MYSQL_DIR_CATEGORY_OBJECTS_SQL,
+        category_routines_sql=_MYSQL_DIR_CATEGORY_ROUTINES_SQL,
     ),
 })
 
@@ -963,6 +999,7 @@ class MetadataHost:
         *,
         database: Any = "",
         schema: Any = "",
+        object_kind: Any = "",
         offset: Any = 0,
         page_size: Any = 50,
         cancellation: Any = None,
@@ -994,6 +1031,17 @@ class MetadataHost:
                     selected_database = _directory_identifier(database, "database", required=True)
                     operation = "objects"
                     params = (selected_database, page_size + 1, offset)
+                elif parent == "category":
+                    selected_database = _directory_identifier(database, "database", required=True)
+                    category_key = str(object_kind or "").strip().casefold()
+                    if category_key in _MYSQL_CATEGORY_TABLE_MAP:
+                        operation = "category_objects"
+                        params = (selected_database, _MYSQL_CATEGORY_TABLE_MAP[category_key], page_size + 1, offset)
+                    elif category_key in _MYSQL_CATEGORY_ROUTINE_MAP:
+                        operation = "category_routines"
+                        params = (selected_database, _MYSQL_CATEGORY_ROUTINE_MAP[category_key], page_size + 1, offset)
+                    else:
+                        raise MetadataHostError("SCOPE_DENIED", "directory object category is invalid")
                 else:
                     raise MetadataHostError("SCOPE_DENIED", "directory parent kind is invalid")
             else:
@@ -1004,6 +1052,14 @@ class MetadataHost:
                     selected_schema = _directory_identifier(schema, "schema", required=True)
                     operation = "objects"
                     params = (selected_schema, offset + page_size + 1, offset)
+                elif parent == "category":
+                    selected_schema = _directory_identifier(schema, "schema", required=True)
+                    category_key = str(object_kind or "").strip().casefold()
+                    oracle_type = _ORACLE_CATEGORY_TYPE_MAP.get(category_key)
+                    if not oracle_type:
+                        raise MetadataHostError("SCOPE_DENIED", "directory object category is invalid")
+                    operation = "category_objects"
+                    params = (selected_schema, oracle_type, offset + page_size + 1, offset)
                 else:
                     raise MetadataHostError("SCOPE_DENIED", "directory parent kind is invalid")
             if _cancelled(cancellation):
@@ -1064,7 +1120,27 @@ class MetadataHost:
             visible = rows[:page_size]
             entries: list[dict[str, str]] = []
             for row in visible:
-                name = _row_value(row, 0, "name", _row_value(row, 0, "SCHEMA_NAME", _row_value(row, 0, "owner", _row_value(row, 0, "object_name", _row_value(row, 0, "TABLE_NAME")))))
+                name = _row_value(
+                    row,
+                    0,
+                    "name",
+                    _row_value(
+                        row,
+                        0,
+                        "SCHEMA_NAME",
+                        _row_value(
+                            row,
+                            0,
+                            "owner",
+                            _row_value(
+                                row,
+                                0,
+                                "object_name",
+                                _row_value(row, 0, "TABLE_NAME", _row_value(row, 0, "ROUTINE_NAME")),
+                            ),
+                        ),
+                    ),
+                )
                 if not isinstance(name, str) or not name or "\x00" in name:
                     continue
                 if operation == "databases":
@@ -1072,8 +1148,29 @@ class MetadataHost:
                 elif operation == "schemas":
                     kind = "schema"
                 else:
-                    raw_kind = str(_row_value(row, 1, "object_type", _row_value(row, 1, "TABLE_TYPE", "TABLE")) or "TABLE").upper()
-                    kind = "view" if "VIEW" in raw_kind else "table"
+                    raw_kind = str(
+                        _row_value(
+                            row,
+                            1,
+                            "object_type",
+                            _row_value(row, 1, "TABLE_TYPE", _row_value(row, 1, "ROUTINE_TYPE", "TABLE")),
+                        )
+                        or "TABLE"
+                    ).strip().upper()
+                    if raw_kind == "MATERIALIZED VIEW":
+                        kind = "materialized_view"
+                    elif "VIEW" in raw_kind:
+                        kind = "view"
+                    elif raw_kind == "PROCEDURE":
+                        kind = "procedure"
+                    elif raw_kind == "FUNCTION":
+                        kind = "function"
+                    elif raw_kind == "SEQUENCE":
+                        kind = "sequence"
+                    elif raw_kind in {"PACKAGE", "PACKAGE BODY"}:
+                        kind = "package"
+                    else:
+                        kind = "table"
                 entries.append({"name": name, "kind": kind})
             has_more = len(rows) > page_size or bool(result.truncated)
             return ToolResult(

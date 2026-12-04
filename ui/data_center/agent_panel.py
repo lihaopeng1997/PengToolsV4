@@ -224,8 +224,10 @@ class DataCenterAgentPanel(QWidget):
     cancel_pending_changed = pyqtSignal(bool)
     copy_sql_requested = pyqtSignal(str)
     put_sql_requested = pyqtSignal(str)
+    put_sql_with_lineage_requested = pyqtSignal(str, object)
     manual_sql_requested = pyqtSignal(str)
     run_sql_requested = pyqtSignal(str)
+    run_sql_with_lineage_requested = pyqtSignal(str, object)
     prompt_send_requested = pyqtSignal(str)
     new_conversation_requested = pyqtSignal()
     event_received = pyqtSignal(object)
@@ -285,6 +287,9 @@ class DataCenterAgentPanel(QWidget):
         self._count_results: dict[str, tuple[int, bool]] = {}
         self._seen_sql_keys: set[str] = set()
         self._input_composing = False
+        self._active_target_lineage: object = None
+        self._channel_sql_lineage: object = None
+        self._bubble_lineages: dict[str, object] = {}
 
         self._build_ui(target=target, model=model)
 
@@ -645,6 +650,8 @@ class DataCenterAgentPanel(QWidget):
         self._terminal_seen = None
         self._failure_reason = ""
         self._set_cancel_pending(False)
+        self._bubble_lineages.clear()
+        self._channel_sql_lineage = None
         self.chat.clear()
         self._reset_channels()
         self._set_phase("未绑定运行", "No run bound")
@@ -675,10 +682,13 @@ class DataCenterAgentPanel(QWidget):
         if watched is getattr(self, "prompt_input", None):
             if event.type() == QEvent.Type.InputMethod:
                 self._input_composing = bool(event.preeditString())
+            elif event.type() == QEvent.Type.FocusOut:
+                self._input_composing = False
             if (event.type() == QEvent.Type.KeyPress and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
                     and not event.modifiers() & (Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)
                     and not self._input_composing):
-                self._on_send_prompt()
+                if not event.isAutoRepeat():
+                    self._on_send_prompt()
                 return True
             if (event.type() == QEvent.Type.KeyPress and event.text() == "@" and getattr(self, "_known_tables", None)):
                 QTimer.singleShot(0, lambda: self._open_table_mention_menu(strip_at=True))
@@ -854,8 +864,8 @@ class DataCenterAgentPanel(QWidget):
         body_layout.setSpacing(6)
         self.chat = ChatView(body, sql_actions=True)
         self.chat.setMinimumHeight(140)
-        self.chat.apply_sql_requested.connect(self._on_chat_apply_sql)
-        self.chat.run_sql_requested.connect(self._on_chat_run_sql)
+        self.chat.bubble_apply_sql_requested.connect(self._on_chat_bubble_apply_sql)
+        self.chat.bubble_run_sql_requested.connect(self._on_chat_bubble_run_sql)
         body_layout.addWidget(self.chat, 1)
 
         # 紧凑单行状态 + 详情切换栏（替代原先占一整行的大按钮 + 独立状态卡片）
@@ -1161,7 +1171,7 @@ class DataCenterAgentPanel(QWidget):
             self.prompt_input.setMinimumWidth(0)
         if self._compact_rail and not getattr(self, "_compact_rail_wired", False):
             self._compact_rail_wired = True
-            for view in (self.reasoning_view, self.answer_view, self.evidence_view, self.sql_view, self.result_preview_view):
+            for view in (self.reasoning_view, self.evidence_view, self.sql_view, self.result_preview_view):
                 view.textChanged.connect(self._sync_compact_rail)
             self.stop_button.installEventFilter(self)
         zh = getattr(self, "_display_language", "zh") == "zh"
@@ -1178,7 +1188,8 @@ class DataCenterAgentPanel(QWidget):
         if not getattr(self, "_compact_rail", False):
             return
         has = lambda view: bool(view.toPlainText().strip())  # noqa: E731
-        reasoning, answer = has(self.reasoning_view), has(self.answer_view)
+        reasoning = has(self.reasoning_view)
+        answer = bool(self._channels["answer"].value.strip())
         sql, preview, evidence = has(self.sql_view), has(self.result_preview_view), has(self.evidence_view)
         running = self.stop_button.isEnabled()
         self.stop_button.setVisible(running)
@@ -1189,7 +1200,7 @@ class DataCenterAgentPanel(QWidget):
                         self.evidence_title, self.query_id_label):
             caption.setVisible(False)
         self.reasoning_view.setVisible(reasoning)
-        self.answer_view.setVisible(answer)
+        self.answer_view.hide()
         self.result_status_label.setVisible(answer or running)
         self._conversation_card.setVisible(reasoning or answer or running)
         self.evidence_view.setVisible(evidence)
@@ -1804,35 +1815,75 @@ class DataCenterAgentPanel(QWidget):
     # ------------------------------------------------------------------
     # Display and actions
     # ------------------------------------------------------------------
+    def bind_run_target_lineage(self, lineage: object) -> None:
+        """Bind an immutable target lineage snapshot to the current run's bubble and SQL channel."""
+        self._active_target_lineage = lineage
+        self._channel_sql_lineage = lineage
+        bubble = self._chat_answer
+        if bubble is not None and bubble.message_id:
+            self._bubble_lineages[bubble.message_id] = lineage
+            label = str(getattr(lineage, "target_label", "") or "")
+            if label and hasattr(bubble, "set_target_lineage"):
+                bubble.set_target_lineage(label, stale=False)
+
+    def sync_bubble_target_lineage(self, active_scope_key: tuple | None) -> None:
+        """Mark historical bubbles belonging to a different DB/Schema target as stale."""
+        for msg_id, lineage in list(self._bubble_lineages.items()):
+            bubble = self.chat.bubble(msg_id)
+            if bubble is None:
+                self._bubble_lineages.pop(msg_id, None)
+                continue
+            conn_id = str(getattr(lineage, "connection_id", "") or "")
+            label = str(getattr(lineage, "target_label", "") or "")
+            scope_fn = getattr(lineage, "scope_key", None)
+            bubble_scope = scope_fn() if callable(scope_fn) else None
+            is_stale = bool(conn_id) and (active_scope_key is None or bubble_scope != active_scope_key)
+            if hasattr(bubble, "set_target_lineage"):
+                bubble.set_target_lineage(label, stale=is_stale)
+
     def _ensure_chat_answer(self) -> MessageBubble:
         if self._chat_answer is None:
             bubble = self.chat.append_message({"id": uuid.uuid4().hex, "role": "assistant", "status": "pending"})
             bubble.markdown.set_plain_text(self._copy("正在处理…", "Working…"))
             bubble.error_card.retry_btn.hide()
             bubble.copy_error_requested.connect(QApplication.clipboard().setText)
+            if self._active_target_lineage is not None and bubble.message_id:
+                self._bubble_lineages[bubble.message_id] = self._active_target_lineage
+                label = str(getattr(self._active_target_lineage, "target_label", "") or "")
+                if label and hasattr(bubble, "set_target_lineage"):
+                    bubble.set_target_lineage(label, stale=False)
             self._chat_answer = bubble
         return self._chat_answer
 
     def _paint_chat_answer(self, *, markdown: bool) -> None:
         body = self._channels["answer"].display
         bubble = self._ensure_chat_answer()
+        prev_rendered = getattr(self, "_rendered_answer_text", "")
         if markdown and self._failure_reason and self._terminal_seen in {"final", "failed"}:
             bubble.show_error(empty_answer_text(self._failure_reason, self._display_language),
                               self._copy("可以换一种问法。", "Try rephrasing your question."))
+            self._rendered_answer_text = ""
         elif markdown:
             if not body:
                 bubble.markdown.set_plain_text("")
             bubble.mark_complete(_normalize_sql_fences(body) if body else body)
+            self._rendered_answer_text = body
         else:
-            bubble.markdown.set_plain_text(body)
+            if prev_rendered and body.startswith(prev_rendered):
+                delta = body[len(prev_rendered):]
+                if delta:
+                    bubble.append_stream_delta(delta)
+            else:
+                bubble.markdown.set_plain_text(body)
+            self._rendered_answer_text = body
         self._sync_compact_rail()
         self.chat.note_activity()
 
     def _replace_answer(self, text: str) -> None:
         self._channels["answer"] = _BoundedChannel(self._limits["answer"], marker=self._truncation_marker("answer"))
-        self.answer_view.clear()
         if not text and self._chat_answer is not None:
             self._chat_answer.markdown.set_plain_text("")
+            self._rendered_answer_text = ""
         self._append_channel("answer", text, self.answer_view)
 
     def _append_channel(self, name: str, text: Any, view: QPlainTextEdit) -> None:
@@ -1841,9 +1892,10 @@ class DataCenterAgentPanel(QWidget):
         if not visible:
             return
         if name == "answer":
-            # Markdown tables stay blank until the fence closes. While the
-            # model is still writing, show the text itself; format once at rest.
+            # Render directly into the chat MessageBubble without double-writing
+            # into the permanently hidden answer_view QPlainTextEdit.
             self._paint_chat_answer(markdown=not self._active)
+            return
         scroll_bar = view.verticalScrollBar()
         old_scroll_value = scroll_bar.value()
         follow_tail = old_scroll_value >= scroll_bar.maximum() - 1
@@ -1871,6 +1923,7 @@ class DataCenterAgentPanel(QWidget):
     def _reset_channels(self) -> None:
         self._turn_text = ""
         self._turn_prefix = ""
+        self._rendered_answer_text = ""
         self._chat_answer = None
         self._tool_rows.clear()
         self._tool_timings.clear()
@@ -2018,6 +2071,7 @@ class DataCenterAgentPanel(QWidget):
     @pyqtSlot()
     def _on_put_sql(self) -> None:
         sql = self._channels["sql"].value.rstrip()
+        self.put_sql_with_lineage_requested.emit(sql, self._channel_sql_lineage)
         self.put_sql_requested.emit(sql)
         self.manual_sql_requested.emit(sql)
 
@@ -2026,6 +2080,7 @@ class DataCenterAgentPanel(QWidget):
         text = format_sql_with_semicolons(str(sql or "").strip())
         if not text:
             return
+        self.put_sql_with_lineage_requested.emit(text, self._channel_sql_lineage)
         self.put_sql_requested.emit(text)
         self.manual_sql_requested.emit(text)
 
@@ -2034,6 +2089,26 @@ class DataCenterAgentPanel(QWidget):
         text = format_sql_with_semicolons(str(sql or "").strip())
         if not text:
             return
+        self.run_sql_with_lineage_requested.emit(text, self._channel_sql_lineage)
+        self.run_sql_requested.emit(text)
+
+    @pyqtSlot(str, str)
+    def _on_chat_bubble_apply_sql(self, message_id: str, sql: str) -> None:
+        text = format_sql_with_semicolons(str(sql or "").strip())
+        if not text:
+            return
+        lineage = self._bubble_lineages.get(str(message_id or ""))
+        self.put_sql_with_lineage_requested.emit(text, lineage)
+        self.put_sql_requested.emit(text)
+        self.manual_sql_requested.emit(text)
+
+    @pyqtSlot(str, str)
+    def _on_chat_bubble_run_sql(self, message_id: str, sql: str) -> None:
+        text = format_sql_with_semicolons(str(sql or "").strip())
+        if not text:
+            return
+        lineage = self._bubble_lineages.get(str(message_id or ""))
+        self.run_sql_with_lineage_requested.emit(text, lineage)
         self.run_sql_requested.emit(text)
 
     @pyqtSlot()

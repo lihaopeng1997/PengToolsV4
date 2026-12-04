@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 from tools.agent_core.budget import BudgetLimits
 from tools.agent_core.contracts import CancellationToken, RunContext
+from tools.agent_core.hooks import DefaultHarnessHooks
 from tools.agent_core.runner import AgentRunner
 from tools.intranet_scenario import (
     IntranetScenario,
@@ -110,6 +111,7 @@ def run_diagnostics(scenario: IntranetScenario, question: str, *, adapter,
         toolkit,
         system_prompt=system_prompt(scenario),
         cancellation=token,
+        hooks=DefaultHarnessHooks(),
         budget_limits=BudgetLimits(
             max_model_turns=scenario.max_rounds,
             max_tool_calls=scenario.max_tool_calls,

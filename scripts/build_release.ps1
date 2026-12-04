@@ -285,6 +285,29 @@ $list
         throw "Failed to build a blank release workbook for packaging: $TemplateResource"
     }
 
+    # 仅收集已登记白名单的内置根级 .md 技能文件（严禁递归打入未适配的外部汉化子目录，缺件即停）。
+    $AiSkillsRoot = Join-Path $ProjectDir 'resources\ai_skills'
+    $ExpectedBuiltinSkills = @(
+        'business_flow_html.md',
+        'log_query.md',
+        'mongo_query.md',
+        'redis_query.md',
+        'sql.md',
+        'sql_optimize.md'
+    )
+    $AiSkillsAddData = @()
+    if (-not (Test-Path -LiteralPath $AiSkillsRoot)) {
+        throw "Built-in skills directory is missing: $AiSkillsRoot"
+    }
+    foreach ($skillName in $ExpectedBuiltinSkills) {
+        $skillPath = Join-Path $AiSkillsRoot $skillName
+        if (-not (Test-Path -LiteralPath $skillPath -PathType Leaf)) {
+            throw "Required built-in skill file is missing: $skillPath"
+        }
+        $AiSkillsAddData += '--add-data'
+        $AiSkillsAddData += ($skillPath + ';resources\ai_skills')
+    }
+
     # Safe seed templates only (secret scan already passed).
     # --specpath changes the base directory used by the generated spec, so every source
     # path that ends up in Analysis must be absolute instead of relative to the spec file.
@@ -312,7 +335,6 @@ $list
         '--add-data', ($BlankTemplate + ';resources'),
         '--add-data', ((Join-Path $ProjectDir 'resources\icons') + ';resources\icons'),
         '--add-data', ((Join-Path $ProjectDir 'resources\help') + ';resources\help'),
-        '--add-data', ((Join-Path $ProjectDir 'resources\ai_skills') + ';resources\ai_skills'),
         '--add-data', ((Join-Path $ProjectDir 'resources\harness') + ';resources\harness'),
         '--hidden-import', 'docx',
         '--hidden-import', 'openpyxl',
@@ -351,10 +373,17 @@ $list
         '--collect-binaries', 'PyQt6',
         '--hidden-import', 'nacl',
         '--hidden-import', 'tools.intranet_llm',
+        '--hidden-import', 'tools.llm_transport',
+        '--hidden-import', 'tools.security_redaction',
         '--hidden-import', 'tools.ai_harness',
         '--hidden-import', 'tools.ptools_harness',
+        '--hidden-import', 'tools.task_harness',
+        '--hidden-import', 'tools.skill_pack',
+        '--hidden-import', 'tools.workbench',
         '--hidden-import', 'tools.linux_guard',
         '--hidden-import', 'tools.harness_project',
+        '--hidden-import', 'ui.agent_host',
+        '--hidden-import', 'ui.skill_manager_dialog',
         '--hidden-import', 'oracledb',
         '--hidden-import', 'pymysql',
         '--hidden-import', 'redis',
@@ -372,9 +401,8 @@ $list
         '--exclude-module', 'PyQt5',
         '--exclude-module', 'PySide2',
         '--exclude-module', 'PySide6',
-        '--exclude-module', 'tkinter',
-        'run.py'
-    )
+        '--exclude-module', 'tkinter'
+    ) + $AiSkillsAddData + @('run.py')
     # 隔离构建 PATH，避免 PyInstaller 从宿主环境 PATH 误收集第三方 DLL（如外部 poppler/icu 污染）
     $origPath = $env:PATH
     try {
