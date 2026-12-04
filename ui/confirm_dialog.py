@@ -160,6 +160,15 @@ class _GlassPrismDialog(QDialog):
         self._drag_origin = None
         super().mouseReleaseEvent(event)
 
+    def done(self, result):
+        anim = getattr(self, '_enter_anim', None)
+        if anim is not None:
+            try:
+                anim.stop()
+            except RuntimeError:
+                pass
+        super().done(result)
+
 
 class ConfirmActionDialog(_GlassPrismDialog):
     """危险/确认操作：取消在左、确认在右，默认焦点永远在取消。"""
@@ -564,9 +573,13 @@ class AppNoticeDialog(_GlassPrismDialog):
 
 
 def confirm_action(parent, title, message, confirm_text=None, danger=True, scope_text=''):
-    return ConfirmActionDialog(
+    dialog = ConfirmActionDialog(
         title, message, confirm_text, parent, danger=danger, scope_text=scope_text
-    ).exec() == QDialog.DialogCode.Accepted
+    )
+    try:
+        return dialog.exec() == QDialog.DialogCode.Accepted
+    finally:
+        dialog.deleteLater()
 
 
 def confirm_action_scoped(parent, title, message, confirm_text=None, danger=True,
@@ -575,8 +588,11 @@ def confirm_action_scoped(parent, title, message, confirm_text=None, danger=True
     dialog = ConfirmActionDialog(
         title, message, confirm_text, parent, danger=danger, scope_text=scope_text
     )
-    accepted = dialog.exec() == QDialog.DialogCode.Accepted
-    return accepted, bool(dialog.scope_all)
+    try:
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        return accepted, bool(dialog.scope_all)
+    finally:
+        dialog.deleteLater()
 
 
 def ask_close_action(parent, language='zh', default_action='minimize'):
@@ -586,16 +602,23 @@ def ask_close_action(parent, language='zh', default_action='minimize'):
     dont_ask_again: bool — 为 True 时调用方应写入 settings 并关闭询问。
     """
     dialog = CloseActionDialog(language=language, default_action=default_action, parent=parent)
-    if dialog.exec() != QDialog.DialogCode.Accepted:
-        return None
-    action = dialog.selected_action()
-    if action not in ('minimize', 'exit'):
-        return None
-    return action, dialog.dont_ask_again()
+    try:
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        action = dialog.selected_action()
+        if action not in ('minimize', 'exit'):
+            return None
+        return action, dialog.dont_ask_again()
+    finally:
+        dialog.deleteLater()
 
 
 def show_info(parent, title, message, kind='info', button_text=None):
-    return AppNoticeDialog(title, message, kind=kind, parent=parent, button_text=button_text).exec()
+    dialog = AppNoticeDialog(title, message, kind=kind, parent=parent, button_text=button_text)
+    try:
+        return dialog.exec()
+    finally:
+        dialog.deleteLater()
 
 
 def show_success(parent, title, message, button_text=None):
@@ -852,9 +875,12 @@ def offer_next_steps(parent, title, message, actions, recommended=None):
     actions: [(action_id, label, is_primary), ...]
     """
     dialog = NextStepDialog(title, message, actions, parent=parent, recommended=recommended)
-    if dialog.exec() != QDialog.DialogCode.Accepted:
-        return None
-    return dialog.selected_action()
+    try:
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return dialog.selected_action()
+    finally:
+        dialog.deleteLater()
 
 
 class HttpsCertConsentDialog(_GlassPrismDialog):
@@ -945,4 +971,7 @@ class HttpsCertConsentDialog(_GlassPrismDialog):
 
 def confirm_https_cert_consent(parent=None, language: str = 'zh', for_listen: bool = True) -> bool:
     dialog = HttpsCertConsentDialog(parent, language=language, for_listen=for_listen)
-    return dialog.exec() == QDialog.DialogCode.Accepted
+    try:
+        return dialog.exec() == QDialog.DialogCode.Accepted
+    finally:
+        dialog.deleteLater()

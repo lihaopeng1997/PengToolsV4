@@ -14,9 +14,9 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 from PyQt6.QtCore import QFileInfo, QSize, Qt, QObject, QThread, QTimer, pyqtSignal
-from PyQt6.QtGui import QFont, QIcon, QTextCursor
+from PyQt6.QtGui import QFont, QIcon, QKeySequence, QShortcut, QTextCursor
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
     QFileIconProvider, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QPlainTextEdit,
     QPushButton, QSplitter, QTabWidget, QTableWidget, QTableWidgetItem, QToolButton,
@@ -31,23 +31,19 @@ _PREVIEW_MAX_LINES = 2000
 _DOWNLOAD_LARGE_WARN_BYTES = 100 * 1024 * 1024
 
 
-def _ops_file_dialog_options(*, dirs_only: bool = False) -> QFileDialog.Option:
-    """Windows + QtWebEngine 进程内规避原生 IFileOpenDialog COM 确认卡死/0x8001010e。"""
-    opts = QFileDialog.Option.DontUseNativeDialog
-    if dirs_only:
-        opts |= QFileDialog.Option.ShowDirsOnly
-    return opts
+from ui.file_dialog import get_existing_directory, get_open_file_name, get_save_file_name
 
 from tools.ops_ssh import (
-    DEFAULT_CATEGORY_NAME, UNCATEGORIZED_ID, OpsSshError,
-    build_export_jobs, build_remote_grep_command, category_name_map, close_ssh_client,
-    decrypt_secret, delete_category, delete_log_preset, ensure_category, exec_remote, extract_logs_parallel,
-    download_remote_file, format_connection_ok, list_remote_dir, list_remote_log_files,
+    AUTH_KEY, DEFAULT_CATEGORY_NAME, UNCATEGORIZED_ID, OpsConnectionCancelled, OpsSshError,
+    build_export_jobs, build_remote_grep_command, category_name_map, clone_server_config,
+    close_ssh_client, decrypt_secret, delete_category, delete_log_preset, ensure_category,
+    exec_remote, extract_logs_parallel, download_remote_file, format_connection_ok,
+    format_ssh_command, list_remote_dir, list_remote_log_files,
     load_categories, load_log_settings, safe_download_filename,
     load_server_store, load_servers, make_job_key, open_ssh_client, paramiko_available,
     parent_remote_path, primary_log_path, remote_home_dir, save_log_settings,
-    parse_keywords, save_server_store, save_servers, server_has_credentials, server_services,
-    split_extra_keywords, test_connection, upsert_log_preset,
+    parse_keywords, save_server_store, save_servers, server_auth_method, server_has_credentials,
+    server_services, split_extra_keywords, test_connection, upsert_log_preset,
 )
 from tools.ops_cmd_history import append_command, command_list, load_history, save_history
 from ui.button_busy_ring import set_button_busy
@@ -82,17 +78,92 @@ class _LinuxQueryWorker(QThread):
             self.failed.emit(str(exc))
 
 
+_ACTIVE_SSH_TEST_WORKERS: set['_SshTestWorker'] = set()
+
+
+def _stop_dialog_enter_anim(dialog: QDialog) -> None:
+    anim = getattr(dialog, '_enter_anim', None)
+    if anim is not None:
+        try:
+            anim.stop()
+        except RuntimeError:
+            pass
+
+
+def _style_inline_status(label: QLabel, tone: str) -> None:
+    """用 Prism calm 语义色渲染弹窗内联状态条（避免嵌套模态弹窗堆叠）。"""
+    try:
+        from ui.theme_manager import ThemeManager
+        pal = ThemeManager.instance().palette()
+    except Exception:
+        pal = {}
+    if tone == 'ok':
+        fg = pal.get('SUCCESS', '#247F75')
+        bg = pal.get('SUCCESS_BG', '#E5F4F1')
+        bd = pal.get('SUCCESS_BORDER', '#A8D0B6')
+    elif tone == 'err':
+        fg = pal.get('DANGER', '#C45371')
+        bg = pal.get('DANGER_BG', '#FCECEF')
+        bd = pal.get('DANGER_BORDER', '#F4C9CE')
+    elif tone == 'busy':
+        fg = pal.get('ACCENT_INDIGO', '#6C58D9')
+        bg = pal.get('SURFACE_SOFT', '#F2EEFB')
+        bd = pal.get('BORDER', '#DFD9F0')
+    else:
+        fg = pal.get('TEXT_MUTED', '#615D73')
+        bg = pal.get('SURFACE_SOFT', '#F2EEFB')
+        bd = pal.get('BORDER', '#DFD9F0')
+    label.setStyleSheet(
+        f'QLabel {{ color: {fg}; background: {bg}; border: 1px solid {bd}; '
+        f'border-radius: 8px; padding: 6px 10px; font-size: 12px; }}'
+    )
+
+
 class _SshTestWorker(QThread):
-    """后台测试 SSH，避免卡住界面。"""
+    """后台测试 SSH，支持立即取消与独立生命周期（避免关闭弹窗时销毁运行中的 QThread 导致闪退）。"""
 
     finished_ok = pyqtSignal(dict)
     finished_err = pyqtSignal(str)
+    finished_cancelled = pyqtSignal()
 
     def __init__(self, server: dict, password_override: str | None = None, timeout_sec: int = 15, parent=None):
         super().__init__(parent)
         self._server = dict(server or {})
         self._password = password_override
         self._timeout = int(timeout_sec or 15)
+        self._cancel_event = threading.Event()
+        self._handles_lock = threading.Lock()
+        self._handles: list[object] = []
+
+    def _track_handle(self, handle) -> None:
+        if handle is None:
+            return
+        with self._handles_lock:
+            self._handles.append(handle)
+        if self._cancel_event.is_set():
+            self._close_handle(handle)
+
+    @staticmethod
+    def _close_handle(handle) -> None:
+        if handle is None:
+            return
+        try:
+            if hasattr(handle, 'get_transport'):
+                close_ssh_client(handle)
+            elif hasattr(handle, 'close'):
+                handle.close()
+        except Exception:
+            pass
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+        with self._handles_lock:
+            handles = list(self._handles)
+        for handle in reversed(handles):
+            self._close_handle(handle)
+
+    def is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
 
     def run(self):
         try:
@@ -100,12 +171,93 @@ class _SshTestWorker(QThread):
                 self._server,
                 password_override=self._password,
                 timeout_sec=self._timeout,
+                cancel_event=self._cancel_event,
+                on_handle=self._track_handle,
             )
-            self.finished_ok.emit(result if isinstance(result, dict) else {'ok': True})
+            if self._cancel_event.is_set():
+                self.finished_cancelled.emit()
+            else:
+                self.finished_ok.emit(result if isinstance(result, dict) else {'ok': True})
+        except OpsConnectionCancelled:
+            self.finished_cancelled.emit()
         except OpsSshError as exc:
-            self.finished_err.emit(str(exc) or 'SSH 连接失败')
+            if self._cancel_event.is_set():
+                self.finished_cancelled.emit()
+            else:
+                self.finished_err.emit(str(exc) or 'SSH 连接失败')
         except Exception as exc:
-            self.finished_err.emit(str(exc) or exc.__class__.__name__)
+            if self._cancel_event.is_set():
+                self.finished_cancelled.emit()
+            else:
+                self.finished_err.emit(str(exc) or exc.__class__.__name__)
+        finally:
+            with self._handles_lock:
+                self._handles.clear()
+
+
+def _start_managed_ssh_test(
+    server: dict,
+    *,
+    password_override: str | None = None,
+    timeout_sec: int = 15,
+    on_ok=None,
+    on_err=None,
+    on_cancelled=None,
+    on_finished=None,
+) -> _SshTestWorker:
+    """启动独立托管的 SSH 测试线程：parent=None + 模块集合保活 + finished 后 deleteLater()。"""
+    worker = _SshTestWorker(
+        server,
+        password_override=password_override,
+        timeout_sec=timeout_sec,
+        parent=None,
+    )
+    _ACTIVE_SSH_TEST_WORKERS.add(worker)
+
+    def _cleanup():
+        _ACTIVE_SSH_TEST_WORKERS.discard(worker)
+        try:
+            worker.deleteLater()
+        except RuntimeError:
+            pass
+
+    if on_ok is not None:
+        worker.finished_ok.connect(on_ok)
+    if on_err is not None:
+        worker.finished_err.connect(on_err)
+    if on_cancelled is not None:
+        worker.finished_cancelled.connect(on_cancelled)
+    if on_finished is not None:
+        worker.finished.connect(on_finished)
+    worker.finished.connect(_cleanup)
+    worker.start()
+    return worker
+
+
+def _retire_ssh_test_worker(
+    worker: _SshTestWorker | None,
+    *,
+    cancel: bool = True,
+    disconnect_finished=None,
+) -> None:
+    """安全退场 SSH 测试线程：立即关闭底层 socket 并断开 UI 槽，由 _cleanup 自行释放线程。"""
+    if worker is None:
+        return
+    if cancel:
+        try:
+            worker.request_cancel()
+        except Exception:
+            pass
+    for sig in (worker.finished_ok, worker.finished_err, worker.finished_cancelled):
+        try:
+            sig.disconnect()
+        except (TypeError, RuntimeError):
+            pass
+    if disconnect_finished is not None:
+        try:
+            worker.finished.disconnect(disconnect_finished)
+        except (TypeError, RuntimeError):
+            pass
 
 
 
@@ -202,9 +354,12 @@ class CategoryManageDialog(QDialog):
         dlg.setLabelText('分类名称' if zh else 'Name')
         dlg.setOkButtonText('确定' if zh else 'OK')
         dlg.setCancelButtonText('取消' if zh else 'Cancel')
-        if not dlg.exec():
-            return
-        name = (dlg.textValue() or '').strip()
+        try:
+            if not dlg.exec():
+                return
+            name = (dlg.textValue() or '').strip()
+        finally:
+            dlg.deleteLater()
         if not name:
             return
         self._categories, _cid = ensure_category(self._categories, name)
@@ -228,9 +383,12 @@ class CategoryManageDialog(QDialog):
         dlg.setTextValue(cat.get('name') or '')
         dlg.setOkButtonText('确定' if zh else 'OK')
         dlg.setCancelButtonText('取消' if zh else 'Cancel')
-        if not dlg.exec():
-            return
-        name = (dlg.textValue() or '').strip()
+        try:
+            if not dlg.exec():
+                return
+            name = (dlg.textValue() or '').strip()
+        finally:
+            dlg.deleteLater()
         if not name:
             return
         for c in self._categories:
@@ -242,6 +400,10 @@ class CategoryManageDialog(QDialog):
             if s.get('category_id') == cid:
                 s['group'] = name
         self._reload()
+
+    def done(self, result):
+        _stop_dialog_enter_anim(self)
+        super().done(result)
 
     def _delete(self):
         item = self.list.currentItem()
@@ -269,15 +431,26 @@ class CategoryManageDialog(QDialog):
 
 
 class ServerEditorDialog(QDialog):
-    def __init__(self, language='zh', server=None, categories=None, parent=None):
+    def __init__(self, language='zh', server=None, categories=None, parent=None, *, mode: str = 'auto'):
         super().__init__(parent)
         self.language = language
         self._server = dict(server or {})
         self._categories = [dict(c) for c in (categories or load_categories())]
+        self._mode = mode if mode in ('add', 'edit', 'clone') else ('edit' if self._server.get('id') else 'add')
+        self._test_worker: _SshTestWorker | None = None
+        self._test_finished_cb = None
+        self._test_gen = 0
+        self._closing = False
         zh = language == 'zh'
         self.setObjectName('server-editor-dialog')
-        self.setWindowTitle('编辑服务器' if self._server.get('id') else ('新增服务器' if zh else 'Add server'))
-        clamp_dialog_geometry(self, 720, 580, min_width=640, min_height=480)
+        if self._mode == 'clone':
+            win_title = '复制并新增服务器' if zh else 'Clone server'
+        elif self._mode == 'edit':
+            win_title = '编辑服务器' if zh else 'Edit server'
+        else:
+            win_title = '新增服务器' if zh else 'Add server'
+        self.setWindowTitle(win_title)
+        clamp_dialog_geometry(self, 740, 610, min_width=640, min_height=500)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 16, 20, 16)
         layout.setSpacing(12)
@@ -394,14 +567,27 @@ class ServerEditorDialog(QDialog):
         form.addRow('服务与日志' if zh else 'Services / logs', svc_wrap)
         form.addRow('分类' if zh else 'Category', cat_wrap)
         layout.addLayout(form)
-        hint = QLabel(
-            '一台机可配多个服务路径。密码可粘贴并加密保存。导出时可多机多路径并行截取。'
-            if zh else
-            'Multiple service log paths per host. Password paste + encrypted save. Batch multi-path export.'
-        )
+        if self._mode == 'clone':
+            hint_text = (
+                '已复用原服务器的连接、分类、服务日志路径与已保存凭据；修改主机或名称后即可直接测试并保存。'
+                if zh else
+                'Cloned host settings, category, services, and saved credentials; update host/name and save.'
+            )
+        else:
+            hint_text = (
+                '一台机可配多个服务路径。密码可粘贴并加密保存。导出时可多机多路径并行截取。'
+                if zh else
+                'Multiple service log paths per host. Password paste + encrypted save. Batch multi-path export.'
+            )
+        hint = QLabel(hint_text)
         hint.setObjectName('field-hint')
         hint.setWordWrap(True)
         layout.addWidget(hint)
+        self.test_status_label = QLabel('')
+        self.test_status_label.setWordWrap(True)
+        self.test_status_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.test_status_label.setVisible(False)
+        layout.addWidget(self.test_status_label)
         # 不用 StandardButton 文案（系统可能显示英文 Save/Cancel）
         buttons = QDialogButtonBox()
         self.save_btn = buttons.addButton(
@@ -417,10 +603,31 @@ class ServerEditorDialog(QDialog):
         buttons.accepted.connect(self._accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        if self._mode == 'clone':
+            QTimer.singleShot(0, self._focus_clone_target)
+
+    def _focus_clone_target(self):
+        if self._closing:
+            return
+        target = self.host_edit if self.host_edit.text().strip() else self.name_edit
+        target.setFocus()
+        target.selectAll()
 
     def showEvent(self, event):
         super().showEvent(event)
         play_dialog_enter(self)
+
+    def done(self, result):
+        self._closing = True
+        self._cancel_test(silent=True)
+        _stop_dialog_enter_anim(self)
+        super().done(result)
+
+    def closeEvent(self, event):
+        self._closing = True
+        self._cancel_test(silent=True)
+        _stop_dialog_enter_anim(self)
+        super().closeEvent(event)
 
     def _load_services_table(self):
         from tools.ops_ssh import server_services
@@ -496,9 +703,12 @@ class ServerEditorDialog(QDialog):
         dlg.setLabelText('分类名称，例如：集成服务器' if zh else 'Name')
         dlg.setOkButtonText('确定' if zh else 'OK')
         dlg.setCancelButtonText('取消' if zh else 'Cancel')
-        if not dlg.exec():
-            return
-        name = (dlg.textValue() or '').strip()
+        try:
+            if not dlg.exec():
+                return
+            name = (dlg.textValue() or '').strip()
+        finally:
+            dlg.deleteLater()
         if not name:
             return
         self._categories, cid = ensure_category(self._categories, name)
@@ -523,10 +733,12 @@ class ServerEditorDialog(QDialog):
 
     def _browse_key_file(self):
         start = os.path.expanduser('~/.ssh')
-        path, _filter = QFileDialog.getOpenFileName(
-            self, '选择私钥文件' if self.language == 'zh' else 'Choose private key',
-            start if os.path.isdir(start) else os.path.expanduser('~'), 'All files (*)',
-            options=_ops_file_dialog_options(),
+        path, _filter = get_open_file_name(
+            self,
+            '选择私钥文件' if self.language == 'zh' else 'Choose private key',
+            start if os.path.isdir(start) else os.path.expanduser('~'),
+            '所有文件 (*.*)' if self.language == 'zh' else 'All files (*)',
+            language=self.language,
         )
         if path:
             self.key_path_edit.setText(path)
@@ -538,37 +750,111 @@ class ServerEditorDialog(QDialog):
             text = decrypt_secret(self.password_field.stored)
         return _clean_password(text)
 
+    def _set_test_status(self, text: str, tone: str = 'info'):
+        if self._closing:
+            return
+        msg = str(text or '').strip()
+        if not msg:
+            self.test_status_label.setVisible(False)
+            self.test_status_label.setText('')
+            return
+        _style_inline_status(self.test_status_label, tone)
+        self.test_status_label.setText(msg)
+        self.test_status_label.setVisible(True)
+
+    def _has_kept_password_token(self) -> bool:
+        return bool(self.password_field.stored) and self.password_field.action() == 'keep'
+
+    def _cancel_test(self, *, silent: bool = False):
+        self._test_gen += 1
+        worker = self._test_worker
+        fin_cb = self._test_finished_cb
+        self._test_worker = None
+        self._test_finished_cb = None
+        if worker is not None:
+            _retire_ssh_test_worker(worker, cancel=True, disconnect_finished=fin_cb)
+        self._restore_test_btn()
+        if not silent and not self._closing:
+            zh = self.language == 'zh'
+            self._set_test_status('已取消连接测试' if zh else 'Connection test cancelled', 'info')
+
     def _test(self):
         zh = self.language == 'zh'
+        if self._test_worker is not None and self._test_worker.isRunning():
+            self._cancel_test(silent=False)
+            return
         if not self.host_edit.text().strip() or not self.user_edit.text().strip():
-            show_warning(self, 'PengTools', '请先填写主机和用户名' if zh else 'Host and username required')
+            self._set_test_status('请先填写主机和用户名' if zh else 'Host and username required', 'err')
             return
-        if not self._uses_key() and not self._password_for_use():
-            show_warning(self, 'PengTools', '请先输入或粘贴密码（或使用已保存密码）' if zh else 'Password required')
+        if not paramiko_available():
+            self._set_test_status('未安装 paramiko，无法测试 SSH' if zh else 'paramiko missing', 'err')
             return
-        self.test_btn.setEnabled(False)
+        pwd = '' if self._uses_key() else self._password_for_use()
+        if not self._uses_key() and not pwd and not self._has_kept_password_token():
+            self._set_test_status(
+                '请先输入或粘贴密码（或使用已保存密码）' if zh else 'Password required',
+                'err',
+            )
+            return
+        self._test_gen += 1
+        gen = self._test_gen
+        draft = self._draft_server(for_persist=False)
+        self.test_btn.setText('取消测试' if zh else 'Cancel test')
         set_button_busy(self.test_btn, True)
-        worker = _SshTestWorker(
-            self._draft_server(for_persist=False),
-            password_override=None if self._uses_key() else self._password_for_use(),
-            timeout_sec=15,
-            parent=self,
+        host = draft.get('host') or ''
+        port = draft.get('port') or 22
+        self._set_test_status(
+            f'正在测试连接 {draft.get("username")}@{host}:{port}…（再次点击「取消测试」可立即中止）'
+            if zh else
+            f'Testing {draft.get("username")}@{host}:{port}… (click again to cancel)',
+            'busy',
         )
-        worker.finished_ok.connect(self._on_test_ok)
-        worker.finished_err.connect(self._on_test_err)
-        worker.finished.connect(lambda: self._restore_test_btn())
-        self._test_worker = worker
-        worker.start()
+
+        def _on_ok(result: dict):
+            if gen != self._test_gen or self._closing:
+                return
+            self._set_test_status('✓ ' + format_connection_ok(result, self.language), 'ok')
+
+        def _on_err(message: str):
+            if gen != self._test_gen or self._closing:
+                return
+            self._set_test_status(
+                '✗ ' + (message or ('连接失败' if zh else 'Connection failed')),
+                'err',
+            )
+
+        def _on_cancelled():
+            if gen != self._test_gen or self._closing:
+                return
+            self._set_test_status('已取消连接测试' if zh else 'Connection test cancelled', 'info')
+
+        def _on_finished():
+            if gen != self._test_gen:
+                return
+            self._test_worker = None
+            self._test_finished_cb = None
+            if not self._closing:
+                self._restore_test_btn()
+
+        self._test_finished_cb = _on_finished
+        self._test_worker = _start_managed_ssh_test(
+            draft,
+            password_override=None if self._uses_key() else (pwd or None),
+            timeout_sec=15,
+            on_ok=_on_ok,
+            on_err=_on_err,
+            on_cancelled=_on_cancelled,
+            on_finished=_on_finished,
+        )
 
     def _restore_test_btn(self):
-        self.test_btn.setEnabled(True)
-        set_button_busy(self.test_btn, False)
-
-    def _on_test_ok(self, result: dict):
-        show_success(self, 'PengTools', format_connection_ok(result, self.language))
-
-    def _on_test_err(self, message: str):
-        show_error(self, 'PengTools', message or ('连接失败' if self.language == 'zh' else 'Failed'))
+        try:
+            zh = self.language == 'zh'
+            self.test_btn.setEnabled(True)
+            self.test_btn.setText('测试连接' if zh else 'Test')
+            set_button_busy(self.test_btn, False)
+        except RuntimeError:
+            pass
 
     def _draft_server(self, *, for_persist: bool = True) -> dict:
         data = dict(self._server)
@@ -631,7 +917,12 @@ class ServerEditorDialog(QDialog):
         if not self.host_edit.text().strip() or not self.user_edit.text().strip():
             show_warning(self, 'PengTools', '请填写主机和用户名' if zh else 'Host and username required')
             return
-        if not self._uses_key() and not self._server.get('id') and not self._password_for_use():
+        if (
+            not self._uses_key()
+            and not self._server.get('id')
+            and not self._password_for_use()
+            and not self._has_kept_password_token()
+        ):
             show_warning(
                 self, 'PengTools',
                 '请输入或粘贴密码' if zh else 'Enter or paste a password',
@@ -641,6 +932,7 @@ class ServerEditorDialog(QDialog):
         if self._uses_key() and key_path and not os.path.isfile(key_path):
             show_warning(self, 'PengTools', '找不到私钥文件，请重新选择' if zh else 'Private key file not found')
             return
+        self._cancel_test(silent=True)
         self.accept()
 
     def server_data(self) -> dict:
@@ -709,7 +1001,7 @@ class LogSettingsDialog(QDialog):
 
 
 class ServerManageDialog(QDialog):
-    """管理服务器：弹框列表，不在主面板展开。"""
+    """管理服务器：支持搜索筛选、复制连接/快速克隆、安全复制 SSH 命令与可取消连通测试。"""
 
     def __init__(self, language='zh', servers=None, categories=None, parent=None):
         super().__init__(parent)
@@ -717,71 +1009,150 @@ class ServerManageDialog(QDialog):
         self._servers = [dict(s) for s in (servers or [])]
         self._categories = [dict(c) for c in (categories or load_categories())]
         self._changed = False
+        self._closing = False
+        self._test_worker: _SshTestWorker | None = None
+        self._test_finished_cb = None
+        self._test_gen = 0
+        self._testing_server_id: str | None = None
+        self._test_states: dict[str, dict] = {}
         zh = language == 'zh'
         self.setObjectName('server-manage-dialog')
         self.setWindowTitle('管理服务器' if zh else 'Manage servers')
-        clamp_dialog_geometry(self, 860, 580, min_width=640, min_height=480)
+        clamp_dialog_geometry(self, 920, 620, min_width=700, min_height=500)
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 16, 20, 16)
         root.setSpacing(12)
+
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(10)
         title = QLabel('管理服务器' if zh else 'Manage servers')
         title.setObjectName('dialog-title')
-        root.addWidget(title)
+        header_row.addWidget(title)
+        self.count_label = QLabel('')
+        self.count_label.setObjectName('status-pill')
+        header_row.addWidget(self.count_label)
+        header_row.addStretch(1)
+        root.addLayout(header_row)
+
         hint = QLabel(
-            '在此新增/编辑/删除服务器与分类。主界面只保留当前主机下拉，避免挤占操作区。'
+            '支持按分类/关键词筛选、复制连接快速新增同网段节点、右键复制安全 SSH 命令（不含密码），以及可随时取消的连通测试。'
             if zh else
-            'Add/edit/delete hosts and categories here. Main UI keeps a compact host combo.'
+            'Filter by category/keyword, clone existing connections, copy safe SSH commands (no passwords), and run cancelable connectivity tests.'
         )
         hint.setObjectName('field-hint')
         hint.setWordWrap(True)
         root.addWidget(hint)
 
         filter_row = QHBoxLayout()
+        filter_row.setSpacing(8)
         self.category_filter = QComboBox()
         size_combo(self.category_filter, 'md')
-        self.category_filter.currentIndexChanged.connect(self._reload)
-        filter_row.addWidget(QLabel('按分类筛选:' if zh else 'Category:'))
+        self.category_filter.currentIndexChanged.connect(lambda *_: self._reload())
+        filter_row.addWidget(QLabel('分类:' if zh else 'Category:'))
         filter_row.addWidget(self.category_filter)
+        self.search_edit = QLineEdit()
+        size_line(self.search_edit, 'std')
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setPlaceholderText(
+            '搜索名称 / 主机 / 用户名 / 服务路径…' if zh else 'Search name / host / user / service…'
+        )
+        self.search_edit.textChanged.connect(lambda *_: self._reload())
+        filter_row.addWidget(self.search_edit, 1)
         self.manage_cat_btn = QPushButton('分类管理…' if zh else 'Categories…')
         apply_button(self.manage_cat_btn, 'secondary', compact=True)
         self.manage_cat_btn.setToolTip('新增、重命名或删除服务器分类' if zh else 'Add, rename or delete categories')
         self.manage_cat_btn.clicked.connect(self._manage_categories)
         filter_row.addWidget(self.manage_cat_btn)
-        filter_row.addStretch(1)
         root.addLayout(filter_row)
 
         self.list = QListWidget()
         self.list.setObjectName('ops-command-list')
+        self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self._show_item_menu)
         self.list.itemDoubleClicked.connect(lambda *_: self._edit())
+        self.list.currentItemChanged.connect(lambda *_: self._sync_action_buttons())
         root.addWidget(self.list, 1)
 
+        self.status_label = QLabel('')
+        self.status_label.setWordWrap(True)
+        self.status_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.status_label.setVisible(False)
+        root.addWidget(self.status_label)
+
         btn_row = QHBoxLayout()
-        self.add_btn = QPushButton('新增服务器' if zh else 'Add')
+        btn_row.setSpacing(8)
+        self.add_btn = QPushButton('新增' if zh else 'Add')
         apply_button(self.add_btn, 'secondary', compact=True, icon='server-add', icon_size=16)
         self.add_btn.clicked.connect(self._add)
+        self.clone_btn = QPushButton('复制连接' if zh else 'Clone')
+        apply_button(self.clone_btn, 'secondary', compact=True, icon='copy', icon_size=15)
+        self.clone_btn.setToolTip(
+            '基于当前服务器配置复制新增（保留分类、服务路径与已保存凭据） · Ctrl+D'
+            if zh else
+            'Clone selected connection (preserves category, services & saved credentials) · Ctrl+D'
+        )
+        self.clone_btn.clicked.connect(lambda: self._clone(quick=False))
         self.edit_btn = QPushButton('编辑' if zh else 'Edit')
         apply_button(self.edit_btn, 'secondary', compact=True, icon='edit', icon_size=16)
         self.edit_btn.clicked.connect(self._edit)
+        self.copy_ssh_btn = QPushButton('复制命令' if zh else 'Copy SSH')
+        apply_button(self.copy_ssh_btn, 'ghost', compact=True, icon='terminal', icon_size=15)
+        self.copy_ssh_btn.setToolTip(
+            '复制 ssh 连接命令到剪贴板（绝不包含密码）' if zh else 'Copy ssh command to clipboard (no password)'
+        )
+        self.copy_ssh_btn.clicked.connect(self._copy_ssh_command)
         self.test_btn = QPushButton('测试连接' if zh else 'Test')
         apply_button(self.test_btn, 'ghost', compact=True)
         self.test_btn.clicked.connect(self._test)
         self.del_btn = QPushButton('删除' if zh else 'Delete')
         apply_button(self.del_btn, 'danger', compact=True, icon='delete', icon_size=16)
         self.del_btn.clicked.connect(self._delete)
-        for b in (self.add_btn, self.edit_btn, self.test_btn, self.del_btn):
+        for b in (self.add_btn, self.clone_btn, self.edit_btn, self.copy_ssh_btn, self.test_btn, self.del_btn):
+            b.setAutoDefault(False)
             btn_row.addWidget(b)
         btn_row.addStretch(1)
         close_btn = QPushButton('完成' if zh else 'Done')
         apply_button(close_btn, 'primary', compact=True)
+        close_btn.setAutoDefault(False)
+        close_btn.setDefault(False)
         close_btn.clicked.connect(self.accept)
         btn_row.addWidget(close_btn)
         root.addLayout(btn_row)
+
+        self._clone_shortcut = QShortcut(QKeySequence('Ctrl+D'), self)
+        self._clone_shortcut.activated.connect(lambda: self._clone(quick=False))
+
         self._fill_filter()
         self._reload()
 
     def showEvent(self, event):
         super().showEvent(event)
         play_dialog_enter(self)
+
+    def done(self, result):
+        self._closing = True
+        self._cancel_test(silent=True)
+        _stop_dialog_enter_anim(self)
+        super().done(result)
+
+    def closeEvent(self, event):
+        self._closing = True
+        self._cancel_test(silent=True)
+        _stop_dialog_enter_anim(self)
+        super().closeEvent(event)
+
+    def _set_status(self, text: str, tone: str = 'info'):
+        if self._closing:
+            return
+        msg = str(text or '').strip()
+        if not msg:
+            self.status_label.setVisible(False)
+            self.status_label.setText('')
+            return
+        _style_inline_status(self.status_label, tone)
+        self.status_label.setText(msg)
+        self.status_label.setVisible(True)
 
     def _fill_filter(self):
         zh = self.language == 'zh'
@@ -795,21 +1166,132 @@ class ServerManageDialog(QDialog):
         self.category_filter.setCurrentIndex(idx if idx >= 0 else 0)
         self.category_filter.blockSignals(False)
 
-    def _server_label(self, server: dict) -> str:
+    def _matches_query(self, server: dict, query: str, cat_names: dict[str, str]) -> bool:
+        if not query:
+            return True
+        q = query.casefold()
+        cid = server.get('category_id') or UNCATEGORIZED_ID
+        parts = [
+            str(server.get('name') or ''),
+            str(server.get('host') or ''),
+            str(server.get('port') or 22),
+            str(server.get('username') or ''),
+            str(cat_names.get(cid) or server.get('group') or ''),
+            str(server.get('default_log_path') or ''),
+        ]
+        for svc in server_services(server, only_enabled=False):
+            parts.append(str(svc.get('name') or ''))
+            parts.append(str(svc.get('log_path') or ''))
+        return any(q in p.casefold() for p in parts if p)
+
+    def _server_label(self, server: dict, cat_names: dict[str, str] | None = None) -> str:
+        zh = self.language == 'zh'
+        names = cat_names if cat_names is not None else category_name_map(self._categories)
+        cid = server.get('category_id') or UNCATEGORIZED_ID
+        cname = names.get(cid) or server.get('group') or ''
         name = str(server.get('name') or server.get('host') or '')
+        prefix = f'[{cname}] ' if (cname and cid != UNCATEGORIZED_ID) else ''
         host = str(server.get('host') or '')
         user = str(server.get('username') or '')
-        return f'{name}  ·  {user}@{host}' if host else name
+        try:
+            port = int(server.get('port') or 22)
+        except (TypeError, ValueError):
+            port = 22
+        addr = f'{user}@{host}:{port}' if (host and port != 22) else (f'{user}@{host}' if host else '')
+        services = server_services(server, only_enabled=False)
+        svc_count = len(services)
+        parts = [f'{prefix}{name}']
+        if addr:
+            parts.append(addr)
+        if svc_count:
+            parts.append(f'{svc_count} 个服务' if zh else f'{svc_count} svc')
+        if server_auth_method(server) == AUTH_KEY:
+            parts.append('密钥' if zh else 'Key')
+        elif not server_has_credentials(server):
+            parts.append('未存密码' if zh else 'No password')
+        state = self._test_states.get(str(server.get('id') or ''))
+        if isinstance(state, dict) and state.get('badge'):
+            parts.append(str(state['badge']))
+        return '  ·  '.join(parts)
 
-    def _reload(self):
+    def _server_tooltip(self, server: dict, cat_names: dict[str, str]) -> str:
+        zh = self.language == 'zh'
+        cid = server.get('category_id') or UNCATEGORIZED_ID
+        cname = cat_names.get(cid) or DEFAULT_CATEGORY_NAME
+        port = int(server.get('port') or 22)
+        auth = ('密钥' if zh else 'Key') if server_auth_method(server) == AUTH_KEY else ('密码' if zh else 'Password')
+        lines = [
+            f"{'名称' if zh else 'Name'}：{server.get('name') or server.get('host')}",
+            f"{'地址' if zh else 'Address'}：{server.get('username')}@{server.get('host')}:{port}",
+            f"{'分类' if zh else 'Category'}：{cname}  ·  {'认证' if zh else 'Auth'}：{auth}",
+        ]
+        services = server_services(server, only_enabled=False)
+        if services:
+            lines.append(('服务日志：' if zh else 'Services:'))
+            for svc in services[:5]:
+                lines.append(f"  - {svc.get('name')}: {svc.get('log_path') or '（空）'}")
+            if len(services) > 5:
+                lines.append(f'  … 共 {len(services)} 个服务' if zh else f'  … {len(services)} total')
+        state = self._test_states.get(str(server.get('id') or ''))
+        if isinstance(state, dict) and state.get('detail'):
+            lines.append('')
+            lines.append(str(state['detail']))
+        return '\n'.join(lines)
+
+    def _reload(self, *, select_id: str | None = None):
+        zh = self.language == 'zh'
+        if select_id is None:
+            cur = self._current_server()
+            select_id = cur.get('id') if cur else None
+        self.list.blockSignals(True)
         self.list.clear()
         cid = self.category_filter.currentData() or 'all'
+        query = self.search_edit.text().strip() if hasattr(self, 'search_edit') else ''
+        cat_names = category_name_map(self._categories)
+        shown = 0
+        target_row = -1
         for s in self._servers:
             if cid != 'all' and (s.get('category_id') or UNCATEGORIZED_ID) != cid:
                 continue
-            item = QListWidgetItem(self._server_label(s))
+            if not self._matches_query(s, query, cat_names):
+                continue
+            item = QListWidgetItem(self._server_label(s, cat_names))
             item.setData(Qt.ItemDataRole.UserRole, s.get('id'))
+            item.setToolTip(self._server_tooltip(s, cat_names))
             self.list.addItem(item)
+            if select_id and s.get('id') == select_id:
+                target_row = shown
+            shown += 1
+        if target_row >= 0:
+            self.list.setCurrentRow(target_row)
+        elif shown > 0:
+            self.list.setCurrentRow(0)
+        self.list.blockSignals(False)
+        total = len(self._servers)
+        if shown == total:
+            self.count_label.setText(f'共 {total} 台' if zh else f'{total} hosts')
+        else:
+            self.count_label.setText(f'显示 {shown} / {total} 台' if zh else f'{shown} / {total} hosts')
+        self._sync_action_buttons()
+
+    def _refresh_row_for_server(self, server_id: str) -> None:
+        cat_names = category_name_map(self._categories)
+        server = next((s for s in self._servers if s.get('id') == server_id), None)
+        if server is None:
+            return
+        for row in range(self.list.count()):
+            item = self.list.item(row)
+            if item is not None and item.data(Qt.ItemDataRole.UserRole) == server_id:
+                item.setText(self._server_label(server, cat_names))
+                item.setToolTip(self._server_tooltip(server, cat_names))
+                break
+
+    def _sync_action_buttons(self):
+        has_sel = self._current_server() is not None
+        testing = self._test_worker is not None and self._test_worker.isRunning()
+        for btn in (self.clone_btn, self.edit_btn, self.copy_ssh_btn, self.del_btn):
+            btn.setEnabled(has_sel)
+        self.test_btn.setEnabled(has_sel or testing)
 
     def _current_server(self) -> dict | None:
         item = self.list.currentItem()
@@ -835,35 +1317,152 @@ class ServerManageDialog(QDialog):
             item['password_token'] = ''
         return item
 
+    def _ensure_visible_in_filter(self, server: dict):
+        cid = self.category_filter.currentData() or 'all'
+        scid = server.get('category_id') or UNCATEGORIZED_ID
+        if cid != 'all' and cid != scid:
+            self.category_filter.blockSignals(True)
+            self.category_filter.setCurrentIndex(0)
+            self.category_filter.blockSignals(False)
+        query = self.search_edit.text().strip()
+        if query and not self._matches_query(server, query, category_name_map(self._categories)):
+            self.search_edit.blockSignals(True)
+            self.search_edit.clear()
+            self.search_edit.blockSignals(False)
+
     def _add(self):
-        dlg = ServerEditorDialog(self.language, server=None, categories=self._categories, parent=self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        data = dlg.server_data()
-        import uuid
+        zh = self.language == 'zh'
+        dlg = ServerEditorDialog(self.language, server=None, categories=self._categories, parent=self, mode='add')
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            data = dlg.server_data()
+            cats = dlg.categories()
+        finally:
+            dlg.deleteLater()
         data['id'] = data.get('id') or uuid.uuid4().hex[:12]
-        self._categories = dlg.categories()
-        self._servers.append(self._for_store(data))
+        self._categories = cats
+        stored = self._for_store(data)
+        self._servers.append(stored)
         self._persist()
         self._fill_filter()
-        self._reload()
+        self._ensure_visible_in_filter(stored)
+        self._reload(select_id=stored['id'])
+        self._set_status(
+            f'已新增服务器「{stored.get("name") or stored.get("host")}」'
+            if zh else f'Added server "{stored.get("name") or stored.get("host")}"',
+            'ok',
+        )
 
-    def _edit(self):
+    def _clone(self, *, quick: bool = False):
+        zh = self.language == 'zh'
         server = self._current_server()
         if not server:
-            show_warning(self, 'PengTools', '请先选择服务器' if self.language == 'zh' else 'Select a server')
+            show_warning(self, 'PengTools', '请先选择要复制的服务器' if zh else 'Select a server to clone')
             return
-        dlg = ServerEditorDialog(self.language, server=server, categories=self._categories, parent=self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
+        existing_names = [s.get('name') or '' for s in self._servers]
+        draft = clone_server_config(
+            server,
+            existing_names=existing_names,
+            name_suffix='副本' if zh else 'Copy',
+            generate_id=quick,
+        )
+        if quick:
+            stored = self._for_store(draft)
+            self._servers.append(stored)
+            self._persist()
+            self._fill_filter()
+            self._ensure_visible_in_filter(stored)
+            self._reload(select_id=stored['id'])
+            self._set_status(
+                f'已快速复制连接为「{stored.get("name")}」（保留分类、服务与已存凭据）'
+                if zh else
+                f'Duplicated connection as "{stored.get("name")}"',
+                'ok',
+            )
             return
-        data = dlg.server_data()
-        data['id'] = server.get('id')
-        self._categories = dlg.categories()
-        updated = self._for_store(data)
-        self._servers = [updated if s.get('id') == server.get('id') else s for s in self._servers]
+        dlg = ServerEditorDialog(self.language, server=draft, categories=self._categories, parent=self, mode='clone')
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            data = dlg.server_data()
+            cats = dlg.categories()
+        finally:
+            dlg.deleteLater()
+        data['id'] = data.get('id') or uuid.uuid4().hex[:12]
+        self._categories = cats
+        stored = self._for_store(data)
+        self._servers.append(stored)
         self._persist()
         self._fill_filter()
-        self._reload()
+        self._ensure_visible_in_filter(stored)
+        self._reload(select_id=stored['id'])
+        self._set_status(
+            f'已复制连接并新增「{stored.get("name") or stored.get("host")}」'
+            if zh else f'Cloned and added "{stored.get("name") or stored.get("host")}"',
+            'ok',
+        )
+
+    def _edit(self):
+        zh = self.language == 'zh'
+        server = self._current_server()
+        if not server:
+            show_warning(self, 'PengTools', '请先选择服务器' if zh else 'Select a server')
+            return
+        dlg = ServerEditorDialog(self.language, server=server, categories=self._categories, parent=self, mode='edit')
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            data = dlg.server_data()
+            cats = dlg.categories()
+        finally:
+            dlg.deleteLater()
+        sid = server.get('id')
+        data['id'] = sid
+        self._categories = cats
+        updated = self._for_store(data)
+        self._servers = [updated if s.get('id') == sid else s for s in self._servers]
+        self._test_states.pop(str(sid or ''), None)
+        self._persist()
+        self._fill_filter()
+        self._reload(select_id=sid)
+        self._set_status(
+            f'已保存服务器「{updated.get("name") or updated.get("host")}」'
+            if zh else f'Saved server "{updated.get("name") or updated.get("host")}"',
+            'ok',
+        )
+
+    def _copy_ssh_command(self):
+        zh = self.language == 'zh'
+        server = self._current_server()
+        if not server:
+            return
+        cmd = format_ssh_command(server)
+        if not cmd:
+            self._set_status('该服务器主机地址为空，无法生成 SSH 命令' if zh else 'Host is empty', 'err')
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(cmd)
+        self._set_status(
+            f'已复制 SSH 命令（不含密码）：{cmd}' if zh else f'Copied SSH command (no password): {cmd}',
+            'ok',
+        )
+
+    def _copy_host_address(self):
+        zh = self.language == 'zh'
+        server = self._current_server()
+        if not server:
+            return
+        host = str(server.get('host') or '').strip()
+        if not host:
+            return
+        port = int(server.get('port') or 22)
+        text = f'{host}:{port}' if port != 22 else host
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(text)
+        self._set_status(f'已复制主机地址：{text}' if zh else f'Copied host: {text}', 'ok')
 
     def _delete(self):
         server = self._current_server()
@@ -879,26 +1478,177 @@ class ServerManageDialog(QDialog):
         ):
             return
         sid = server.get('id')
+        if self._testing_server_id == sid:
+            self._cancel_test(silent=True)
+        self._test_states.pop(str(sid or ''), None)
         self._servers = [s for s in self._servers if s.get('id') != sid]
         self._persist()
         self._reload()
 
-    def _test(self):
+    def _show_item_menu(self, point):
+        item = self.list.itemAt(point)
+        if item is None:
+            return
+        self.list.setCurrentItem(item)
         server = self._current_server()
         if not server:
-            show_warning(self, 'PengTools', '请先选择服务器' if self.language == 'zh' else 'Select a server')
             return
-        worker = _SshTestWorker(server, parent=self)
-        worker.finished_ok.connect(lambda r: show_success(self, 'PengTools', format_connection_ok(r, self.language)))
-        worker.finished_err.connect(lambda m: show_error(self, 'PengTools', m or '连接失败'))
-        self._test_worker = worker
-        worker.start()
+        zh = self.language == 'zh'
+        sid = server.get('id')
+        testing_this = (
+            self._test_worker is not None
+            and self._test_worker.isRunning()
+            and self._testing_server_id == sid
+        )
+        menu = QMenu(self)
+        if testing_this:
+            menu.addAction('取消测试' if zh else 'Cancel test', lambda: self._cancel_test(silent=False))
+        else:
+            menu.addAction('测试连接' if zh else 'Test connection', lambda: self._test(server_override=server))
+        menu.addAction('编辑' if zh else 'Edit', self._edit)
+        menu.addSeparator()
+        menu.addAction('复制并编辑…' if zh else 'Clone and edit…', lambda: self._clone(quick=False))
+        menu.addAction('直接创建副本' if zh else 'Quick duplicate', lambda: self._clone(quick=True))
+        menu.addSeparator()
+        menu.addAction('复制 SSH 命令' if zh else 'Copy SSH command', self._copy_ssh_command)
+        menu.addAction('复制主机地址' if zh else 'Copy host address', self._copy_host_address)
+        menu.addSeparator()
+        menu.addAction('删除' if zh else 'Delete', self._delete)
+        menu.exec(self.list.viewport().mapToGlobal(point))
+
+    def _restore_test_btn(self):
+        try:
+            zh = self.language == 'zh'
+            self.test_btn.setText('测试连接' if zh else 'Test')
+            set_button_busy(self.test_btn, False)
+            self._sync_action_buttons()
+        except RuntimeError:
+            pass
+
+    def _cancel_test(self, *, silent: bool = False):
+        self._test_gen += 1
+        worker = self._test_worker
+        fin_cb = self._test_finished_cb
+        prev_sid = self._testing_server_id
+        self._test_worker = None
+        self._test_finished_cb = None
+        self._testing_server_id = None
+        if worker is not None:
+            _retire_ssh_test_worker(worker, cancel=True, disconnect_finished=fin_cb)
+        if prev_sid:
+            cur_state = self._test_states.get(prev_sid)
+            if isinstance(cur_state, dict) and cur_state.get('state') == 'testing':
+                self._test_states.pop(prev_sid, None)
+            if not self._closing:
+                self._refresh_row_for_server(prev_sid)
+        self._restore_test_btn()
+        if not silent and not self._closing:
+            zh = self.language == 'zh'
+            self._set_status('已取消连接测试' if zh else 'Connection test cancelled', 'info')
+
+    def _test(self, _checked: bool = False, *, server_override: dict | None = None):
+        zh = self.language == 'zh'
+        if self._test_worker is not None and self._test_worker.isRunning():
+            if server_override is None or server_override.get('id') == self._testing_server_id:
+                self._cancel_test(silent=False)
+                return
+            self._cancel_test(silent=True)
+        server = server_override or self._current_server()
+        if not server:
+            show_warning(self, 'PengTools', '请先选择服务器' if zh else 'Select a server')
+            return
+        if not paramiko_available():
+            self._set_status('未安装 paramiko，无法测试 SSH' if zh else 'paramiko missing', 'err')
+            return
+        if not server_has_credentials(server):
+            self._set_status(
+                '该服务器未保存密码，请先「编辑」并保存密码后再测'
+                if zh else
+                'No saved password; edit the server first',
+                'err',
+            )
+            return
+        sid = str(server.get('id') or '')
+        name = str(server.get('name') or server.get('host') or '')
+        self._test_gen += 1
+        gen = self._test_gen
+        self._testing_server_id = sid
+        self._test_states[sid] = {
+            'state': 'testing',
+            'badge': '测试中…' if zh else 'Testing…',
+            'detail': '',
+        }
+        self._refresh_row_for_server(sid)
+        self.test_btn.setText('取消测试' if zh else 'Cancel test')
+        set_button_busy(self.test_btn, True)
+        self._sync_action_buttons()
+        self._set_status(
+            f'正在测试「{name}」（{server.get("username")}@{server.get("host")}:{int(server.get("port") or 22)}）…'
+            if zh else
+            f'Testing "{name}" ({server.get("username")}@{server.get("host")}:{int(server.get("port") or 22)})…',
+            'busy',
+        )
+
+        def _on_ok(result: dict):
+            if gen != self._test_gen or self._closing:
+                return
+            ms = int((result or {}).get('elapsed_ms') or 0)
+            detail = format_connection_ok(result, self.language)
+            self._test_states[sid] = {
+                'state': 'ok',
+                'badge': f'✓ {ms} ms',
+                'detail': detail,
+            }
+            self._refresh_row_for_server(sid)
+            self._set_status('✓ ' + detail.replace('\n', '  ·  '), 'ok')
+
+        def _on_err(message: str):
+            if gen != self._test_gen or self._closing:
+                return
+            msg = message or ('连接失败' if zh else 'Connection failed')
+            self._test_states[sid] = {
+                'state': 'err',
+                'badge': '✗ 失败' if zh else '✗ Failed',
+                'detail': msg,
+            }
+            self._refresh_row_for_server(sid)
+            self._set_status(f'✗ 「{name}」{msg}', 'err')
+
+        def _on_cancelled():
+            if gen != self._test_gen or self._closing:
+                return
+            self._test_states.pop(sid, None)
+            self._refresh_row_for_server(sid)
+            self._set_status('已取消连接测试' if zh else 'Connection test cancelled', 'info')
+
+        def _on_finished():
+            if gen != self._test_gen:
+                return
+            self._test_worker = None
+            self._test_finished_cb = None
+            self._testing_server_id = None
+            if not self._closing:
+                self._restore_test_btn()
+
+        self._test_finished_cb = _on_finished
+        self._test_worker = _start_managed_ssh_test(
+            server,
+            password_override=None,
+            timeout_sec=15,
+            on_ok=_on_ok,
+            on_err=_on_err,
+            on_cancelled=_on_cancelled,
+            on_finished=_on_finished,
+        )
 
     def _manage_categories(self):
         dlg = CategoryManageDialog(self.language, self._categories, self._servers, parent=self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        cats, servers = dlg.result_data()
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            cats, servers = dlg.result_data()
+        finally:
+            dlg.deleteLater()
         self._categories = cats
         self._servers = servers
         self._persist()
@@ -1073,6 +1823,10 @@ class OpsLogPanel(QWidget):
         self._worker: _Worker | None = None
         self._worker_purpose = ''
         self._query_worker: _LinuxQueryWorker | None = None
+        self._ssh_test_worker: _SshTestWorker | None = None
+        self._ssh_test_finished_cb = None
+        self._ssh_test_gen = 0
+        self._closing = False
         self._harness_allowed_cmds: list[str] = []
         self._executor = ThreadPoolExecutor(max_workers=2)
         self._bridge = _ExportBridge(self)
@@ -2912,8 +3666,11 @@ class OpsLogPanel(QWidget):
             categories=self._categories,
             parent=self,
         )
-        dlg.exec()
-        servers, categories, changed = dlg.result_data()
+        try:
+            dlg.exec()
+            servers, categories, changed = dlg.result_data()
+        finally:
+            dlg.deleteLater()
         prefer = self.server_combo.currentData() if hasattr(self, 'server_combo') else None
         self._servers = servers
         self._categories = categories
@@ -3324,9 +4081,12 @@ class OpsLogPanel(QWidget):
         dialog = CategoryManageDialog(
             self.language, categories=self._categories, servers=self._servers, parent=self,
         )
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        cats, servers = dialog.result_data()
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            cats, servers = dialog.result_data()
+        finally:
+            dialog.deleteLater()
         save_server_store(servers=servers, categories=cats)
         self._reload_servers()
 
@@ -3544,11 +4304,16 @@ class OpsLogPanel(QWidget):
         return item
 
     def _add_server(self):
-        dialog = ServerEditorDialog(self.language, categories=self._categories, parent=self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        self._categories = dialog.categories()
-        self._servers.append(self._server_for_store(dialog.server_data()))
+        dialog = ServerEditorDialog(self.language, categories=self._categories, parent=self, mode='add')
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            cats = dialog.categories()
+            data = dialog.server_data()
+        finally:
+            dialog.deleteLater()
+        self._categories = cats
+        self._servers.append(self._server_for_store(data))
         save_server_store(servers=self._servers, categories=self._categories)
         self._reload_servers()
         zh = self.language == 'zh'
@@ -3565,15 +4330,64 @@ class OpsLogPanel(QWidget):
             show_warning(self, 'PengTools', '请先选择服务器' if self.language == 'zh' else 'Select a server')
             return
         dialog = ServerEditorDialog(
-            self.language, server=server, categories=self._categories, parent=self,
+            self.language, server=server, categories=self._categories, parent=self, mode='edit',
         )
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        self._categories = dialog.categories()
-        updated = self._server_for_store(dialog.server_data())
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            cats = dialog.categories()
+            data = dialog.server_data()
+        finally:
+            dialog.deleteLater()
+        self._categories = cats
+        updated = self._server_for_store(data)
         self._servers = [updated if s.get('id') == server.get('id') else s for s in self._servers]
         save_server_store(servers=self._servers, categories=self._categories)
         self._reload_servers()
+
+    def _clone_server(self):
+        zh = self.language == 'zh'
+        server = self._current_server()
+        if not server:
+            show_warning(self, 'PengTools', '请先选择服务器' if zh else 'Select a server')
+            return
+        draft = clone_server_config(
+            server,
+            existing_names=[s.get('name') or '' for s in self._servers],
+            name_suffix='副本' if zh else 'Copy',
+            generate_id=False,
+        )
+        dialog = ServerEditorDialog(
+            self.language, server=draft, categories=self._categories, parent=self, mode='clone',
+        )
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            cats = dialog.categories()
+            data = dialog.server_data()
+        finally:
+            dialog.deleteLater()
+        data['id'] = data.get('id') or uuid.uuid4().hex[:12]
+        self._categories = cats
+        self._servers.append(self._server_for_store(data))
+        save_server_store(servers=self._servers, categories=self._categories)
+        self._reload_servers()
+
+    def _copy_server_ssh_cmd(self):
+        zh = self.language == 'zh'
+        server = self._current_server()
+        if not server:
+            return
+        cmd = format_ssh_command(server)
+        if not cmd:
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(cmd)
+        if hasattr(self, 'session_status'):
+            self.session_status.setText(
+                f'已复制 SSH 命令：{cmd}' if zh else f'Copied SSH command: {cmd}'
+            )
 
     def _delete_server(self):
         server = self._current_server()
@@ -3617,8 +4431,20 @@ class OpsLogPanel(QWidget):
         menu.addAction('连接会话' if zh else 'Connect session', self._connect_session)
         menu.addSeparator()
         menu.addAction('编辑' if zh else 'Edit', self._edit_server)
+        menu.addAction('复制连接并新增…' if zh else 'Clone connection…', self._clone_server)
+        menu.addAction('复制 SSH 命令' if zh else 'Copy SSH command', self._copy_server_ssh_cmd)
+        menu.addSeparator()
         menu.addAction('删除' if zh else 'Delete', self._delete_server)
         menu.exec(self.server_list.viewport().mapToGlobal(point))
+
+    def _cancel_list_ssh_test(self):
+        self._ssh_test_gen += 1
+        worker = getattr(self, '_ssh_test_worker', None)
+        fin_cb = getattr(self, '_ssh_test_finished_cb', None)
+        self._ssh_test_worker = None
+        self._ssh_test_finished_cb = None
+        if worker is not None:
+            _retire_ssh_test_worker(worker, cancel=True, disconnect_finished=fin_cb)
 
     def _test_selected_server(self):
         """列表上直接测 SSH，不打开编辑框、不进入交互终端。"""
@@ -3651,34 +4477,63 @@ class OpsLogPanel(QWidget):
                 timeout = max(5, min(60, int(self.timeout_spin.value())))
             except Exception:
                 timeout = 15
-        worker = _SshTestWorker(server, password_override=None, timeout_sec=timeout, parent=self)
-        worker.finished_ok.connect(self._on_list_ssh_test_ok)
-        worker.finished_err.connect(self._on_list_ssh_test_err)
-        worker.finished.connect(self._on_list_ssh_test_done)
-        self._ssh_test_worker = worker
+        self._ssh_test_gen += 1
+        gen = self._ssh_test_gen
+
+        def _on_ok(result: dict):
+            if gen != self._ssh_test_gen or self._closing:
+                return
+            self._on_list_ssh_test_ok(result)
+
+        def _on_err(message: str):
+            if gen != self._ssh_test_gen or self._closing:
+                return
+            self._on_list_ssh_test_err(message)
+
+        def _on_done():
+            if gen != self._ssh_test_gen:
+                return
+            self._ssh_test_worker = None
+            self._ssh_test_finished_cb = None
+            self._on_list_ssh_test_done()
+
+        self._ssh_test_finished_cb = _on_done
         if getattr(self, '_list_ssh_loading', None) is None:
             from ui.aurora_progress import AuroraProgress
             self._list_ssh_loading = AuroraProgress(self)
         self._list_ssh_loading.start_busy(f'正在测试 SSH：{name}…' if zh else f'Testing SSH: {name}…')
-        worker.start()
+        self._ssh_test_worker = _start_managed_ssh_test(
+            server,
+            password_override=None,
+            timeout_sec=timeout,
+            on_ok=_on_ok,
+            on_err=_on_err,
+            on_finished=_on_done,
+        )
 
     def _on_list_ssh_test_done(self):
         return
 
     def _on_list_ssh_test_ok(self, result: dict):
+        if self._closing:
+            return
         if getattr(self, '_list_ssh_loading', None) is not None:
             self._list_ssh_loading.finish('SSH 连通正常' if self.language == 'zh' else 'SSH reachable')
         text = format_connection_ok(result, self.language)
         self.session_status.setText(text.replace('\n', '  ·  '))
-        show_success(self, 'PengTools · SSH', text)
+        if self.isVisible():
+            show_success(self, 'PengTools · SSH', text)
 
     def _on_list_ssh_test_err(self, message: str):
+        if self._closing:
+            return
         zh = self.language == 'zh'
         if getattr(self, '_list_ssh_loading', None) is not None:
             self._list_ssh_loading.fail('SSH 连接失败' if zh else 'SSH failed')
         msg = message or ('连接失败' if zh else 'Connection failed')
         self.session_status.setText(('测试失败：' if zh else 'Failed: ') + msg)
-        show_error(self, 'PengTools · SSH', msg)
+        if self.isVisible():
+            show_error(self, 'PengTools · SSH', msg)
 
     # ── 控制台 / 终端 ──────────────────────────────────
     def _console_append(self, text: str, *, prefix: str = ''):
@@ -4358,11 +5213,12 @@ class OpsLogPanel(QWidget):
         fallback_dir = self.export_dir_edit.text().strip() if hasattr(self, 'export_dir_edit') else ''
         start_dir = get_dialog_start_dir('ops_log_export_dir', fallback_dir)
         start = os.path.join(start_dir, name) if start_dir else name
-        local, _selected = QFileDialog.getSaveFileName(
+        local, _selected = get_save_file_name(
             self,
             '下载到本机' if zh else 'Download to',
             start,
-            options=_ops_file_dialog_options(),
+            '所有文件 (*.*)' if zh else 'All files (*)',
+            language=self.language,
         )
         if not local:
             return
@@ -5099,11 +5955,11 @@ class OpsLogPanel(QWidget):
     def _browse_export_dir(self):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('ops_log_export_dir', self.export_dir_edit.text().strip() or os.path.expanduser('~'))
-        path = QFileDialog.getExistingDirectory(
+        path = get_existing_directory(
             self,
             '选择导出目录' if self.language == 'zh' else 'Export folder',
             start,
-            options=_ops_file_dialog_options(dirs_only=True),
+            language=self.language,
         )
         if path:
             remember_dialog_path('ops_log_export_dir', path, is_directory=True)
@@ -5169,11 +6025,11 @@ class OpsLogPanel(QWidget):
             start_dir = str(load_log_settings().get('export_dir') or '').strip()
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start_dir = get_dialog_start_dir('ops_log_export_dir', start_dir)
-        path_pick = QFileDialog.getExistingDirectory(
+        path_pick = get_existing_directory(
             self,
             '选择导出文件夹' if zh else 'Choose export folder',
             start_dir,
-            options=_ops_file_dialog_options(dirs_only=True),
+            language=self.language,
         )
         if not path_pick:
             return
@@ -5575,6 +6431,8 @@ class OpsLogPanel(QWidget):
                     pass
 
     def closeEvent(self, event):
+        self._closing = True
+        self._cancel_list_ssh_test()
         self._export_gen += 1
         ev = getattr(self, '_export_cancel_event', None)
         if ev is not None:

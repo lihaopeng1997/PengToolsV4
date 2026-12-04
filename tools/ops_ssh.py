@@ -61,6 +61,25 @@ class OpsExportCancelled(OpsSshError):
     """用户主动取消日志导出。"""
 
 
+class OpsConnectionCancelled(OpsSshError):
+    """用户主动取消 SSH 连接或测试。"""
+
+
+_JSON_LOCKS_GUARD = threading.Lock()
+_JSON_LOCKS: dict[str, threading.Lock] = {}
+_KNOWN_HOSTS_LOCK = threading.Lock()
+
+
+def _path_lock(path: str) -> threading.Lock:
+    key = os.path.normcase(os.path.abspath(str(path)))
+    with _JSON_LOCKS_GUARD:
+        lock = _JSON_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _JSON_LOCKS[key] = lock
+        return lock
+
+
 def paramiko_available() -> bool:
     return paramiko is not None
 
@@ -78,10 +97,33 @@ def _read_json(path: str, default):
 
 def _write_json(path: str, data) -> None:
     ensure_config_dir()
-    tmp = path + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as stream:
-        json.dump(data, stream, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    lock = _path_lock(path)
+    with lock:
+        tmp = f'{path}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp'
+        try:
+            with open(tmp, 'w', encoding='utf-8') as stream:
+                json.dump(data, stream, ensure_ascii=False, indent=2)
+                stream.flush()
+            last_err: OSError | None = None
+            for attempt in range(5):
+                try:
+                    os.replace(tmp, path)
+                    last_err = None
+                    break
+                except PermissionError as exc:
+                    last_err = exc
+                    time.sleep(0.03 * (attempt + 1))
+            if last_err is not None:
+                raise last_err
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
 
 
 def _default_categories() -> list[dict]:
@@ -474,6 +516,79 @@ def delete_category(categories: list[dict], servers: list[dict], category_id: st
             item['group'] = ''
         fixed.append(item)
     return cats, fixed
+
+
+_CLONE_SUFFIX_RE = re.compile(r'\s*\((?:副本|Copy)(?:\s+\d+)?\)\s*$', re.IGNORECASE)
+
+
+def clone_server_config(
+    server: dict,
+    *,
+    existing_names=(),
+    name_suffix: str = '副本',
+    generate_id: bool = False,
+) -> dict:
+    """深拷贝一条服务器配置作为新连接草稿或副本（生成新服务 ID，不解密不暴露明文密码）。"""
+    src = dict(server or {})
+    base_name = str(src.get('name') or src.get('host') or '未命名').strip() or '未命名'
+    base_name = _CLONE_SUFFIX_RE.sub('', base_name).strip() or base_name
+    suffix = str(name_suffix or '副本').strip() or '副本'
+    taken = {str(n or '').strip().casefold() for n in (existing_names or ()) if str(n or '').strip()}
+    candidate = f'{base_name} ({suffix})'
+    idx = 2
+    while candidate.casefold() in taken:
+        candidate = f'{base_name} ({suffix} {idx})'
+        idx += 1
+
+    cloned_services: list[dict] = []
+    for svc in server_services(src, only_enabled=False):
+        cloned_services.append({
+            'id': uuid.uuid4().hex[:10],
+            'name': str(svc.get('name') or '').strip(),
+            'log_path': str(svc.get('log_path') or '').strip(),
+            'enabled': bool(svc.get('enabled', True)),
+        })
+
+    cloned = {
+        'id': uuid.uuid4().hex[:12] if generate_id else '',
+        'name': candidate,
+        'host': str(src.get('host') or '').strip(),
+        'port': int(src.get('port') or 22),
+        'username': str(src.get('username') or '').strip(),
+        'password_token': str(src.get('password_token') or ''),
+        'auth_method': server_auth_method(src),
+        'key_path': str(src.get('key_path') or '').strip(),
+        'key_passphrase_token': str(src.get('key_passphrase_token') or ''),
+        'default_log_path': str(src.get('default_log_path') or '').strip(),
+        'services': cloned_services,
+        'category_id': str(src.get('category_id') or UNCATEGORIZED_ID),
+        'group': str(src.get('group') or '').strip(),
+        'enabled': bool(src.get('enabled', True)),
+    }
+    return cloned
+
+
+def format_ssh_command(server: dict) -> str:
+    """生成可直接粘贴到终端的安全 SSH 连接命令（绝不包含密码或私钥口令）。"""
+    src = server or {}
+    host = str(src.get('host') or '').strip()
+    if not host:
+        return ''
+    user = str(src.get('username') or '').strip()
+    try:
+        port = int(src.get('port') or 22)
+    except (TypeError, ValueError):
+        port = 22
+    parts = ['ssh']
+    if server_auth_method(src) == AUTH_KEY:
+        key_path = str(src.get('key_path') or '').strip()
+        if key_path:
+            quoted = f'"{key_path}"' if any(ch.isspace() for ch in key_path) else key_path
+            parts.extend(['-i', quoted])
+    if port != 22:
+        parts.extend(['-p', str(port)])
+    parts.append(f'{user}@{host}' if user else host)
+    return ' '.join(parts)
 
 
 def normalize_log_presets(raw) -> list[dict]:
@@ -1283,86 +1398,200 @@ def _friendly_ssh_error(exc: BaseException) -> str:
     return f'连接失败：{raw}'
 
 
+def _register_handle(on_handle: Callable[[object], None] | None, handle) -> None:
+    if on_handle is not None and handle is not None:
+        try:
+            on_handle(handle)
+        except Exception:
+            pass
+
+
+def _open_cancelable_socket(
+    host: str,
+    port: int,
+    deadline: float,
+    cancel_event: threading.Event | None = None,
+    on_handle: Callable[[object], None] | None = None,
+) -> socket.socket:
+    if cancel_event is not None and cancel_event.is_set():
+        raise OpsConnectionCancelled('已取消连接测试')
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.05:
+        raise socket.timeout('timed out')
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    if not infos:
+        raise OSError('getaddrinfo returned empty')
+    last_exc: BaseException | None = None
+    for family, socktype, proto, _canon, sockaddr in infos:
+        if cancel_event is not None and cancel_event.is_set():
+            raise OpsConnectionCancelled('已取消连接测试')
+        rem = deadline - time.monotonic()
+        if rem <= 0.05:
+            raise socket.timeout('timed out')
+        sock = socket.socket(family, socktype, proto)
+        try:
+            sock.settimeout(rem)
+            _register_handle(on_handle, sock)
+            if cancel_event is not None and cancel_event.is_set():
+                sock.close()
+                raise OpsConnectionCancelled('已取消连接测试')
+            sock.connect(sockaddr)
+            if cancel_event is not None and cancel_event.is_set():
+                sock.close()
+                raise OpsConnectionCancelled('已取消连接测试')
+            return sock
+        except BaseException as exc:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            if isinstance(exc, OpsConnectionCancelled):
+                raise
+            if cancel_event is not None and cancel_event.is_set():
+                raise OpsConnectionCancelled('已取消连接测试') from exc
+            last_exc = exc
+    if last_exc is not None:
+        raise last_exc
+    raise OSError('connection failed')
+
+
 def open_ssh_client(
     server: dict,
     password_override: str | None = None,
     timeout_sec: int = 30,
+    *,
+    cancel_event: threading.Event | None = None,
+    on_handle: Callable[[object], None] | None = None,
 ):
     """打开并返回已连接的 paramiko.SSHClient（调用方负责 close）。"""
     if not paramiko_available():
         raise OpsSshError('未安装 paramiko')
+    if cancel_event is not None and cancel_event.is_set():
+        raise OpsConnectionCancelled('已取消连接测试')
     host = str(server.get('host') or '').strip()
     username = str(server.get('username') or '').strip()
     if not host or not username:
         raise OpsSshError('主机或用户名为空')
     timeout = max(5, min(300, int(timeout_sec or 30)))
     port = int(server.get('port') or 22)
+    deadline = time.monotonic() + float(timeout)
     if server_auth_method(server) == AUTH_KEY and not password_override:
         try:
-            return _connect_with_key(server, host, port, username, timeout)
+            return _connect_with_key(
+                server,
+                host,
+                port,
+                username,
+                timeout,
+                cancel_event=cancel_event,
+                on_handle=on_handle,
+                deadline=deadline,
+            )
         except OpsSshError:
             raise
         except Exception as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise OpsConnectionCancelled('已取消连接测试') from exc
             raise OpsSshError(_friendly_ssh_error(exc)) from exc
     password = _resolve_password(server, password_override)
-    deadline = time.monotonic() + float(timeout)
     client = _new_ssh_client(port)
+    _register_handle(on_handle, client)
+    use_cancelable = cancel_event is not None or on_handle is not None
+    pre_sock = None
     try:
-        client.connect(
-            hostname=host,
-            port=port,
-            username=username,
-            password=password,
-            timeout=timeout,
-            allow_agent=False,
-            look_for_keys=False,
-            banner_timeout=timeout,
-            auth_timeout=timeout,
-        )
+        connect_kwargs = {
+            'hostname': host,
+            'port': port,
+            'username': username,
+            'password': password,
+            'timeout': timeout,
+            'allow_agent': False,
+            'look_for_keys': False,
+            'banner_timeout': timeout,
+            'auth_timeout': timeout,
+        }
+        if use_cancelable:
+            pre_sock = _open_cancelable_socket(host, port, deadline, cancel_event, on_handle)
+            rem = max(0.5, deadline - time.monotonic())
+            connect_kwargs['sock'] = pre_sock
+            connect_kwargs['timeout'] = rem
+            connect_kwargs['banner_timeout'] = rem
+            connect_kwargs['auth_timeout'] = rem
+        client.connect(**connect_kwargs)
+        if cancel_event is not None and cancel_event.is_set():
+            close_ssh_client(client)
+            raise OpsConnectionCancelled('已取消连接测试')
         return client
-    except HostKeyChangedError:
-        try:
-            client.close()
-        except Exception:
-            pass
+    except (HostKeyChangedError, OpsConnectionCancelled):
+        close_ssh_client(client)
+        if pre_sock is not None:
+            try:
+                pre_sock.close()
+            except Exception:
+                pass
         raise
     except Exception as first_exc:
+        if cancel_event is not None and cancel_event.is_set():
+            close_ssh_client(client)
+            if pre_sock is not None:
+                try:
+                    pre_sock.close()
+                except Exception:
+                    pass
+            raise OpsConnectionCancelled('已取消连接测试') from first_exc
         # BUG-016: 共享单次连接总截止时间；网络/握手超时类失败不再消耗第二轮完整 timeout。
         remaining = deadline - time.monotonic()
         is_timeout_or_net = isinstance(first_exc, (socket.timeout, TimeoutError, OSError)) or (
             'banner' in str(first_exc).lower() or 'timed out' in str(first_exc).lower()
         )
         if is_timeout_or_net or remaining < 0.5:
-            try:
-                client.close()
-            except Exception:
-                pass
+            close_ssh_client(client)
+            if pre_sock is not None:
+                try:
+                    pre_sock.close()
+                except Exception:
+                    pass
             raise OpsSshError(_friendly_ssh_error(first_exc)) from first_exc
         retry_timeout = max(0.5, remaining)
         # 服务器禁用了密码登录、只收公钥：自动用本机 ~/.ssh 默认密钥 / ssh-agent 再试一次
         if 'publickey' in _allowed_auth_types(first_exc) and 'password' not in _allowed_auth_types(first_exc):
+            close_ssh_client(client)
             try:
-                client.close()
+                return _connect_with_key(
+                    server,
+                    host,
+                    port,
+                    username,
+                    retry_timeout,
+                    cancel_event=cancel_event,
+                    on_handle=on_handle,
+                    deadline=deadline,
+                )
+            except OpsConnectionCancelled:
+                raise
             except Exception:
-                pass
-            try:
-                return _connect_with_key(server, host, port, username, retry_timeout)
-            except Exception:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise OpsConnectionCancelled('已取消连接测试')
                 raise OpsSshError(_friendly_ssh_error(first_exc)) from first_exc
         # 部分环境仅 keyboard-interactive 收密码：先建会话再 interactive
+        close_ssh_client(client)
+        sock = None
+        transport = None
+        client = _new_ssh_client(port)
+        _register_handle(on_handle, client)
         try:
-            try:
-                client.close()
-            except Exception:
-                pass
-            client = _new_ssh_client(port)
-            # 不带 password 建连接会停在未认证状态
-            sock = socket.create_connection((host, port), timeout=retry_timeout)
+            if use_cancelable:
+                sock = _open_cancelable_socket(host, port, deadline, cancel_event, on_handle)
+            else:
+                sock = socket.create_connection((host, port), timeout=retry_timeout)
             transport = paramiko.Transport(sock)
+            _register_handle(on_handle, transport)
             rem_after_sock = max(0.5, deadline - time.monotonic())
             transport.banner_timeout = rem_after_sock
             transport.auth_timeout = rem_after_sock
             transport.start_client(timeout=rem_after_sock)
+            if cancel_event is not None and cancel_event.is_set():
+                raise OpsConnectionCancelled('已取消连接测试')
             # 直接用 Transport 不走 SSHClient 的指纹回调：这里手动校验
             _verify_or_remember_host_key(host, port, transport.get_remote_server_key())
 
@@ -1373,21 +1602,57 @@ def open_ssh_client(
             try:
                 transport.auth_password(username, password)
             except Exception:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise OpsConnectionCancelled('已取消连接测试')
                 transport.auth_interactive(username, _handler)
             if not transport.is_authenticated():
                 raise first_exc
             client._transport = transport  # noqa: SLF001 — 复用已认证 transport
             return client
+        except (HostKeyChangedError, OpsConnectionCancelled):
+            if transport is not None:
+                try:
+                    transport.close()
+                except Exception:
+                    pass
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            close_ssh_client(client)
+            raise
         except Exception:
-            try:
-                client.close()
-            except Exception:
-                pass
+            if transport is not None:
+                try:
+                    transport.close()
+                except Exception:
+                    pass
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            close_ssh_client(client)
+            if cancel_event is not None and cancel_event.is_set():
+                raise OpsConnectionCancelled('已取消连接测试')
             raise OpsSshError(_friendly_ssh_error(first_exc)) from first_exc
 
 
-def _connect_with_key(server: dict, host: str, port: int, username: str, timeout: int):
+def _connect_with_key(
+    server: dict,
+    host: str,
+    port: int,
+    username: str,
+    timeout: float,
+    *,
+    cancel_event: threading.Event | None = None,
+    on_handle: Callable[[object], None] | None = None,
+    deadline: float | None = None,
+):
     """私钥登录：指定 key_path 时只用该文件；否则用 ssh-agent 与本机 ~/.ssh 默认密钥。"""
+    if cancel_event is not None and cancel_event.is_set():
+        raise OpsConnectionCancelled('已取消连接测试')
     key_path = os.path.expandvars(os.path.expanduser(str(server.get('key_path') or '').strip()))
     if key_path and not os.path.isfile(key_path):
         raise OpsSshError(f'找不到私钥文件：{key_path}')
@@ -1396,25 +1661,44 @@ def _connect_with_key(server: dict, host: str, port: int, username: str, timeout
         str(server.get('key_passphrase') or '') or decrypt_secret(server.get('key_passphrase_token') or '')
     ) or None
     client = _new_ssh_client(port)
+    _register_handle(on_handle, client)
+    use_cancelable = cancel_event is not None or on_handle is not None
+    pre_sock = None
+    eff_deadline = deadline if deadline is not None else (time.monotonic() + float(timeout))
     try:
-        client.connect(
-            hostname=host,
-            port=port,
-            username=username,
-            key_filename=key_path or None,
-            passphrase=passphrase,
-            allow_agent=not key_path,
-            look_for_keys=not key_path,
-            timeout=timeout,
-            banner_timeout=timeout,
-            auth_timeout=timeout,
-        )
+        connect_kwargs = {
+            'hostname': host,
+            'port': port,
+            'username': username,
+            'key_filename': key_path or None,
+            'passphrase': passphrase,
+            'allow_agent': not key_path,
+            'look_for_keys': not key_path,
+            'timeout': timeout,
+            'banner_timeout': timeout,
+            'auth_timeout': timeout,
+        }
+        if use_cancelable:
+            pre_sock = _open_cancelable_socket(host, port, eff_deadline, cancel_event, on_handle)
+            rem = max(0.5, eff_deadline - time.monotonic())
+            connect_kwargs['sock'] = pre_sock
+            connect_kwargs['timeout'] = rem
+            connect_kwargs['banner_timeout'] = rem
+            connect_kwargs['auth_timeout'] = rem
+        client.connect(**connect_kwargs)
+        if cancel_event is not None and cancel_event.is_set():
+            close_ssh_client(client)
+            raise OpsConnectionCancelled('已取消连接测试')
         return client
     except Exception:
-        try:
-            client.close()
-        except Exception:
-            pass
+        close_ssh_client(client)
+        if pre_sock is not None:
+            try:
+                pre_sock.close()
+            except Exception:
+                pass
+        if cancel_event is not None and cancel_event.is_set():
+            raise OpsConnectionCancelled('已取消连接测试')
         raise
 
 
@@ -1436,41 +1720,63 @@ def _key_fingerprint(key) -> str:
     return 'SHA256:' + base64.b64encode(digest).decode('ascii').rstrip('=')
 
 
+def _load_known_hosts_strict() -> dict:
+    """严格读取主机指纹库：仅在文件不存在时视为空库；已有文件损坏或不可读时中止，避免覆盖历史记录。"""
+    path = OPS_SSH_KNOWN_HOSTS_FILE
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, 'r', encoding='utf-8') as stream:
+            data = json.load(stream)
+    except (OSError, ValueError, TypeError) as exc:
+        raise OpsSshError(
+            f'主机指纹库读取失败或内容已损坏（{type(exc).__name__}），为避免误信任并覆盖历史记录已中止连接。'
+            f'请检查文件：{os.path.basename(path)}'
+        ) from exc
+    if not isinstance(data, dict):
+        raise OpsSshError(
+            f'主机指纹库格式无效，为避免覆盖历史记录已中止连接。请检查文件：{os.path.basename(path)}'
+        )
+    return data
+
+
 def load_known_hosts() -> dict:
-    data = _read_json(OPS_SSH_KNOWN_HOSTS_FILE, {})
-    return data if isinstance(data, dict) else {}
+    return _load_known_hosts_strict()
 
 
 def forget_host_key(host: str, port: int = 22) -> bool:
     """用户确认服务器重装后，清除记录的指纹；下次连接重新信任。"""
-    data = load_known_hosts()
-    removed = data.pop(_host_key_name(str(host or '').strip(), port), None) is not None
-    if removed:
-        _write_json(OPS_SSH_KNOWN_HOSTS_FILE, data)
-    return removed
+    with _KNOWN_HOSTS_LOCK:
+        data = _load_known_hosts_strict()
+        removed = data.pop(_host_key_name(str(host or '').strip(), port), None) is not None
+        if removed:
+            _write_json(OPS_SSH_KNOWN_HOSTS_FILE, data)
+        return removed
 
 
 def _verify_or_remember_host_key(host: str, port: int, key) -> None:
     name = _host_key_name(host, port)
-    data = load_known_hosts()
     fingerprint = _key_fingerprint(key)
-    saved = data.get(name)
-    if isinstance(saved, dict) and saved.get('fingerprint'):
-        if saved.get('fingerprint') != fingerprint or saved.get('key_type') != key.get_name():
-            raise HostKeyChangedError(
-                f'服务器 {host}:{port} 的主机指纹和上次不一致，已拒绝连接。\n'
-                f'上次：{saved.get("key_type")} {saved.get("fingerprint")}\n'
-                f'这次：{key.get_name()} {fingerprint}\n'
-                '如果确认是服务器重装或换了密钥，请在「更多操作 → 重置当前服务器指纹」后重连；'
-                '否则可能是被冒充的服务器，请先联系运维确认。'
-            )
-        return
-    data[name] = {
-        'key_type': key.get_name(),
-        'fingerprint': fingerprint,
-        'first_seen': datetime.now().isoformat(timespec='seconds'),
-    }
-    _write_json(OPS_SSH_KNOWN_HOSTS_FILE, data)
+    key_type = key.get_name()
+    with _KNOWN_HOSTS_LOCK:
+        data = _load_known_hosts_strict()
+        saved = data.get(name)
+        if isinstance(saved, dict) and saved.get('fingerprint'):
+            if saved.get('fingerprint') != fingerprint or saved.get('key_type') != key_type:
+                raise HostKeyChangedError(
+                    f'服务器 {host}:{port} 的主机指纹和上次不一致，已拒绝连接。\n'
+                    f'上次：{saved.get("key_type")} {saved.get("fingerprint")}\n'
+                    f'这次：{key_type} {fingerprint}\n'
+                    '如果确认是服务器重装或换了密钥，请在「更多操作 → 重置当前服务器指纹」后重连；'
+                    '否则可能是被冒充的服务器，请先联系运维确认。'
+                )
+            return
+        data[name] = {
+            'key_type': key_type,
+            'fingerprint': fingerprint,
+            'first_seen': datetime.now().isoformat(timespec='seconds'),
+        }
+        _write_json(OPS_SSH_KNOWN_HOSTS_FILE, data)
 
 
 if paramiko is not None:
@@ -1496,10 +1802,21 @@ def _new_ssh_client(port: int):
 def close_ssh_client(client) -> None:
     if client is None:
         return
+    transport = None
+    try:
+        if hasattr(client, 'get_transport'):
+            transport = client.get_transport()
+    except Exception:
+        transport = None
     try:
         client.close()
     except Exception:
         pass
+    if transport is not None:
+        try:
+            transport.close()
+        except Exception:
+            pass
 
 
 def _format_size(n: int) -> str:
@@ -1773,24 +2090,36 @@ def exec_remote(
     *,
     timeout_sec: int = 60,
     max_bytes: int = 2 * 1024 * 1024,
+    cancel_event: threading.Event | None = None,
 ) -> dict:
     """执行远端命令，返回 stdout/stderr/exit_status（截断过大输出）。"""
     if client is None:
         raise OpsSshError('未连接服务器')
+    if cancel_event is not None and cancel_event.is_set():
+        raise OpsConnectionCancelled('已取消连接测试')
     cmd = str(command or '').strip()
     if not cmd:
         raise OpsSshError('命令为空')
     if any(ch in cmd for ch in ('\x00',)):
         raise OpsSshError('命令含非法字符')
     timeout = max(5, min(600, int(timeout_sec or 60)))
+    deadline = time.monotonic() + float(timeout)
+    channel = None
     try:
         _stdin, stdout, stderr = client.exec_command(cmd, timeout=timeout)
         channel = stdout.channel
-        channel.settimeout(timeout)
+        poll_slice = 0.5 if cancel_event is not None else float(timeout)
+        channel.settimeout(min(poll_slice, float(timeout)))
         out_chunks: list[bytes] = []
         err_chunks: list[bytes] = []
         total = 0
         while not channel.closed or channel.recv_ready() or channel.recv_stderr_ready():
+            if cancel_event is not None and cancel_event.is_set():
+                try:
+                    channel.close()
+                except Exception:
+                    pass
+                raise OpsConnectionCancelled('已取消连接测试')
             if channel.recv_ready():
                 piece = channel.recv(65536)
                 if piece:
@@ -1805,7 +2134,11 @@ def exec_remote(
                     continue
             if channel.exit_status_ready():
                 break
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise OpsSshError(f'命令超时（{timeout}s）')
             try:
+                channel.settimeout(min(poll_slice, max(0.1, rem)))
                 piece = channel.recv(65536)
                 if not piece:
                     if channel.exit_status_ready():
@@ -1815,9 +2148,16 @@ def exec_remote(
                 if total <= max_bytes:
                     out_chunks.append(piece)
             except socket.timeout:
+                if cancel_event is not None and cancel_event.is_set():
+                    try:
+                        channel.close()
+                    except Exception:
+                        pass
+                    raise OpsConnectionCancelled('已取消连接测试')
                 if channel.exit_status_ready():
                     break
-                raise OpsSshError(f'命令超时（{timeout}s）')
+                if time.monotonic() >= deadline:
+                    raise OpsSshError(f'命令超时（{timeout}s）')
         exit_status = channel.recv_exit_status()
         try:
             err_rest = stderr.read()
@@ -1839,22 +2179,33 @@ def exec_remote(
     except OpsSshError:
         raise
     except Exception as exc:
+        if cancel_event is not None and cancel_event.is_set():
+            raise OpsConnectionCancelled('已取消连接测试') from exc
         raise OpsSshError(str(exc) or exc.__class__.__name__) from exc
+    finally:
+        if channel is not None:
+            try:
+                channel.close()
+            except Exception:
+                pass
 
 
 def test_connection(
     server: dict,
     password_override: str | None = None,
     timeout_sec: int = 15,
+    *,
+    cancel_event: threading.Event | None = None,
+    on_handle: Callable[[object], None] | None = None,
 ) -> dict:
     """探测 SSH 连通性。
 
     成功返回详情 dict：
       ok, host, port, username, name, elapsed_ms, remote_echo, uname
-    失败抛 OpsSshError（消息可读）。
+    失败抛 OpsSshError（消息可读）；取消抛 OpsConnectionCancelled。
     """
-    import time
-
+    if cancel_event is not None and cancel_event.is_set():
+        raise OpsConnectionCancelled('已取消连接测试')
     host = str((server or {}).get('host') or '').strip()
     if not host:
         raise OpsSshError('主机地址为空')
@@ -1866,22 +2217,34 @@ def test_connection(
     except (TypeError, ValueError):
         port = 22
     name = str((server or {}).get('name') or host).strip() or host
-    # 无密码时尽早失败（避免长时间卡在认证）
+    # 密码登录且无密码时尽早失败（密钥登录无需密码）
+    is_key_auth = server_auth_method(server) == AUTH_KEY
     token = str((server or {}).get('password_token') or '')
-    if password_override is None and not token and not (server or {}).get('password'):
+    if not is_key_auth and password_override is None and not token and not (server or {}).get('password'):
         raise OpsSshError('未配置密码，请先编辑服务器并保存密码')
 
+    total_timeout = max(5, min(60, int(timeout_sec or 15)))
+    deadline = time.monotonic() + float(total_timeout)
     started = time.perf_counter()
     client = None
     try:
-        client = open_ssh_client(
-            server, password_override=password_override, timeout_sec=timeout_sec,
-        )
+        open_kwargs = {'password_override': password_override, 'timeout_sec': total_timeout}
+        if cancel_event is not None or on_handle is not None:
+            open_kwargs['cancel_event'] = cancel_event
+            open_kwargs['on_handle'] = on_handle
+        client = open_ssh_client(server, **open_kwargs)
+        _register_handle(on_handle, client)
+        if cancel_event is not None and cancel_event.is_set():
+            raise OpsConnectionCancelled('已取消连接测试')
+        rem = max(5, int(deadline - time.monotonic()) + 1)
+        exec_kwargs = {'timeout_sec': min(total_timeout, rem)}
+        if cancel_event is not None:
+            exec_kwargs['cancel_event'] = cancel_event
         # 基础回显 + 轻量环境信息（只读）
         result = exec_remote(
             client,
             'echo pengtools_ok; uname -n 2>/dev/null; uname -srm 2>/dev/null | head -n 1',
-            timeout_sec=min(15, int(timeout_sec or 15)),
+            **exec_kwargs,
         )
         stdout = (result.get('stdout') or '').strip()
         if 'pengtools_ok' not in stdout:
@@ -1904,6 +2267,8 @@ def test_connection(
     except OpsSshError:
         raise
     except Exception as exc:
+        if cancel_event is not None and cancel_event.is_set():
+            raise OpsConnectionCancelled('已取消连接测试') from exc
         raise OpsSshError(str(exc) or exc.__class__.__name__) from exc
     finally:
         close_ssh_client(client)

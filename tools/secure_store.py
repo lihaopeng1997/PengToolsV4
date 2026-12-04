@@ -18,6 +18,7 @@ import base64
 import hashlib
 import os
 import sys
+import threading
 from typing import Optional
 
 from config import ensure_config_dir, local_data_dir
@@ -37,52 +38,96 @@ def _key_path() -> str:
 
 # ── Windows DPAPI ──────────────────────────────────────────
 
+_DPAPI_LOCK = threading.Lock()
+_DPAPI_FUNCS = None
+
+
 def _dpapi_available() -> bool:
     return sys.platform.startswith('win')
 
 
+def _get_dpapi_funcs():
+    global _DPAPI_FUNCS
+    if _DPAPI_FUNCS is not None:
+        return _DPAPI_FUNCS
+    with _DPAPI_LOCK:
+        if _DPAPI_FUNCS is not None:
+            return _DPAPI_FUNCS
+        import ctypes
+        from ctypes import wintypes
+
+        class DATA_BLOB(ctypes.Structure):
+            _fields_ = [
+                ('cbData', wintypes.DWORD),
+                ('pbData', ctypes.POINTER(ctypes.c_char)),
+            ]
+
+        crypt32 = ctypes.WinDLL('crypt32', use_last_error=True)
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+
+        crypt32.CryptProtectData.argtypes = [
+            ctypes.POINTER(DATA_BLOB),
+            wintypes.LPCWSTR,
+            ctypes.POINTER(DATA_BLOB),
+            wintypes.LPVOID,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            ctypes.POINTER(DATA_BLOB),
+        ]
+        crypt32.CryptProtectData.restype = wintypes.BOOL
+
+        crypt32.CryptUnprotectData.argtypes = [
+            ctypes.POINTER(DATA_BLOB),
+            ctypes.POINTER(wintypes.LPWSTR),
+            ctypes.POINTER(DATA_BLOB),
+            wintypes.LPVOID,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            ctypes.POINTER(DATA_BLOB),
+        ]
+        crypt32.CryptUnprotectData.restype = wintypes.BOOL
+
+        kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+        kernel32.LocalFree.restype = wintypes.HLOCAL
+
+        _DPAPI_FUNCS = (DATA_BLOB, crypt32, kernel32)
+        return _DPAPI_FUNCS
+
+
 def _dpapi_protect(plain: bytes) -> bytes:
     import ctypes
-    from ctypes import wintypes
 
-    class DATA_BLOB(ctypes.Structure):
-        _fields_ = [('cbData', wintypes.DWORD), ('pbData', ctypes.POINTER(ctypes.c_char))]
-
-    buffer = ctypes.create_string_buffer(plain, len(plain))
+    DATA_BLOB, crypt32, kernel32 = _get_dpapi_funcs()
+    buffer = ctypes.create_string_buffer(plain, max(1, len(plain)))
     blob_in = DATA_BLOB(len(plain), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char)))
     blob_out = DATA_BLOB()
-    crypt32 = ctypes.windll.crypt32
-    kernel32 = ctypes.windll.kernel32
     if not crypt32.CryptProtectData(
         ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)
     ):
         raise SecureStoreError('CryptProtectData failed')
     try:
-        return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        return ctypes.string_at(blob_out.pbData, blob_out.cbData) if blob_out.cbData else b''
     finally:
-        kernel32.LocalFree(blob_out.pbData)
+        if blob_out.pbData:
+            kernel32.LocalFree(ctypes.cast(blob_out.pbData, ctypes.c_void_p))
 
 
 def _dpapi_unprotect(blob: bytes) -> bytes:
     import ctypes
-    from ctypes import wintypes
 
-    class DATA_BLOB(ctypes.Structure):
-        _fields_ = [('cbData', wintypes.DWORD), ('pbData', ctypes.POINTER(ctypes.c_char))]
-
-    buffer = ctypes.create_string_buffer(blob, len(blob))
+    DATA_BLOB, crypt32, kernel32 = _get_dpapi_funcs()
+    buffer = ctypes.create_string_buffer(blob, max(1, len(blob)))
     blob_in = DATA_BLOB(len(blob), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char)))
     blob_out = DATA_BLOB()
-    crypt32 = ctypes.windll.crypt32
-    kernel32 = ctypes.windll.kernel32
     if not crypt32.CryptUnprotectData(
         ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)
     ):
         raise SecureStoreError('CryptUnprotectData failed')
     try:
-        return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        return ctypes.string_at(blob_out.pbData, blob_out.cbData) if blob_out.cbData else b''
     finally:
-        kernel32.LocalFree(blob_out.pbData)
+        if blob_out.pbData:
+            kernel32.LocalFree(ctypes.cast(blob_out.pbData, ctypes.c_void_p))
 
 
 def encrypt_dpapi(plain: str) -> str:
