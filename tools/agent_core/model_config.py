@@ -138,6 +138,7 @@ class AgentModelSnapshot:
     ssl_verify: bool = True
     app_tag: str = ""
     max_tokens: int = 0  # 0 = follow the mode default (4096, or 16384 intranet)
+    context_window_tokens: int = 0  # 0 = auto-infer from model name (default 128K)
     include_usage: bool = True
     reasoning_fields: tuple[str, ...] = ()
     deadline_seconds: float | None = None
@@ -173,6 +174,12 @@ class AgentModelSnapshot:
             _safe_int(self.max_tokens or _default_max_tokens(),
                       default=_default_max_tokens(), minimum=1,
                       maximum=_max_tokens_ceiling()),
+        )
+        from .token_estimator import normalize_context_window_tokens
+        object.__setattr__(
+            self,
+            "context_window_tokens",
+            normalize_context_window_tokens(self.context_window_tokens),
         )
         object.__setattr__(self, "include_usage", _safe_bool(self.include_usage, default=True))
         raw_reasoning_fields = self.reasoning_fields
@@ -248,6 +255,7 @@ class AgentModelSnapshot:
             "ssl_verify": self.ssl_verify,
             "app_tag": self.app_tag,
             "max_tokens": self.max_tokens,
+            "context_window_tokens": self.context_window_tokens,
             "include_usage": self.include_usage,
             "reasoning_fields": list(self.reasoning_fields),
             "max_reasoning_bytes": self.max_reasoning_bytes,
@@ -360,6 +368,7 @@ def _profile_from_raw(model_config_id: str, raw: Mapping[str, Any], *, require_e
         ssl_verify=data.get("ssl_verify", True),
         app_tag="" if provider == "deepseek" else data.get("app_tag", ""),
         max_tokens=raw_max_tokens,
+        context_window_tokens=data.get("context_window_tokens", data.get("max_context_tokens", 0)),
         include_usage=data.get("include_usage", True),
         reasoning_fields=tuple(reasoning_fields),
         max_reasoning_bytes=data.get(
@@ -399,6 +408,7 @@ def _profile_from_raw(model_config_id: str, raw: Mapping[str, Any], *, require_e
     private_config["timeout_seconds"] = snapshot.timeout_seconds
     private_config["deadline_seconds"] = snapshot.deadline_seconds
     private_config["max_tokens"] = snapshot.max_tokens
+    private_config["context_window_tokens"] = snapshot.context_window_tokens
     private_config["ssl_verify"] = snapshot.ssl_verify
     if provider == "deepseek":
         private_config["app_tag"] = ""

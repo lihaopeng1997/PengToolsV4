@@ -110,9 +110,11 @@ class AutoCompactingContextPlanner(ContextPlanner):
             replace(self.limits, input_token_limit=max(1, ceiling - reserve)),
             estimator=self.estimator,
         )
-        # Compact down to 50% watermark in one shot to preserve KV-Cache stability on following turns.
+        # Compact down to 50% watermark for legacy byte budgets, or 60% watermark
+        # for token-window budgets so recently read files are not prematurely evicted.
+        soft_target = max(1, (ceiling // 2) if is_byte_estimator else (ceiling * 3 // 5))
         soft = ContextPlanner(
-            replace(self.limits, input_token_limit=max(1, ceiling // 2)),
+            replace(self.limits, input_token_limit=soft_target),
             estimator=self.estimator,
         )
 
@@ -160,9 +162,59 @@ class AutoCompactingContextPlanner(ContextPlanner):
         # exceed the ceiling. Do not hide or reinterpret that live instruction.
         return base if base.status == 'ready' else best
 
+    def downshift_context_window(self, new_window_tokens: int) -> bool:
+        """Dynamically shrink the context window after a gateway HTTP 400 overflow."""
+        try:
+            target = max(8_192, int(new_window_tokens))
+        except (TypeError, ValueError):
+            return False
+        current = self.limits.context_window_tokens or self.limits.input_token_limit
+        if target >= current:
+            target = max(8_192, int(current * 0.6))
+        if target >= current:
+            return False
+        reserve = min(self.limits.output_reserve_tokens, max(1024, target // 4))
+        margin = min(self.limits.safety_margin_tokens, max(512, target // 16))
+        new_input = max(2048, target - reserve - margin)
+        self.limits = ContextLimits(
+            input_token_limit=new_input,
+            context_window_tokens=target if self.limits.context_window_tokens is not None else None,
+            output_reserve_tokens=reserve,
+            safety_margin_tokens=margin,
+            adapter_private_reserve_tokens=self.limits.adapter_private_reserve_tokens,
+        )
+        return True
+
 
 def default_context_planner(*, input_token_limit: int = DEFAULT_CONTEXT_INPUT_BYTES, output_reserve_tokens=4096):
     return AutoCompactingContextPlanner(ContextLimits(
         input_token_limit=input_token_limit,
         output_reserve_tokens=output_reserve_tokens,
     ))
+
+
+def token_context_planner(
+    *,
+    context_window_tokens: int = 128_000,
+    output_reserve_tokens: int = 4096,
+    safety_margin_tokens: int = 2048,
+    window_known: bool = True,
+    estimator=None,
+) -> AutoCompactingContextPlanner:
+    """Create a token-based adaptive context planner backed by ``WeightedCharTokenEstimator``."""
+    from .token_estimator import WeightedCharTokenEstimator, normalize_context_window_tokens
+
+    window = normalize_context_window_tokens(context_window_tokens) or 128_000
+    reserve = max(1024, min(int(output_reserve_tokens or 4096), window // 4))
+    margin = max(512, min(int(safety_margin_tokens or 2048), window // 16))
+    input_limit = max(2048, window - reserve - margin)
+    est = estimator if estimator is not None else WeightedCharTokenEstimator()
+    return AutoCompactingContextPlanner(
+        ContextLimits(
+            input_token_limit=input_limit,
+            context_window_tokens=window if window_known else None,
+            output_reserve_tokens=reserve,
+            safety_margin_tokens=margin,
+        ),
+        estimator=est,
+    )

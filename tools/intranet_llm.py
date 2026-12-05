@@ -56,6 +56,8 @@ DEFAULT_AI_LOCAL = {
     'token': '',
     'app_tag': '',
     'max_tokens': 8192,
+    # Optional model context window in tokens (0 = auto-infer by model name, default 128K).
+    'context_window_tokens': 0,
     'project_id': 'prpcar',
     'supports_vision': False,
     # Data-center Agent declarations are opt-in.  These fields are metadata
@@ -298,6 +300,10 @@ def normalize_ai_local(raw) -> dict:
                 default=CHAT_DEFAULT_MAX_TOKENS,
                 ceiling=AGENT_MAX_TOKENS_CEILING,
             )
+        from tools.agent_core.token_estimator import normalize_context_window_tokens
+        result['context_window_tokens'] = normalize_context_window_tokens(
+            raw.get('context_window_tokens', raw.get('max_context_tokens', 0))
+        )
         try:
             result['timeout_seconds'] = max(5, min(300, int(raw.get('timeout_seconds') or 120)))
         except (TypeError, ValueError):

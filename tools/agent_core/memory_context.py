@@ -20,7 +20,7 @@ def model_profile_revision(config: dict) -> str:
     """
     public = {key: config.get(key) for key in (
         'id', 'model', 'provider', 'agent_capability', 'capability',
-        'max_tokens', 'ssl_verify', 'response_format', 'enabled',
+        'max_tokens', 'context_window_tokens', 'ssl_verify', 'response_format', 'enabled',
     )}
     try:
         route = urlsplit(str(config.get('base_url') or ''))
@@ -43,6 +43,17 @@ class MemoryContextPlanner:
         self.binding = binding
         self.previous = previous
         self.memory = None
+
+    @property
+    def estimator(self):
+        return getattr(self.planner, 'estimator', None)
+
+    def downshift_context_window(self, new_window_tokens: int) -> bool:
+        fn = getattr(self.planner, 'downshift_context_window', None)
+        changed = bool(fn(new_window_tokens)) if callable(fn) else False
+        if changed:
+            self.limits = self.planner.limits
+        return changed
 
     def plan(self, *, system_prompt, messages, tools, pending=False):
         base = self.planner.plan(system_prompt=system_prompt, messages=messages,

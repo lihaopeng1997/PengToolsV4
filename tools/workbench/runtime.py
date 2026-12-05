@@ -11,7 +11,8 @@ import threading
 import uuid
 from typing import Any
 
-from tools.agent_core.auto_context import default_context_planner
+from tools.agent_core.auto_context import default_context_planner, token_context_planner
+from tools.agent_core.token_estimator import infer_context_window_tokens
 from tools.app_logging import get_logger, log_failure
 from tools.sql_guard import redact_error
 
@@ -1068,13 +1069,19 @@ def _context_budget_progress_json(payload) -> str | None:
         'context_window_known', 'output_reserve', 'messages_kept',
         'messages_dropped', 'reason',
     }
-    if type(payload) is not dict or set(payload) != expected:
+    optional_keys = {
+        'instructions_tokens', 'conversation_tokens', 'context_window_tokens',
+        'calibrated', 'actual_prompt_tokens',
+    }
+    if type(payload) is not dict or not expected.issubset(payload) or not set(payload).issubset(expected | optional_keys):
         return None
     status = payload.get('context_status')
     if type(status) is not str or status not in {'ready', 'blocked', 'deferred'}:
         return None
     estimate_kind = payload.get('estimate_kind')
-    if type(estimate_kind) is not str or estimate_kind not in {'heuristic_utf8_bytes', 'not_estimated'}:
+    if type(estimate_kind) is not str or estimate_kind not in {
+        'heuristic_utf8_bytes', 'offline_weighted_tokens', 'not_estimated',
+    }:
         return None
     if type(payload.get('context_window_known')) is not bool:
         return None
@@ -1110,8 +1117,9 @@ def _context_budget_progress_json(payload) -> str | None:
             or status == 'blocked' and reason not in blocked_reasons):
         return None
 
+    has_breakdown = any(k in payload for k in optional_keys)
     safe = {
-        'schema': 1,
+        'schema': 3 if has_breakdown else 1,
         'status': status,
         'estimate_kind': estimate_kind,
         'input_estimate': payload['input_estimate'],
@@ -1121,8 +1129,19 @@ def _context_budget_progress_json(payload) -> str | None:
         'messages_dropped': payload['messages_dropped'],
         'reason': reason,
     }
+    if has_breakdown:
+        for opt_int in ('instructions_tokens', 'conversation_tokens', 'context_window_tokens', 'actual_prompt_tokens'):
+            if opt_int in payload:
+                val = payload[opt_int]
+                if type(val) is not int or val < 0 or val > 10_000_000:
+                    return None
+                safe[opt_int] = val
+        if 'calibrated' in payload:
+            if type(payload['calibrated']) is not bool:
+                return None
+            safe['calibrated'] = payload['calibrated']
     encoded = json.dumps(safe, ensure_ascii=False, separators=(',', ':'), sort_keys=True)
-    if len(encoded.encode('utf-8')) > 512:
+    if len(encoded.encode('utf-8')) > 768:
         return None
     return encoded
 
@@ -1682,18 +1701,34 @@ def _run_workbench_turn_body(
         html_targets=html_target,
         verifier_id=skill_verifier_id,
     )
+    inferred_window = 128_000
     if context_planner is None:
-        configured_output = getattr(getattr(model_adapter, 'snapshot', None), 'max_tokens', None)
+        snap_obj = getattr(model_adapter, 'snapshot', None)
+        configured_output = getattr(snap_obj, 'max_tokens', None)
+        configured_window = (
+            getattr(snap_obj, 'context_window_tokens', 0)
+            or (config.get('context_window_tokens', 0) if isinstance(config, dict) else 0)
+        )
+        model_name_for_ctx = (
+            getattr(snap_obj, 'model', '')
+            or (config.get('model', '') if isinstance(config, dict) else '')
+        )
+        inferred_window, window_explicit = infer_context_window_tokens(model_name_for_ctx, configured_window)
         output_reserve = (
-            min(4096, configured_output)
+            min(8192, configured_output, max(1024, inferred_window // 4))
             if type(configured_output) is int and configured_output > 0 else 4096
         )
-        context_planner = default_context_planner(output_reserve_tokens=output_reserve)
+        context_planner = token_context_planner(
+            context_window_tokens=inferred_window,
+            output_reserve_tokens=output_reserve,
+            window_known=True,
+        )
     memory_planner = None
     if memory_binding is not None:
         from tools.agent_core.memory_context import MemoryContextPlanner
         memory_planner = MemoryContextPlanner(context_planner, memory_binding, context_memory)
         context_planner = memory_planner
+    effective_run_input_chars = max(MAX_RUN_INPUT_CHARS, inferred_window * 4 * MAX_TOOL_ROUNDS)
     try:
         runner = AgentRunner(
             model_adapter,
@@ -1703,8 +1738,8 @@ def _run_workbench_turn_body(
                 max_model_turns=MAX_TOOL_ROUNDS,
                 max_tool_calls=MAX_TOOL_CALLS,
                 max_duration_s=MAX_RUN_SECONDS,
-                max_bytes=MAX_RUN_INPUT_CHARS + 4 * 1024 * 1024,
-                max_input_chars=MAX_RUN_INPUT_CHARS,
+                max_bytes=effective_run_input_chars + 4 * 1024 * 1024,
+                max_input_chars=effective_run_input_chars,
                 max_output_tokens=MAX_TOOL_ROUNDS * 8192,
             ),
             cancellation=token,

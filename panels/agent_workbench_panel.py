@@ -50,7 +50,14 @@ from tools.agent_runtime import (
 from tools.intranet_llm import list_enabled_items
 from tools.sql_guard import redact_error
 from ui.agent_host import GLOBAL_WORKSPACE_GATE, LosslessEventQueue
-from ui.chat_kit import ChatView, InlineApprovalCard, ToolStepLine, install_ime_enter_guard
+from ui.chat_kit import (
+    ChatView,
+    ContextUsageSnapshot,
+    ContextWindowPillButton,
+    InlineApprovalCard,
+    ToolStepLine,
+    install_ime_enter_guard,
+)
 from ui.confirm_dialog import confirm_action, show_error, show_warning
 from ui.data_center.agent_panel import empty_answer_text
 from ui.design_system import apply_button
@@ -63,6 +70,10 @@ _CONTEXT_BUDGET_KEYS = {
     'schema', 'status', 'estimate_kind', 'input_estimate',
     'context_window_known', 'output_reserve', 'messages_kept',
     'messages_dropped', 'reason',
+}
+_CONTEXT_BUDGET_V3_OPTIONAL_KEYS = {
+    'instructions_tokens', 'conversation_tokens', 'context_window_tokens',
+    'calibrated', 'actual_prompt_tokens',
 }
 _CONTEXT_BUDGET_V2_KEYS = {
     'schema', 'status', 'estimate_kind', 'request_byte_limit',
@@ -896,9 +907,13 @@ class AgentWorkbenchPanel(QWidget):
         self.stop_btn.clicked.connect(self._stop)
         self.stop_btn.hide()
 
+        self.context_meter_btn = ContextWindowPillButton(composer_container, language=self.language)
+        self._base_instruction_tokens_cache: int | None = None
+
         send_row.addWidget(self.add_attachment_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         send_row.addWidget(self.model_pill, 0, Qt.AlignmentFlag.AlignVCenter)
         send_row.addStretch(1)
+        send_row.addWidget(self.context_meter_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         send_row.addWidget(self.send_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         composer_l.addLayout(send_row)
 
@@ -1053,8 +1068,12 @@ class AgentWorkbenchPanel(QWidget):
         self.clear_ref_action.setText('清空附件' if zh else 'Clear attachments')
         self.input.setPlaceholderText('描述任务…（Enter 发送，Alt+Enter 换行）' if zh else 'Describe task… (Enter to send, Alt+Enter for newline)')
         self._update_exec_mode_options()
+        if hasattr(self, 'context_meter_btn'):
+            self.context_meter_btn.set_language(language)
         if self._context_budget_state is not None:
             self._show_context_budget_state(self._context_budget_state)
+        else:
+            self._refresh_context_meter_preview()
         self._sync_running_state()
 
     def _update_exec_mode_options(self):
@@ -1261,6 +1280,7 @@ class AgentWorkbenchPanel(QWidget):
         self.model_combo.blockSignals(False)
         if hasattr(self, 'model_pill'):
             self.model_pill.sync()
+        self._refresh_context_meter_preview()
 
     def _on_model_changed(self, idx: int = 0):
         data = self._current_model()
@@ -1269,6 +1289,7 @@ class AgentWorkbenchPanel(QWidget):
             s = load_settings()
             s['model_chat_last_model_id'] = data.get('id')
             save_settings(s)
+        self._refresh_context_meter_preview()
 
     def _current_model(self) -> dict | None:
         data = self.model_combo.currentData()
@@ -1676,7 +1697,7 @@ class AgentWorkbenchPanel(QWidget):
         if not isinstance(content, str):
             return None
         try:
-            if len(content.encode('utf-8')) > 512:
+            if len(content.encode('utf-8')) > 768:
                 return None
             payload = json.loads(content)
         except (TypeError, ValueError, UnicodeError):
@@ -1699,7 +1720,20 @@ class AgentWorkbenchPanel(QWidget):
                     or limit > _CONTEXT_BUDGET_MAX_REQUEST_BYTES):
                 return None
             return dict(payload)
-        if schema != 1 or set(payload) != _CONTEXT_BUDGET_KEYS:
+        if schema == 1:
+            if set(payload) != _CONTEXT_BUDGET_KEYS:
+                return None
+        elif schema == 3:
+            if not _CONTEXT_BUDGET_KEYS.issubset(payload) or not set(payload).issubset(_CONTEXT_BUDGET_KEYS | _CONTEXT_BUDGET_V3_OPTIONAL_KEYS):
+                return None
+            for opt_int in ('instructions_tokens', 'conversation_tokens', 'context_window_tokens', 'actual_prompt_tokens'):
+                if opt_int in payload:
+                    val = payload[opt_int]
+                    if type(val) is not int or val < 0 or val > 10_000_000:
+                        return None
+            if 'calibrated' in payload and type(payload['calibrated']) is not bool:
+                return None
+        else:
             return None
         status = payload.get('status')
         if type(status) is not str or status not in {'ready', 'blocked', 'deferred'}:
@@ -1742,17 +1776,88 @@ class AgentWorkbenchPanel(QWidget):
             return None
         return dict(payload)
 
+    def _estimate_base_instruction_tokens(self) -> int:
+        if self._base_instruction_tokens_cache is not None:
+            return self._base_instruction_tokens_cache
+        try:
+            from tools.agent_core.token_estimator import WeightedCharTokenEstimator
+            from tools.workbench.prompt_builder import TOOL_SCHEMAS, build_tool_system_prompt
+            est = WeightedCharTokenEstimator()
+            parts = est.breakdown_request(build_tool_system_prompt('', native_tools=True), (), TOOL_SCHEMAS)
+            self._base_instruction_tokens_cache = int(parts['instructions_tokens'])
+        except Exception:
+            self._base_instruction_tokens_cache = 2400
+        return self._base_instruction_tokens_cache
+
+    def _refresh_context_meter_preview(self) -> None:
+        if not hasattr(self, 'context_meter_btn'):
+            return
+        try:
+            from tools.agent_core.token_estimator import (
+                WeightedCharTokenEstimator,
+                infer_context_window_tokens,
+            )
+            cfg = self._current_model() or {}
+            win, explicit = infer_context_window_tokens(
+                str(cfg.get('model') or ''),
+                cfg.get('context_window_tokens', cfg.get('max_context_tokens', 0)),
+            )
+            est = WeightedCharTokenEstimator()
+            instr_tokens = self._estimate_base_instruction_tokens()
+            conv = self._active_conversation_of(self._workspace_session or {}) if self._workspace_session else None
+            msgs = list((conv or {}).get('messages') or [])
+            conv_tokens = sum(est.estimate_message(m) for m in msgs if isinstance(m, dict))
+            self.context_meter_btn.set_usage(ContextUsageSnapshot(
+                instructions_tokens=instr_tokens,
+                conversation_tokens=conv_tokens,
+                context_window_tokens=win,
+                calibrated=False,
+                compacted=False,
+                messages_dropped=0,
+                window_explicit=explicit,
+                status='ready',
+            ))
+        except Exception:
+            pass
+
     def _clear_context_budget_state(self):
         self._context_budget_state = None
         if hasattr(self, 'context_budget_label'):
             self.context_budget_label.clear()
             self.context_budget_label.setToolTip('')
             self.context_budget_label.hide()
+        self._refresh_context_meter_preview()
 
     def _show_context_budget_state(self, state):
         if not hasattr(self, 'context_budget_label'):
             return
         self._context_budget_state = dict(state)
+        if hasattr(self, 'context_meter_btn') and state.get('schema') in (1, 3):
+            from tools.agent_core.token_estimator import infer_context_window_tokens
+            cfg = self._current_model() or {}
+            default_win, explicit = infer_context_window_tokens(
+                str(cfg.get('model') or ''),
+                cfg.get('context_window_tokens', cfg.get('max_context_tokens', 0)),
+            )
+            win = int(state.get('context_window_tokens') or 0) or default_win
+            instr = int(state.get('instructions_tokens') or 0)
+            conv = int(state.get('conversation_tokens') or 0)
+            if instr == 0 and conv == 0:
+                est_val = int(state.get('input_estimate') or 0)
+                if state.get('estimate_kind') == 'heuristic_utf8_bytes':
+                    est_val = est_val // 3
+                instr = min(est_val, self._estimate_base_instruction_tokens())
+                conv = max(0, est_val - instr)
+            self.context_meter_btn.set_usage(ContextUsageSnapshot(
+                instructions_tokens=instr,
+                conversation_tokens=conv,
+                context_window_tokens=win,
+                calibrated=bool(state.get('calibrated', False)),
+                compacted=(state.get('reason') == 'auto_compacted' or int(state.get('messages_dropped') or 0) > 0),
+                messages_dropped=int(state.get('messages_dropped') or 0),
+                window_explicit=explicit or bool(state.get('context_window_known', False)),
+                status=str(state.get('status') or 'ready'),
+            ))
         zh = self.language == 'zh'
         if state.get('schema') == 2:
             short = '上下文受限 · 原文保留' if zh else 'Context limited · history kept'
@@ -2094,6 +2199,8 @@ class AgentWorkbenchPanel(QWidget):
         if ws_dir and os.path.isdir(ws_dir):
             self._surface_unattached_interrupted_runs(ws_dir, attached_run_ids)
         self._rendering_conversation = False
+        if self._context_budget_state is None:
+            self._refresh_context_meter_preview()
         if follow_tail:
             self._scroll_to_bottom()
         else:

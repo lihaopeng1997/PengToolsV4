@@ -86,6 +86,9 @@ class ContextPlan:
     window_known: bool
     output_reserve_tokens: int
     max_request_bytes: int | None = None
+    instructions_tokens: int = 0
+    conversation_tokens: int = 0
+    context_window_tokens: int | None = None
 
     def __post_init__(self) -> None:
         if self.status not in _VALID_STATUSES:
@@ -229,8 +232,8 @@ class ContextPlanner:
                 sanitized = [msg for idx, msg in enumerate(message_copy) if idx not in dropped_adj]
                 adj_est = self._estimate(prompt_copy, sanitized, tools_copy)
                 if adj_est is not None:
-                    return self._ready(sanitized, adj_est, len(dropped_adj))
-            return self._ready(message_copy, full_estimate, 0)
+                    return self._ready(sanitized, adj_est, len(dropped_adj), prompt_copy, tools_copy)
+            return self._ready(message_copy, full_estimate, 0, prompt_copy, tools_copy)
 
         # Pin system messages, the LATEST user message, explicit pinned_indexes,
         # the newest unit, and the newest complete tool exchange.
@@ -381,7 +384,7 @@ class ContextPlanner:
             if candidate_estimate is None:
                 return self._blocked("invalid_estimate", source_count)
             if candidate_estimate.tokens <= budget:
-                return self._ready(candidate, candidate_estimate, len(cleaned_removed))
+                return self._ready(candidate, candidate_estimate, len(cleaned_removed), prompt_copy, tools_copy)
 
         # A valid estimator should agree with the anchor estimate. Keep a
         # defensive block if an injected estimator is inconsistent.
@@ -429,7 +432,14 @@ class ContextPlanner:
             return None
         return result
 
-    def _ready(self, messages: list[dict[str, Any]], estimate: TokenEstimate, dropped: int) -> ContextPlan:
+    def _ready(
+        self,
+        messages: list[dict[str, Any]],
+        estimate: TokenEstimate,
+        dropped: int,
+        system_prompt: Any = None,
+        tools: Any = None,
+    ) -> ContextPlan:
         known = self.limits.context_window_tokens is not None
         request_byte_limit = None
         if (type(self.estimator) is ConservativeTokenEstimator
@@ -444,6 +454,17 @@ class ContextPlanner:
             reason = "trimmed_to_known_input_budget" if known else "trimmed_to_application_budget_window_unknown"
         else:
             reason = "within_known_input_budget" if known else "within_application_budget_window_unknown"
+        instructions_tokens = 0
+        conversation_tokens = 0
+        breakdown_fn = getattr(self.estimator, "breakdown_request", None)
+        if callable(breakdown_fn):
+            try:
+                parts = breakdown_fn(system_prompt, messages, tools)
+                instructions_tokens = max(0, int(parts.get("instructions_tokens") or 0))
+                conversation_tokens = max(0, int(parts.get("conversation_tokens") or 0))
+            except Exception:
+                instructions_tokens = 0
+                conversation_tokens = 0
         return ContextPlan(
             status="ready",
             messages=messages,
@@ -454,6 +475,9 @@ class ContextPlanner:
             window_known=known,
             output_reserve_tokens=self.limits.output_reserve_tokens,
             max_request_bytes=request_byte_limit,
+            instructions_tokens=instructions_tokens,
+            conversation_tokens=conversation_tokens,
+            context_window_tokens=self.limits.context_window_tokens,
         )
 
     def _blocked(self, reason: str, source_count: int) -> ContextPlan:

@@ -79,11 +79,19 @@ _TOOL_FAILURE_TEXT = {
 _MAX_TOOL_FORMAT_RETRIES = 2
 
 
+_INTERNAL_MALFORMED_DRAFT_MARKER = "<omitted_malformed_tool_call/>"
+_INTERNAL_PLACEHOLDER_MARKERS = frozenset({
+    _INTERNAL_MALFORMED_DRAFT_MARKER,
+    "[工具调用格式异常，未解析成功]",
+    "[空回复]",
+})
+
+
 def _bounded_assistant_draft(raw: str, *, head: int = 600, tail: int = 600) -> str:
     """Keep a bounded assistant draft so retry prompts preserve strict role alternation."""
     cleaned = str(raw or "").strip()
     if not cleaned:
-        return "[工具调用格式异常，未解析成功]"
+        return _INTERNAL_MALFORMED_DRAFT_MARKER
     if len(cleaned) <= head + tail + 32:
         return cleaned
     omitted = len(cleaned) - head - tail
@@ -410,14 +418,25 @@ class AgentRunner:
             for item in (source_messages or ())
         ])
         question = user_message or ""
-        transient_indexes: set[int] = set()
+        transient_msg_ids: set[int] = set()
+        repair_msg_ids: set[int] = set()
 
-        def append_transient(role: str, content: str) -> None:
-            transient_indexes.add(len(working_messages))
-            working_messages.append({"role": role, "content": content})
+        def append_transient(role: str, content: str, *, is_repair: bool = False) -> None:
+            msg = {"role": role, "content": content}
+            transient_msg_ids.add(id(msg))
+            if is_repair:
+                repair_msg_ids.add(id(msg))
+            working_messages.append(msg)
+
+        def clear_repair_transients() -> None:
+            if not repair_msg_ids:
+                return
+            working_messages[:] = [m for m in working_messages if id(m) not in repair_msg_ids]
+            transient_msg_ids.difference_update(repair_msg_ids)
+            repair_msg_ids.clear()
 
         def public_history() -> tuple[dict[str, Any], ...]:
-            return tuple(item for index, item in enumerate(working_messages) if index not in transient_indexes)
+            return tuple(item for item in working_messages if id(item) not in transient_msg_ids)
 
         if question and not (
             working_messages
@@ -697,6 +716,7 @@ class AgentRunner:
         try:
             unfinished_continuations = 0
             tool_format_repairs = 0
+            context_overflow_retries = 0
             announcement_continuations = 0
             total_announcement_continuations = 0
             tool_calls_executed_in_run = 0
@@ -716,8 +736,8 @@ class AgentRunner:
                 will_retry = tool_format_repairs < _MAX_TOOL_FORMAT_RETRIES
                 if will_retry:
                     tool_format_repairs += 1
-                    append_transient("assistant", _bounded_assistant_draft(raw_draft))
-                    append_transient("user", feedback)
+                    append_transient("assistant", _bounded_assistant_draft(raw_draft), is_repair=True)
+                    append_transient("user", feedback + "（请勿复述占位标记，直接重新调用工具或给出真实回答。）", is_repair=True)
                 details.update(
                     code="MODEL_FAILED", turn_index=turn_index, retry=tool_format_repairs,
                     completed_steps=sum(result.ok for result in tool_results),
@@ -770,12 +790,14 @@ class AgentRunner:
                 # Pruning the request must never erase the canonical transcript.
                 max_request_bytes = None
                 last_plan_estimate_tokens = 0
+                last_plan = None
                 if self.context_planner is not None:
                     plan = self.context_planner.plan(
                         system_prompt=input_repr,
                         messages=working_messages,
                         tools=definitions,
                     )
+                    last_plan = plan
                     last_plan_estimate_tokens = int(getattr(plan.estimate, "tokens", 0) or 0)
                     log_agent_event('context_plan', run_id=context.run_id,
                                     status=plan.status, reason=plan.reason,
@@ -783,7 +805,7 @@ class AgentRunner:
                                     limit_bytes=plan.max_request_bytes,
                                     messages_kept=plan.messages_kept,
                                     messages_dropped=plan.messages_dropped)
-                    emit(AgentEventType.BUDGET, {
+                    budget_event_payload: dict[str, Any] = {
                         "context_status": plan.status,
                         "estimate_kind": plan.estimate.kind,
                         "input_estimate": plan.estimate.tokens,
@@ -792,7 +814,20 @@ class AgentRunner:
                         "messages_kept": plan.messages_kept,
                         "messages_dropped": plan.messages_dropped,
                         "reason": plan.reason,
-                    })
+                    }
+                    if (
+                        plan.context_window_tokens is not None
+                        or plan.instructions_tokens > 0
+                        or plan.conversation_tokens > 0
+                    ):
+                        est_obj = getattr(self.context_planner, "estimator", None)
+                        budget_event_payload.update({
+                            "instructions_tokens": int(plan.instructions_tokens or 0),
+                            "conversation_tokens": int(plan.conversation_tokens or 0),
+                            "context_window_tokens": int(plan.context_window_tokens or 0),
+                            "calibrated": bool(getattr(est_obj, "observations", 0) > 0),
+                        })
+                    emit(AgentEventType.BUDGET, budget_event_payload)
                     if plan.messages_dropped > 0:
                         emit(AgentEventType.CONTEXT_COMPACTED, {
                             "turn_index": turn_index,
@@ -938,6 +973,30 @@ class AgentRunner:
                     if (isinstance(error, ModelTransportError) and not isinstance(error, ModelDeadlineExceeded)
                             and turn_text_parts):
                         return interrupted_response("".join(turn_text_parts))
+                    if isinstance(error, ModelTransportError) and self.context_planner is not None and context_overflow_retries < 2:
+                        from .token_estimator import is_context_overflow_hint, parse_context_length_from_error
+                        gw_hint = str(getattr(error, "gateway_hint", "") or "")
+                        if is_context_overflow_hint(getattr(error, "status_code", None), str(error), gw_hint):
+                            parsed_limit = parse_context_length_from_error(f"{error} {gw_hint}")
+                            downshift_fn = getattr(self.context_planner, "downshift_context_window", None)
+                            if callable(downshift_fn):
+                                current_win = (
+                                    getattr(last_plan, "context_window_tokens", None)
+                                    or getattr(getattr(self.context_planner, "limits", None), "context_window_tokens", None)
+                                    or getattr(getattr(self.context_planner, "limits", None), "input_token_limit", 65_536)
+                                )
+                                target_win = parsed_limit if parsed_limit else max(16_384, int(current_win * 0.55))
+                                if downshift_fn(target_win):
+                                    context_overflow_retries += 1
+                                    log_agent_event(
+                                        'context_window_downshift',
+                                        run_id=context.run_id,
+                                        turn_index=turn_index,
+                                        retry=context_overflow_retries,
+                                        input_estimate=last_plan_estimate_tokens,
+                                        limit_bytes=target_win,
+                                    )
+                                    continue
                     details = None
                     if isinstance(error, MalformedToolCallError):
                         argument_bytes = max(error.argument_bytes or 0, streamed_argument_bytes)
@@ -1025,7 +1084,31 @@ class AgentRunner:
                     calibrator = getattr(est_obj, "calibrate", None)
                     if callable(calibrator):
                         try:
-                            calibrator(last_plan_estimate_tokens, int(prompt_tokens))
+                            actual_pt = int(prompt_tokens)
+                            calibrator(last_plan_estimate_tokens, actual_pt)
+                            if actual_pt > 0 and last_plan is not None and (
+                                last_plan.context_window_tokens is not None
+                                or last_plan.instructions_tokens > 0
+                                or last_plan.conversation_tokens > 0
+                            ):
+                                est_total = max(1, int(last_plan.instructions_tokens) + int(last_plan.conversation_tokens))
+                                instr_real = min(actual_pt, max(0, int(round(actual_pt * (last_plan.instructions_tokens / est_total)))))
+                                conv_real = max(0, actual_pt - instr_real)
+                                emit(AgentEventType.BUDGET, {
+                                    "context_status": last_plan.status,
+                                    "estimate_kind": last_plan.estimate.kind,
+                                    "input_estimate": actual_pt,
+                                    "context_window_known": last_plan.window_known,
+                                    "output_reserve": last_plan.output_reserve_tokens,
+                                    "messages_kept": last_plan.messages_kept,
+                                    "messages_dropped": last_plan.messages_dropped,
+                                    "reason": last_plan.reason,
+                                    "instructions_tokens": instr_real,
+                                    "conversation_tokens": conv_real,
+                                    "context_window_tokens": int(last_plan.context_window_tokens or 0),
+                                    "calibrated": True,
+                                    "actual_prompt_tokens": actual_pt,
+                                })
                         except (TypeError, ValueError):
                             pass
 
@@ -1062,9 +1145,9 @@ class AgentRunner:
                         will_retry = tool_format_repairs < _MAX_TOOL_FORMAT_RETRIES
                         if will_retry:
                             tool_format_repairs += 1
-                            append_transient("assistant", _bounded_assistant_draft(source))
+                            append_transient("assistant", _bounded_assistant_draft(source), is_repair=True)
                             repair = _REPAIR_PARSE if failure == "parse_failed" else _REPAIR_REJECTED
-                            append_transient("user", repair)
+                            append_transient("user", repair, is_repair=True)
                             emit("tool_format_error", {
                                 "code": "MODEL_FAILED",
                                 "failure_kind": failure,
@@ -1136,6 +1219,21 @@ class AgentRunner:
                         )
                     if turn.response_complete is False or finish_reason == "content_filter":
                         return interrupted_response(visible_text, turn.finish_reason)
+
+                    # Guard against weak models parroting internal retry placeholders as final answer.
+                    if str(visible_text or "").strip() in _INTERNAL_PLACEHOLDER_MARKERS:
+                        if unfinished_continuations < 2:
+                            unfinished_continuations += 1
+                            clear_repair_transients()
+                            if working_messages and working_messages[-1].get("role") == "user":
+                                append_transient("assistant", "(retrying answer)", is_repair=True)
+                            append_transient(
+                                "user",
+                                "刚才的回复仅为内部占位符，请直接根据已读取的代码和工具结果给出完整回答，不要输出任何占位标记。",
+                                is_repair=True,
+                            )
+                            continue
+                        visible_text = ""
 
                     snapshot = TurnLoopSnapshot(
                         turn_index=turn_index,
@@ -1266,8 +1364,9 @@ class AgentRunner:
                     calls = tuple(normalized_calls)
 
                 # Model made real tool calls in this turn: reset consecutive
-                # announcement / empty-output retry counters so multi-step code
-                # exploration does not exhaust its continuation budget early.
+                # announcement / empty-output retry counters and purge transient
+                # format-repair messages so recovered retries never poison later turns.
+                clear_repair_transients()
                 announcement_continuations = 0
                 unfinished_continuations = 0
                 tool_calls_executed_in_run += len(calls)

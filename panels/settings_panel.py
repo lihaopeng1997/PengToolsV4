@@ -765,6 +765,20 @@ class SettingsPanel(QWidget):
         self.ai_agent_capability.addItem('仅文本 / 草稿', 'text_only')
         size_enum_combo(self.ai_agent_capability, min_w=200, max_w=300)
         self.ai_agent_capability_label = QLabel()
+        self.ai_context_window = QComboBox()
+        for label, val in (
+            ('自动识别（默认 128K）', 0),
+            ('32K tokens', 32_000),
+            ('64K tokens', 64_000),
+            ('128K tokens', 128_000),
+            ('200K tokens', 200_000),
+            ('256K tokens', 256_000),
+            ('512K tokens', 512_000),
+            ('1M tokens', 1_000_000),
+        ):
+            self.ai_context_window.addItem(label, val)
+        size_enum_combo(self.ai_context_window, min_w=200, max_w=300)
+        self.ai_context_window_label = QLabel()
         self.ai_agent_reasoning_fields = QLineEdit()
         self.ai_agent_reasoning_fields.setPlaceholderText('reasoning_content, reasoning_summary')
         size_line(self.ai_agent_reasoning_fields, 'std')
@@ -889,6 +903,7 @@ class SettingsPanel(QWidget):
         advanced_outer.setContentsMargins(0, 0, 0, 0)
         advanced_outer.addLayout(ai_advanced_form)
         ai_advanced_form.addRow(self.ai_agent_capability_label, self.ai_agent_capability)
+        ai_advanced_form.addRow(self.ai_context_window_label, self.ai_context_window)
         ai_advanced_form.addRow(self.ai_agent_reasoning_fields_label, self.ai_agent_reasoning_fields)
         ai_advanced_form.addRow(self.ai_agent_deadline_seconds_label, self.ai_agent_deadline_seconds)
         ai_advanced_form.addRow(self.ai_agent_max_turn_seconds_label, self.ai_agent_max_turn_seconds)
@@ -1665,6 +1680,13 @@ class SettingsPanel(QWidget):
         )
         capability_index = self.ai_agent_capability.findData(capability)
         self.ai_agent_capability.setCurrentIndex(capability_index if capability_index >= 0 else 0)
+        from tools.agent_core.token_estimator import format_token_count, normalize_context_window_tokens
+        ctx_win = normalize_context_window_tokens(cfg.get('context_window_tokens', cfg.get('max_context_tokens', 0)))
+        ctx_idx = self.ai_context_window.findData(ctx_win)
+        if ctx_idx < 0 and ctx_win > 0:
+            self.ai_context_window.addItem(f'{format_token_count(ctx_win, exact_round=True)} tokens', ctx_win)
+            ctx_idx = self.ai_context_window.count() - 1
+        self.ai_context_window.setCurrentIndex(ctx_idx if ctx_idx >= 0 else 0)
         reasoning_fields = normalize_agent_reasoning_fields(
             cfg.get('agent_reasoning_fields', cfg.get('reasoning_fields', ()))
         )
@@ -1860,6 +1882,7 @@ class SettingsPanel(QWidget):
             'api_protocol': self.ai_protocol.currentData() or 'openai',
             'enabled': self.ai_enabled.isChecked(),
             'agent_capability': normalize_agent_capability(self.ai_agent_capability.currentData()),
+            'context_window_tokens': int(self.ai_context_window.currentData() or 0),
             'agent_reasoning_fields': normalize_agent_reasoning_fields(
                 self.ai_agent_reasoning_fields.text().split(',')
             ),
@@ -2942,6 +2965,13 @@ class SettingsPanel(QWidget):
         for index, (zh_text, en_text) in enumerate(capability_labels):
             self.ai_agent_capability.setItemText(index, zh_text if zh else en_text)
         self.ai_agent_capability_label.setText('Agent 能力声明' if zh else 'Agent capability')
+        self.ai_context_window_label.setText('上下文窗口' if zh else 'Context window')
+        self.ai_context_window.setItemText(0, '自动识别（默认 128K）' if zh else 'Auto-detect (default 128K)')
+        self.ai_context_window.setToolTip(
+            '配置模型的最大上下文窗口（tokens）；默认自动识别（约 128K），若服务端返回超长错误会自动降档压缩。'
+            if zh else
+            'Configured model context window in tokens; defaults to auto-detect (128K) with automatic downshift on overflow.'
+        )
         self.ai_agent_capability.setToolTip(
             '仅按此处的明确声明选择请求协议；探测不会自动改变能力。unknown 不会启用工具调用。'
             if zh else

@@ -665,8 +665,15 @@ class ModelStreamParser:
 
         raw_id = call.get("id", call.get("call_id"))
         call_id = str(raw_id).strip() if raw_id is not None and str(raw_id).strip() else ""
+        incoming_frag = function.get("arguments", call.get("arguments"))
+        has_frag = (
+            bool(incoming_frag)
+            if isinstance(incoming_frag, (Mapping, list))
+            else (isinstance(incoming_frag, str) and bool(incoming_frag))
+        )
 
         state: _ToolAccumulator | None = None
+        preserve_existing_id = False
         current = self._tools.get(index)
         existing_by_id = self._tools_by_id.get(call_id) if call_id else None
         if (
@@ -675,7 +682,6 @@ class ModelStreamParser:
         ):
             # Guard against gateways reusing a dummy `id` (e.g. "call_0") for a
             # second complete tool call frame after the first call's JSON closed.
-            incoming_frag = function.get("arguments", call.get("arguments"))
             prev_raw = existing_by_id.arguments.strip()
             is_new_call_reusing_id = False
             if name and prev_raw and isinstance(incoming_frag, (str, Mapping)):
@@ -701,8 +707,25 @@ class ModelStreamParser:
         elif call_id and current.call_id and current.call_id != call_id:
             # Parallel tool calls on vLLM/OneAPI/Qwen gateways often reuse
             # `index=0` (or omit `index`) while supplying a new `id`.
-            # Allocate a fresh accumulator slot instead of failing the turn.
-            state = self._new_tool_accumulator(index)
+            # However, gateways may also send an empty flush/keepalive frame or
+            # regenerate a fresh `id` mid-stream for argument continuations.
+            if not name and not has_frag:
+                return []
+            if not name and current.name:
+                prev_raw = current.arguments.strip()
+                prev_complete = False
+                if prev_raw:
+                    try:
+                        prev_complete = isinstance(json.loads(prev_raw, strict=False), Mapping)
+                    except (TypeError, ValueError):
+                        prev_complete = False
+                if not prev_complete:
+                    state = current
+                    preserve_existing_id = True
+                else:
+                    state = self._new_tool_accumulator(index)
+            else:
+                state = self._new_tool_accumulator(index)
         elif name and current.name and current.name != name and current.arguments.strip():
             # Arguments for the previous call on this index already arrived;
             # a new function name starts a distinct sequential tool call.
@@ -710,7 +733,7 @@ class ModelStreamParser:
         else:
             state = current
 
-        if call_id:
+        if call_id and not preserve_existing_id:
             state.call_id = call_id
             self._tools_by_id[call_id] = state
 
@@ -865,11 +888,15 @@ class ModelStreamParser:
         by_id: dict[str, str] = {}
         seen_raw_exact: dict[str, set[str]] = {}
         accumulators = self._tool_list if self._tool_list else sorted(self._tools.values(), key=lambda item: item.order)
+        has_any_named_call = any(bool(item.name.strip()) for item in accumulators)
         for state in accumulators:
             clean_name = state.name.strip()
             raw = state.arguments.strip()
-            if not clean_name and not raw and not state.call_id:
-                continue
+            if not clean_name and not raw:
+                if not state.call_id or has_any_named_call:
+                    # Drop empty gateway/vLLM stub frames (name="", arguments="") when
+                    # at least one real tool call was streamed in the same batch.
+                    continue
             argument_bytes = _utf8_size(state.arguments)
             if not clean_name:
                 raise ToolArgumentsError(
