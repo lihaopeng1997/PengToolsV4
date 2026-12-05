@@ -1341,6 +1341,7 @@ class AgentWorkbenchPanel(QWidget):
         save_workspace(self._workspace_session)
         self._set_workspace_dir_label(path)
         self._refresh_tree(path)
+        self._render_conversation(self._workspace_session, self._active_conversation_of(self._workspace_session))
         self._refresh_space_tree(select_ws_id=self._workspace_session.get('id'))
 
     def _refresh_tree(self, workspace_dir: str):
@@ -2179,6 +2180,7 @@ class AgentWorkbenchPanel(QWidget):
             self._workspace_session = updated
             self._set_workspace_dir_label(path)
             self._refresh_tree(path)
+            self._render_conversation(updated, self._active_conversation_of(updated))
         self._refresh_space_tree(select_ws_id=ws_id)
 
     def _delete_workspace(self, ws_id: str):
@@ -3025,10 +3027,16 @@ class AgentWorkbenchPanel(QWidget):
         rid = str(run_id or '').strip()
         if not rid or not ws_dir:
             return
+        ws_real = os.path.normcase(os.path.realpath(os.path.abspath(ws_dir)))
         entry = self._run_checkpoints.get(rid)
-        cp = entry[1] if entry is not None else ShadowCheckpointManager.open_existing(rid, ws_dir)
-        if cp is None or not cp.has_valid_backup() or not cp.touched_files:
-            self._run_checkpoints.pop(rid, None)
+        cp = None
+        if entry is not None:
+            cached_ws = os.path.normcase(os.path.realpath(os.path.abspath(str(entry[0] or '')))) if entry[0] else ''
+            if cached_ws == ws_real:
+                cp = entry[1]
+        if cp is None:
+            cp = ShadowCheckpointManager.open_existing(rid, ws_dir)
+        if cp is None or not cp.has_valid_backup(expected_workspace_dir=ws_dir) or not cp.touched_files:
             return
         self._run_checkpoints[rid] = (ws_dir, cp)
         bubble.set_rollback_run(rid, zh=(self.language == 'zh'), file_count=len(cp.touched_files))
@@ -3066,9 +3074,21 @@ class AgentWorkbenchPanel(QWidget):
         zh = self.language == 'zh'
         rid = str(run_id or '')
         sender_bubble = self.sender()
+        cur_ws_dir = str((self._workspace_session or {}).get('workspace_dir') or '')
+        cur_ws_norm = os.path.normcase(os.path.realpath(os.path.abspath(cur_ws_dir))) if cur_ws_dir else ''
         entry = self._run_checkpoints.get(rid)
+        if entry is not None and cur_ws_norm:
+            cached_ws_norm = os.path.normcase(os.path.realpath(os.path.abspath(str(entry[0] or '')))) if entry[0] else ''
+            if cached_ws_norm and cached_ws_norm != cur_ws_norm:
+                show_warning(
+                    self,
+                    '撤销本轮修改' if zh else 'Undo run changes',
+                    '当前工作区目录已切换，该轮备份归属原工作区目录，不能恢复到当前目录；切回原目录后仍可撤回。'
+                    if zh else
+                    'Workspace directory changed; this backup belongs to the original directory. Switch back to roll back.',
+                )
+                return
         if entry is None:
-            cur_ws_dir = str((self._workspace_session or {}).get('workspace_dir') or '')
             cp = ShadowCheckpointManager.open_existing(rid, cur_ws_dir) if cur_ws_dir else None
             if cp is not None:
                 entry = (cur_ws_dir, cp)
@@ -3082,11 +3102,19 @@ class AgentWorkbenchPanel(QWidget):
             show_warning(
                 self,
                 self._title(),
-                '未找到该轮运行的影子备份记录（可能已过期被清理）。' if zh else 'No checkpoint found for this run (may have expired).',
+                '未找到匹配当前工作区的影子备份记录（可能已过期或归属其他目录）。'
+                if zh else
+                'No matching checkpoint found for the current workspace directory.',
             )
             return
         ws_dir, checkpoint = entry
-        if hasattr(checkpoint, 'has_valid_backup') and not checkpoint.has_valid_backup():
+        if cur_ws_dir:
+            ws_dir = cur_ws_dir
+        valid_backup = (
+            checkpoint.has_valid_backup(expected_workspace_dir=ws_dir)
+            if hasattr(checkpoint, 'has_valid_backup') else True
+        )
+        if not valid_backup:
             self._run_checkpoints.pop(rid, None)
             if sender_bubble is not None and hasattr(sender_bubble, 'mark_rollback_expired'):
                 try:
@@ -3096,9 +3124,9 @@ class AgentWorkbenchPanel(QWidget):
             show_warning(
                 self,
                 '撤销本轮修改' if zh else 'Undo run changes',
-                '该轮影子备份已过期或原件校验缺失，已撤下撤回入口。'
+                '该轮影子备份已过期、工作区目录不匹配或原件校验缺失，已撤下撤回入口。'
                 if zh else
-                'Checkpoint backup for this run has expired or is missing; rollback entry withdrawn.',
+                'Checkpoint backup is expired, mismatched, or missing; rollback entry withdrawn.',
             )
             return
 

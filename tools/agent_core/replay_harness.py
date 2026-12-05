@@ -597,7 +597,7 @@ def _replay_workbench(name: str, spec: Mapping[str, Any], expect: Mapping[str, A
     with VirtualWorkspace(initial_files) as ws, tempfile.TemporaryDirectory(prefix='pengtools_ckpt_') as ckpt_tmp:
         before_snap = ws.snapshot()
         ckpt = (
-            ShadowCheckpointManager(f'replay-{name}', checkpoint_root=ckpt_tmp)
+            ShadowCheckpointManager(f'replay-{name}', workspace_dir=ws.root, checkpoint_root=ckpt_tmp)
             if rollback_after
             else None
         )

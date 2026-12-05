@@ -9,6 +9,7 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -18,6 +19,7 @@ from .sandbox import (
     _is_within_workspace,
     _now,
     _quarantine_and_delete_file,
+    _quarantine_swap_restore_file,
     validate_path,
 )
 
@@ -45,6 +47,69 @@ def _root_lock(root_dir: str) -> threading.RLock:
             lock = threading.RLock()
             _ROOT_LOCKS[key] = lock
         return lock
+
+
+class _CrossProcessDirLock:
+    """Reentrant thread + cross-process advisory lock over ``<root_dir>/.checkpoints.lock``."""
+
+    def __init__(self, root_dir: str) -> None:
+        self.root_dir = os.path.abspath(root_dir)
+        self._tlock = _root_lock(self.root_dir)
+        self._lock_path = os.path.join(self.root_dir, '.checkpoints.lock')
+        self._depth = 0
+        self._fh = None
+
+    def __enter__(self):
+        self._tlock.acquire()
+        if self._depth == 0:
+            try:
+                os.makedirs(self.root_dir, exist_ok=True)
+                fh = open(self._lock_path, 'a+b')
+                if os.name == 'nt':
+                    import msvcrt
+                    fh.seek(0)
+                    if os.fstat(fh.fileno()).st_size == 0:
+                        fh.write(b'\0')
+                        fh.flush()
+                    fh.seek(0)
+                    deadline = time.monotonic() + 10.0
+                    while True:
+                        try:
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                            break
+                        except OSError:
+                            if time.monotonic() >= deadline:
+                                raise
+                            time.sleep(0.01)
+                else:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                self._fh = fh
+            except OSError:
+                self._fh = None
+        self._depth += 1
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._depth = max(0, self._depth - 1)
+        if self._depth == 0 and self._fh is not None:
+            fh = self._fh
+            self._fh = None
+            try:
+                if os.name == 'nt':
+                    import msvcrt
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                fh.close()
+            except OSError:
+                pass
+        self._tlock.release()
 
 
 def _pin_run_dir(root_dir: str, run_dir: str) -> None:
@@ -210,25 +275,38 @@ class ShadowCheckpointManager:
     ) -> None:
         safe_id = ''.join(ch for ch in str(run_id or '') if ch.isalnum() or ch in ('-', '_'))[:64] or 'run'
         self.run_id = safe_id
-        self.workspace_dir = (
+        requested_ws = (
             os.path.realpath(os.path.abspath(str(workspace_dir)))
             if workspace_dir else ''
         )
+        self.workspace_dir = requested_ws
         self.root_dir = os.path.abspath(checkpoint_root or _default_checkpoints_root())
         self.run_dir = os.path.join(self.root_dir, self.run_id)
         self.manifest_path = os.path.join(self.run_dir, 'manifest.json')
-        self.max_run_bytes = max(1024, int(max_run_bytes))
         self.max_total_runs = max(1, int(max_total_runs))
-        self.max_total_bytes = max(self.max_run_bytes, int(max_total_bytes))
-        self._lock = _root_lock(self.root_dir)
+        self.max_total_bytes = max(1024, int(max_total_bytes))
+        self.max_run_bytes = min(max(1024, int(max_run_bytes)), self.max_total_bytes)
+        self._lock = _CrossProcessDirLock(self.root_dir)
         self._entries: dict[str, dict[str, Any]] = {}
         self._order: list[str] = []
         self._bytes_used = 0
         self._status: str = 'active' if active else 'completed'
         self._pinned = False
+        self._manifest_loaded = False
+        self._manifest_corrupt = False
+        self._manifest_run_id = ''
+        self._manifest_workspace_dir = ''
+        self._workspace_mismatch = False
         self.last_error: str = ''
         self._load_existing()
-        if active:
+        if (
+            self._manifest_loaded
+            and requested_ws
+            and self._manifest_workspace_dir
+            and os.path.normcase(requested_ws) != os.path.normcase(self._manifest_workspace_dir)
+        ):
+            self._workspace_mismatch = True
+        if active and not self._manifest_corrupt and not self._workspace_mismatch:
             self.mark_active()
 
     def mark_active(self) -> None:
@@ -264,22 +342,37 @@ class ShadowCheckpointManager:
             return self._pinned
 
     def _load_existing(self) -> None:
+        self._manifest_loaded = False
+        self._manifest_corrupt = False
+        self._manifest_run_id = ''
+        self._manifest_workspace_dir = ''
         if not os.path.isfile(self.manifest_path):
             return
         try:
             with open(self.manifest_path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if not isinstance(data, dict):
+                self._manifest_corrupt = True
                 return
-            if not self.workspace_dir and data.get('workspace_dir'):
-                self.workspace_dir = str(data.get('workspace_dir') or '')
+            self._manifest_loaded = True
+            self._manifest_run_id = str(data.get('run_id') or '').strip()
+            raw_ws = str(data.get('workspace_dir') or '').strip()
+            persisted_ws = os.path.realpath(os.path.abspath(raw_ws)) if raw_ws else ''
+            self._manifest_workspace_dir = persisted_ws
+            # Persisted manifest workspace_dir is authoritative; never let a caller override it.
+            self.workspace_dir = persisted_ws
             if data.get('status'):
                 self._status = str(data.get('status'))
+            raw_entries = data.get('entries')
+            if not isinstance(raw_entries, list):
+                self._manifest_corrupt = True
+                return
             self._entries.clear()
             self._order.clear()
             self._bytes_used = 0
-            for item in data.get('entries') or ():
+            for item in raw_entries:
                 if not isinstance(item, dict) or not item.get('rel_path'):
+                    self._manifest_corrupt = True
                     continue
                 key = _norm_rel_key(item['rel_path'])
                 self._entries[key] = dict(item)
@@ -287,7 +380,7 @@ class ShadowCheckpointManager:
                     self._order.append(key)
                 self._bytes_used += int(item.get('backup_bytes') or 0)
         except Exception:
-            pass
+            self._manifest_corrupt = True
 
     def _save_manifest(self) -> None:
         os.makedirs(self.run_dir, exist_ok=True)
@@ -336,11 +429,35 @@ class ShadowCheckpointManager:
         return True, 'OK', ''
 
     def _is_run_protected_locked(self, full_run_dir: str) -> bool:
+        """Protect current run, in-process pinned runs, and on-disk pending/active/corrupt/rolling-back runs (P0-1)."""
         norm = os.path.normcase(os.path.abspath(full_run_dir))
         if norm == os.path.normcase(os.path.abspath(self.run_dir)):
             return True
         if _is_run_dir_pinned(self.root_dir, full_run_dir):
             return True
+        manifest = os.path.join(full_run_dir, 'manifest.json')
+        if not os.path.isfile(manifest):
+            # Missing manifest (mid-write or damaged run dir): fail-closed, never prune!
+            return True
+        try:
+            with open(manifest, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+        except (OSError, ValueError, TypeError):
+            # Unreadable or corrupted manifest: fail-closed, never prune!
+            return True
+        if not isinstance(data, dict):
+            return True
+        status = str(data.get('status') or '').strip().lower()
+        if status in ('active', 'rolling_back', 'incomplete_rollback'):
+            return True
+        entries = data.get('entries')
+        if not isinstance(entries, list):
+            return True
+        for item in entries:
+            if not isinstance(item, dict):
+                return True
+            if not item.get('restored') and str(item.get('state') or '') == 'pending':
+                return True
         return False
 
     def _ensure_global_quota_locked(self, incoming_bytes: int = 0) -> tuple[bool, str]:
@@ -365,6 +482,20 @@ class ShadowCheckpointManager:
 
         projected_runs = len(runs) + (0 if current_exists else 1)
         projected_bytes = total_bytes + max(0, int(incoming_bytes))
+
+        # Fail-closed BEFORE evicting completed runs if protected runs alone leave no room.
+        protected_runs = sum(1 for item in runs if item[3]) + (0 if current_exists else 1)
+        protected_bytes = sum(item[1] for item in runs if item[3]) + max(0, int(incoming_bytes))
+        if protected_runs > self.max_total_runs:
+            return False, (
+                f'全局活动影子备份轮数已达上限（{self.max_total_runs} 轮），'
+                '为避免清除进行中或撤回中的任务原件，拒绝本次变更'
+            )
+        if protected_bytes > self.max_total_bytes:
+            return False, (
+                f'全局影子备份空间不足（上限 {self.max_total_bytes // 1024}KB，当前活动任务受保护不可清理），'
+                '拒绝本次变更以保障所有活动任务可回滚'
+            )
 
         # Only evict unprotected (inactive/completed) runs, oldest first.
         evictable = sorted(
@@ -411,6 +542,18 @@ class ShadowCheckpointManager:
         """
         with self._lock:
             key = _norm_rel_key(rel_path)
+            if self._manifest_corrupt:
+                msg = f'影子备份清单已损坏：{self.run_id}，拒绝继续变更'
+                self.last_error = msg
+                return CheckpointBackupReceipt(ok=False, code='CHECKPOINT_BACKUP_CORRUPTED', error=msg)
+            if self._workspace_mismatch:
+                msg = f'影子备份归属其他工作区（{self._manifest_workspace_dir}），拒绝复用轮次 {self.run_id}'
+                self.last_error = msg
+                return CheckpointBackupReceipt(ok=False, code='CHECKPOINT_WORKSPACE_MISMATCH', error=msg)
+            if not self.workspace_dir:
+                msg = f'影子备份缺少工作区绑定（{self.run_id}），拒绝继续变更'
+                self.last_error = msg
+                return CheckpointBackupReceipt(ok=False, code='CHECKPOINT_WORKSPACE_REQUIRED', error=msg)
             existing = self._entries.get(key)
             if existing is not None:
                 ok_bak, code_bak, err_bak = self._verify_entry_backup_locked(existing)
@@ -421,6 +564,29 @@ class ShadowCheckpointManager:
                     msg = f'影子备份清单已丢失：{rel_path}，拒绝继续变更'
                     self.last_error = msg
                     return CheckpointBackupReceipt(ok=False, code='CHECKPOINT_BACKUP_MISSING', error=msg)
+                # P1: Detect external manual edits between consecutive operations in the same turn!
+                if existing.get('committed_once'):
+                    try:
+                        cur_exists, cur_sha = _file_fingerprint(resolved_path)
+                    except OSError as exc:
+                        msg = f'二次变更前无法校验当前文件状态（{type(exc).__name__}），已中止变更'
+                        self.last_error = msg
+                        return CheckpointBackupReceipt(ok=False, code='CHECKPOINT_EXTERNAL_EDIT_CONFLICT', error=msg)
+                    prev_after = existing.get('last_after_sha256')
+                    externally_changed = (
+                        cur_exists if prev_after is None else ((not cur_exists) or cur_sha != prev_after)
+                    )
+                    if externally_changed:
+                        msg = (
+                            f'检测到 {rel_path} 在本轮上次变更后已被外部手工编辑或替换，'
+                            '为避免丢失您的手工版本已拒绝继续修改/删除；请先撤回本轮或开启新轮次后再操作'
+                        )
+                        self.last_error = msg
+                        return CheckpointBackupReceipt(
+                            ok=False,
+                            code='CHECKPOINT_EXTERNAL_EDIT_CONFLICT',
+                            error=msg,
+                        )
                 prev_snapshot = dict(existing)
                 existing['state'] = 'pending'
                 existing['pending_op'] = str(operation or 'modify')
@@ -627,12 +793,20 @@ class ShadowCheckpointManager:
                 and self._entries[k].get('state') == 'pending'
             )
 
-    def has_valid_backup(self) -> bool:
-        """Return True iff the manifest and every unrestored existing-file backup are intact on disk."""
+    def has_valid_backup(self, *, expected_workspace_dir: str | None = None) -> bool:
+        """Return True iff the manifest, workspace binding, and every unrestored backup are intact on disk."""
         with self._lock:
             if not os.path.isfile(self.manifest_path):
                 return False
             self._load_existing()
+            if self._manifest_corrupt or not self._manifest_loaded:
+                return False
+            if self._manifest_run_id != self.run_id or not self._manifest_workspace_dir:
+                return False
+            if expected_workspace_dir:
+                exp_real = os.path.realpath(os.path.abspath(str(expected_workspace_dir)))
+                if os.path.normcase(self._manifest_workspace_dir) != os.path.normcase(exp_real):
+                    return False
             if not self._entries:
                 return False
             for k in self._order:
@@ -652,17 +826,22 @@ class ShadowCheckpointManager:
         *,
         checkpoint_root: str | None = None,
     ) -> 'ShadowCheckpointManager | None':
-        """Reopen a persisted run checkpoint for ``workspace_dir`` (CWD-independent)."""
+        """Reopen a persisted run checkpoint strictly matching the manifest's canonical ``workspace_dir`` (P0-2)."""
         root = os.path.abspath(checkpoint_root or _default_checkpoints_root())
         safe_id = ''.join(ch for ch in str(run_id or '') if ch.isalnum() or ch in ('-', '_'))[:64]
-        if not safe_id:
+        if not safe_id or not str(workspace_dir or '').strip():
             return None
         manifest = os.path.join(root, safe_id, 'manifest.json')
         if not os.path.isfile(manifest):
             return None
-        mgr = cls(safe_id, workspace_dir=workspace_dir, checkpoint_root=root, active=False)
-        ws_real = os.path.realpath(os.path.abspath(workspace_dir)) if workspace_dir else ''
-        if mgr.workspace_dir and ws_real and os.path.normcase(mgr.workspace_dir) != os.path.normcase(ws_real):
+        # Do NOT pass caller's workspace_dir into __init__ — manifest workspace_dir is sole authority!
+        mgr = cls(safe_id, workspace_dir=None, checkpoint_root=root, active=False)
+        if mgr._manifest_corrupt or not mgr._manifest_loaded:
+            return None
+        if mgr._manifest_run_id != safe_id or not mgr._manifest_workspace_dir:
+            return None
+        ws_real = os.path.realpath(os.path.abspath(workspace_dir))
+        if os.path.normcase(mgr._manifest_workspace_dir) != os.path.normcase(ws_real):
             return None
         if not mgr._entries:
             return None
@@ -682,7 +861,7 @@ class ShadowCheckpointManager:
             return []
         ws_real = os.path.normcase(os.path.realpath(os.path.abspath(workspace_dir))) if workspace_dir else ''
         found: list[dict[str, Any]] = []
-        lock = _root_lock(root)
+        lock = _CrossProcessDirLock(root)
         with lock:
             try:
                 names = os.listdir(root)
@@ -736,29 +915,72 @@ class ShadowCheckpointManager:
         *,
         force: bool = False,
         remove_created: bool = True,
+        _pre_quarantine_hook=None,
+        _pre_publish_hook=None,
+        _pre_delete_rename_hook=None,
+        _pre_delete_unlink_hook=None,
     ) -> RollbackReport:
         """Restore files touched during this run (committed or interrupted WAL pending).
 
-        - Pins this run during rollback so global pruning cannot touch its backups.
-        - Verifies backup SHA-256 against ``before_sha256`` and verifies restored file SHA-256.
-        - Preserves user edits and newly created files occupying a deleted path (reports conflicts).
-        - Only removes files created during this turn when ``remove_created=True`` (or ``force=True``)
-          and their current SHA-256 still matches the Agent-written version.
-        - Persists ``restored=True`` immediately per entry so partial retries are idempotent
-          and never rewrite already-restored files.
+        - Strictly verifies persisted manifest identity (``run_id`` + canonical ``workspace_dir``)
+          BEFORE mutating any file or manifest (P0-2).
+        - Pins in-process AND persists on-disk ``status='rolling_back'`` so cross-process pruning
+          cannot touch backups during rollback (P0-1).
+        - Uses lossless two-phase quarantine-swap + non-clobbering exclusive publish for modified
+          files, ``O_CREAT | O_EXCL`` for deleted files, and quarantine-then-verify delete for
+          created files so concurrent external writes are NEVER clobbered (P0-3).
         """
         _pin_run_dir(self.root_dir, self.run_dir)
         try:
             with self._lock:
-                ws_real = os.path.realpath(os.path.abspath(workspace_dir))
-                if self.workspace_dir and os.path.normcase(self.workspace_dir) != os.path.normcase(ws_real):
+                ws_raw = str(workspace_dir or '').strip()
+                if not ws_raw:
+                    return RollbackReport(
+                        ok=False,
+                        run_id=self.run_id,
+                        errors=('缺少目标工作区目录，拒绝回滚',),
+                    )
+                ws_real = os.path.realpath(os.path.abspath(ws_raw))
+                # P0-2: Reload persisted manifest from disk FIRST; reject missing, corrupt, or mismatched manifest
+                # without modifying any workspace file or manifest!
+                if not os.path.isfile(self.manifest_path):
+                    return RollbackReport(
+                        ok=False,
+                        run_id=self.run_id,
+                        errors=(f'缺少持久化备份清单，拒绝回滚：{self.run_id}',),
+                    )
+                self._load_existing()
+                if self._manifest_corrupt or not self._manifest_loaded:
+                    return RollbackReport(
+                        ok=False,
+                        run_id=self.run_id,
+                        errors=(f'备份清单已损坏或无法解析，拒绝回滚：{self.run_id}',),
+                    )
+                if self._manifest_run_id != self.run_id:
+                    return RollbackReport(
+                        ok=False,
+                        run_id=self.run_id,
+                        errors=(f'备份清单轮次不匹配（期望 {self.run_id}，实际 {self._manifest_run_id}），拒绝回滚',),
+                    )
+                if not self._manifest_workspace_dir:
+                    return RollbackReport(
+                        ok=False,
+                        run_id=self.run_id,
+                        errors=(f'备份清单缺少原始工作区路径，拒绝回滚：{self.run_id}',),
+                    )
+                if os.path.normcase(self._manifest_workspace_dir) != os.path.normcase(ws_real):
                     return RollbackReport(
                         ok=False,
                         run_id=self.run_id,
                         errors=(f'工作区路径不匹配，拒绝跨工作区回滚：{workspace_dir}',),
                     )
-                if os.path.isfile(self.manifest_path):
-                    self._load_existing()
+
+                prev_status = self._status
+                self._status = 'rolling_back'
+                try:
+                    self._save_manifest()
+                except OSError:
+                    pass
 
                 restored: list[str] = []
                 removed_created: list[str] = []
@@ -933,6 +1155,8 @@ class ShadowCheckpointManager:
                                     resolved,
                                     str(effective_expected_after or ''),
                                     workspace_dir=ws_real,
+                                    pre_rename_hook=_pre_delete_rename_hook,
+                                    pre_unlink_hook=_pre_delete_unlink_hook,
                                 )
                                 if not q_res.get('ok'):
                                     if q_res.get('file_changed'):
@@ -1008,6 +1232,8 @@ class ShadowCheckpointManager:
                                         continue
                             if effective_expected_after is None and not force:
                                 # Exclusive create guarantees we NEVER clobber a file created concurrently!
+                                if callable(_pre_publish_hook):
+                                    _pre_publish_hook()
                                 try:
                                     _create_exclusive_file(resolved, orig_bytes)
                                 except FileExistsError:
@@ -1017,6 +1243,30 @@ class ShadowCheckpointManager:
                                         'status': 'conflict',
                                         'reason': '并发写入已占用原删除路径，已保留新文件',
                                     })
+                                    continue
+                            elif not force:
+                                # P0-3: Lossless two-phase quarantine-swap + non-clobbering exclusive publish!
+                                swap_res = _quarantine_swap_restore_file(
+                                    resolved,
+                                    orig_bytes,
+                                    str(effective_expected_after or ''),
+                                    workspace_dir=ws_real,
+                                    pre_quarantine_hook=_pre_quarantine_hook,
+                                    pre_publish_hook=_pre_publish_hook,
+                                )
+                                if not swap_res.get('ok'):
+                                    if swap_res.get('file_changed'):
+                                        skipped_modified.append(rel)
+                                        details.append({
+                                            'path': rel,
+                                            'status': 'conflict',
+                                            'reason': str(swap_res.get('error') or '并发修改冲突，已保留最新文件'),
+                                            'current_sha256': swap_res.get('current_sha256'),
+                                        })
+                                    else:
+                                        err_msg = str(swap_res.get('error') or '恢复失败')
+                                        errors.append(f'{rel}: {err_msg}')
+                                        details.append({'path': rel, 'status': 'error', 'reason': err_msg})
                                     continue
                             else:
                                 fd, tmp = tempfile.mkstemp(prefix='.pengtools-rb-', suffix='.tmp', dir=parent)
@@ -1067,8 +1317,17 @@ class ShadowCheckpointManager:
                         details.append({'path': rel, 'status': 'error', 'reason': reason})
 
                 all_done = not errors and not skipped_modified and not skipped_created_unconfirmed
-                if all_done and os.path.isfile(self.manifest_path):
-                    self._status = 'rolled_back'
+                if os.path.isfile(self.manifest_path):
+                    if all_done:
+                        self._status = 'rolled_back'
+                    elif errors or any(
+                        not e.get('restored') and e.get('state') == 'pending'
+                        for e in self._entries.values()
+                    ):
+                        # Keep incomplete rollback protected on disk so retry never loses backups!
+                        self._status = 'incomplete_rollback'
+                    else:
+                        self._status = prev_status if prev_status in ('completed', 'active') else 'completed'
                     try:
                         self._save_manifest()
                     except OSError:

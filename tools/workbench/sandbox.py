@@ -440,12 +440,16 @@ def _quarantine_and_delete_file(
     workspace_dir: str,
     cancel_cb=None,
     expected_stat=None,
+    pre_rename_hook=None,
+    pre_unlink_hook=None,
 ) -> dict:
-    """R3 quarantine-then-verify delete: isolate file on same volume, re-verify hash & cancel, then unlink.
+    """R3/P0-3 quarantine-then-verify delete: isolate on same volume, re-verify hash & cancel, then unlink.
 
-    Closes the classic TOCTOU delete window: if an external editor replaced the target
-    right before rename (or cancellation arrived right around rename), the quarantined
-    file is restored non-destructively instead of being destroyed.
+    Closes the classic TOCTOU delete window:
+    - If an external editor replaced the target right before rename (or cancellation arrived),
+      the quarantined newer file is restored non-destructively instead of being destroyed.
+    - If an external editor created a new file at ``resolved`` right after rename and before
+      final unlink, the new file at ``resolved`` is preserved and a conflict is reported.
     """
     if cancel_cb and cancel_cb():
         return {'ok': False, 'cancelled': True, 'error': '任务已取消，未删除文件'}
@@ -474,6 +478,9 @@ def _quarantine_and_delete_file(
     parent = os.path.dirname(resolved)
     if not _is_within_workspace(parent, workspace_dir):
         return {'ok': False, 'error': '目标目录不在当前工作区'}
+
+    if callable(pre_rename_hook):
+        pre_rename_hook()
 
     quarantine_path = os.path.join(parent, f'.pengtools-del-{uuid.uuid4().hex[:12]}.tmp')
     try:
@@ -504,12 +511,153 @@ def _quarantine_and_delete_file(
             return {'ok': False, 'cancelled': True, 'error': '任务已取消，已保留原文件'}
         return {'ok': False, 'file_changed': True, 'error': '提交窗口内文件发生变化，已还原最新文件并拒绝删除'}
 
+    if callable(pre_unlink_hook):
+        pre_unlink_hook()
+
+    # If another writer recreated target at `resolved` while we verified `quarantine_path`, preserve it!
+    if os.path.exists(resolved):
+        try:
+            os.unlink(quarantine_path)
+        except OSError:
+            pass
+        return {'ok': False, 'file_changed': True, 'error': '提交窗口内目标路径出现新文件，已保留新文件并报告冲突'}
+
     try:
         os.unlink(quarantine_path)
     except OSError as exc:
         _restore_quarantined_file_no_clobber(quarantine_path, resolved)
         return {'ok': False, 'error': f'删除失败: {type(exc).__name__}'}
     return {'ok': True}
+
+
+def _quarantine_swap_restore_file(
+    resolved: str,
+    orig_bytes: bytes,
+    expected_current_sha256: str,
+    *,
+    workspace_dir: str,
+    pre_quarantine_hook=None,
+    pre_publish_hook=None,
+) -> dict:
+    """Lossless two-phase quarantine-swap rollback for an existing modified file (P0-3).
+
+    Eliminates destructive ``os.replace`` clobbering of concurrent external writes:
+    1. Stage ``orig_bytes`` into ``staged`` (fsynced).
+    2. Pre-check writability and fingerprint == ``expected_current_sha256``.
+    3. Atomically quarantine live ``resolved`` -> ``displaced`` via ``os.rename`` (non-destructive).
+    4. Hash ``displaced``. If ``displaced`` != ``expected_current_sha256``, restore the user's
+       newer version non-destructively back to ``resolved`` and report conflict.
+    5. Publish ``staged`` into vacated ``resolved`` via non-clobbering exclusive rename/link
+       (fails if a concurrent writer created a new file at ``resolved``).
+    6. Unlink verified Agent-version ``displaced`` only after publish succeeds.
+    """
+    parent = os.path.dirname(resolved)
+    if not _is_within_workspace(parent, workspace_dir):
+        return {'ok': False, 'error': '目标目录越界'}
+    if not os.path.exists(resolved):
+        return {'ok': False, 'file_changed': True, 'error': '恢复前目标文件已不存在，已跳过'}
+    if not os.access(resolved, os.W_OK):
+        return {'ok': False, 'error': 'PermissionError'}
+
+    cur_exists, cur_sha = _file_fingerprint(resolved)
+    if not cur_exists or cur_sha != expected_current_sha256:
+        return {'ok': False, 'file_changed': True, 'error': '恢复前检测到目标文件发生变化，已保留当前文件'}
+
+    staged = None
+    displaced = os.path.join(parent, f'.pengtools-rb-old-{uuid.uuid4().hex[:12]}.tmp')
+    displaced_active = False
+    try:
+        fd, staged = tempfile.mkstemp(prefix='.pengtools-rb-', suffix='.tmp', dir=parent)
+        with os.fdopen(fd, 'wb') as out:
+            out.write(orig_bytes)
+            out.flush()
+            os.fsync(out.fileno())
+        try:
+            shutil.copymode(resolved, staged)
+        except OSError:
+            pass
+
+        if callable(pre_quarantine_hook):
+            pre_quarantine_hook()
+
+        # Phase 1: Non-destructive quarantine of live target file
+        try:
+            os.rename(resolved, displaced)
+            displaced_active = True
+        except FileNotFoundError:
+            return {'ok': False, 'file_changed': True, 'error': '恢复前目标文件已被移除'}
+        except OSError as exc:
+            return {'ok': False, 'error': type(exc).__name__}
+
+        # Phase 2: Verify the displaced file really was the Agent-written version
+        try:
+            disp_exists, disp_sha = _file_fingerprint(displaced)
+        except OSError:
+            if _restore_quarantined_file_no_clobber(displaced, resolved):
+                displaced_active = False
+            return {'ok': False, 'file_changed': True, 'error': '隔离后校验失败，已还原当前文件'}
+
+        if (not disp_exists) or disp_sha != expected_current_sha256:
+            restored_user = _restore_quarantined_file_no_clobber(displaced, resolved)
+            if restored_user:
+                displaced_active = False
+            elif os.path.exists(displaced):
+                fallback_keep = os.path.join(parent, f'{os.path.basename(resolved)}.preserved-{uuid.uuid4().hex[:8]}')
+                try:
+                    os.rename(displaced, fallback_keep)
+                    displaced_active = False
+                except OSError:
+                    pass
+            return {
+                'ok': False,
+                'file_changed': True,
+                'error': '替换窗口内检测到并发写入，已完整保留用户最新版本并报告冲突',
+                'current_sha256': disp_sha if disp_exists else None,
+            }
+
+        if callable(pre_publish_hook):
+            pre_publish_hook()
+
+        # Phase 3: Non-clobbering exclusive publish into vacated path
+        published = _restore_quarantined_file_no_clobber(staged, resolved)
+        if not published:
+            if os.path.exists(resolved):
+                # Concurrent writer created a brand-new file at `resolved` between Phase 1 and Phase 3.
+                # Preserve the user's new file untouched and discard verified old Agent copy.
+                try:
+                    os.unlink(displaced)
+                    displaced_active = False
+                except OSError:
+                    pass
+                return {
+                    'ok': False,
+                    'file_changed': True,
+                    'error': '发布窗口内目标路径出现新文件，已保留新文件并报告冲突',
+                }
+            # Transient OSError while target slot is still vacant: restore `displaced` so target never vanishes.
+            if _restore_quarantined_file_no_clobber(displaced, resolved):
+                displaced_active = False
+            return {'ok': False, 'error': '发布恢复文件失败，已还原原状'}
+        staged = None
+
+        # Phase 4: Remove verified old Agent copy
+        try:
+            os.unlink(displaced)
+            displaced_active = False
+        except OSError:
+            pass
+        return {'ok': True}
+    except OSError as exc:
+        if displaced_active and not os.path.exists(resolved):
+            if _restore_quarantined_file_no_clobber(displaced, resolved):
+                displaced_active = False
+        return {'ok': False, 'error': type(exc).__name__}
+    finally:
+        if staged is not None and os.path.exists(staged):
+            try:
+                os.unlink(staged)
+            except OSError:
+                pass
 
 
 def _commit_file_bytes(
