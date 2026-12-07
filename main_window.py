@@ -813,6 +813,8 @@ class MainWindow(QMainWindow):
         panel.settings_changed.connect(self._apply_settings)
         panel.reset_floating_position.connect(self._reset_floating_position)
         panel.layout_prefs_reset.connect(self._on_layout_prefs_reset)
+        panel.connections_imported.connect(self._on_connections_imported)
+        panel.models_changed.connect(lambda: self._on_connections_imported({'models'}))
         self._mount_panel(7, panel)
         self.settings_panel = panel
         self._apply_panel_chrome(panel)
@@ -2109,6 +2111,7 @@ class MainWindow(QMainWindow):
             return self.model_chat_panel
         from panels.model_chat_panel import ModelChatPanel
         panel = ModelChatPanel(self.language)
+        panel.open_model_settings.connect(self.open_model_settings)
         self._mount_panel(13, panel)
         self.model_chat_panel = panel
         self._apply_panel_chrome(panel)
@@ -2119,6 +2122,7 @@ class MainWindow(QMainWindow):
             return self.agent_workbench_panel
         from panels.agent_workbench_panel import AgentWorkbenchPanel
         panel = AgentWorkbenchPanel(self.language)
+        panel.open_model_settings.connect(self.open_model_settings)
         self._mount_panel(14, panel)
         self.agent_workbench_panel = panel
         self._apply_panel_chrome(panel)
@@ -2558,6 +2562,18 @@ class MainWindow(QMainWindow):
             self.personal_panel.open_daily_report()
         elif index == 10 and self.requirement_panel is not None:
             self.requirement_panel.refresh_systems()
+        elif index == 16 and self.model_chat_panel is not None:
+            if hasattr(self.model_chat_panel, 'refresh_llm_health_banner'):
+                try:
+                    self.model_chat_panel.refresh_llm_health_banner()
+                except Exception:
+                    pass
+        elif index == 17 and self.agent_workbench_panel is not None:
+            if hasattr(self.agent_workbench_panel, 'refresh_llm_health_banner'):
+                try:
+                    self.agent_workbench_panel.refresh_llm_health_banner()
+                except Exception:
+                    pass
         self.stack.setCurrentIndex(stack_index)
         if getattr(self, '_module_tabs', None) is not None:
             self._module_tabs.open_nav(index, activate=True)
@@ -2699,6 +2715,16 @@ class MainWindow(QMainWindow):
         self.sql_panel.refresh_config()
         self.sql_panel.tabs.setCurrentIndex(2)
         self._show_panel(2)
+
+    def open_model_settings(self, model_id: str = ''):
+        """一键跳转到「设置 → 模型服务」，供模型聊天 / Agent 工作台 / 次级 AI 入口复用。"""
+        self._show_panel(7)
+        panel = self._ensure_settings_panel()
+        if panel is not None and hasattr(panel, 'focus_model_section'):
+            try:
+                panel.focus_model_section(model_id=str(model_id or ''))
+            except Exception:
+                pass
 
     def _open_release_prep(self, requirement=None):
         self._ensure_sql_panel()
@@ -2947,6 +2973,38 @@ class MainWindow(QMainWindow):
                 iface.apply_default_splitter_sizes()
             except Exception:
                 pass
+
+    def _on_connections_imported(self, changed_categories):
+        """连接包导入完成后，即时刷新已加载的相关页面。"""
+        cats = set(changed_categories or ())
+        if 'databases' in cats:
+            dc = getattr(self, _DATA_CENTER_ATTR, None)
+            if dc is not None and hasattr(dc, 'refresh_catalog'):
+                try:
+                    dc.refresh_catalog()
+                except Exception:
+                    pass
+        if 'ssh_servers' in cats:
+            ops = getattr(self, 'ops_log_panel', None)
+            if ops is not None and hasattr(ops, '_reload_servers'):
+                try:
+                    ops._reload_servers()
+                except Exception:
+                    pass
+        if 'models' in cats:
+            sp = getattr(self, 'settings_panel', None)
+            if sp is not None and hasattr(sp, '_refresh_ai_list'):
+                try:
+                    sp._refresh_ai_list()
+                except Exception:
+                    pass
+            for attr in ('model_chat_panel', 'agent_workbench_panel'):
+                panel = getattr(self, attr, None)
+                if panel is not None and hasattr(panel, '_reload_models'):
+                    try:
+                        panel._reload_models()
+                    except Exception:
+                        pass
 
     def _setup_hotkeys(self):
         from ui.hotkey_service import HotkeyService

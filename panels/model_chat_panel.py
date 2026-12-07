@@ -189,6 +189,7 @@ class _ChatWorker(QThread):
         self._language = str(language or 'zh')
         self._tracker = None
         self.perf_stats: dict | None = None
+        self.last_diagnostic = None
 
     def cancel(self):
         self.cancellation.cancel()
@@ -279,6 +280,8 @@ class _ChatWorker(QThread):
         except Exception as exc:
             if self.cancellation.is_cancelled():
                 return
+            from tools.llm_health import classify_llm_error
+            self.last_diagnostic = getattr(exc, 'diagnostic', None) or classify_llm_error(exc=exc, message=str(exc))
             message = redact_error(str(exc))
             self.ai_event.emit(AiEvent(kind='failed', text=message))
             self.failed.emit(message)
@@ -296,6 +299,8 @@ class _PingWorker(QThread):
 
 
 class ModelChatPanel(QWidget):
+    open_model_settings = pyqtSignal(str)
+
     def __init__(self, language='zh'):
         super().__init__()
         self.language = language
@@ -348,7 +353,8 @@ class ModelChatPanel(QWidget):
         self.banner.setProperty('mergedIntoComposer', True)
 
         # 去掉冗余顶部整行：模型选择与连通性状态点移入输入框底栏，Skill 管理收进 + 菜单
-        self.model_combo = QComboBox()
+        self.model_combo = QComboBox(self)
+        self.model_combo.hide()
         size_pick_combo(self.model_combo)
         self.model_combo.setMinimumWidth(136)
         self.model_combo.setMaximumWidth(230)
@@ -449,6 +455,14 @@ class ModelChatPanel(QWidget):
 
         right_l.addWidget(top_chat_widget, 1)
 
+        from ui.llm_status_banner import LlmStatusBanner
+        self.llm_banner = LlmStatusBanner(right, language=self.language)
+        self.llm_banner.open_settings_requested.connect(self._request_open_model_settings)
+        self.llm_banner.switch_model_requested.connect(self._switch_to_fallback_model)
+        self.llm_banner.retry_requested.connect(self._ping_current)
+        self.llm_banner.import_requested.connect(self._import_connections_from_banner)
+        right_l.addWidget(self.llm_banner, 0)
+
         from ui.chat_kit.composer import ModelPillButton
         self.composer = Composer()
         self.composer_card = self.composer
@@ -500,6 +514,75 @@ class ModelChatPanel(QWidget):
         ping_act = menu.addAction('⚡ 测试当前模型连通性' if zh else '⚡ Test model connectivity')
         ping_act.setEnabled(self.model_combo.count() > 0 and not self._is_ping_running())
         ping_act.triggered.connect(self._ping_current)
+        settings_act = menu.addAction('⚙ 前往模型设置…' if zh else '⚙ Model settings…')
+        settings_act.triggered.connect(self._request_open_model_settings)
+
+    def _request_open_model_settings(self):
+        model = self._current_model() or {}
+        self.open_model_settings.emit(str(model.get('id') or ''))
+
+    def _switch_to_fallback_model(self, model_id: str):
+        target = str(model_id or '').strip()
+        if not target:
+            return
+        for idx in range(self.model_combo.count()):
+            data = self.model_combo.itemData(idx)
+            if isinstance(data, dict) and str(data.get('id') or '') == target:
+                self.model_combo.setCurrentIndex(idx)
+                if hasattr(self, 'model_pill'):
+                    self.model_pill.sync()
+                self.refresh_llm_health_banner()
+                return
+
+    def _import_connections_from_banner(self):
+        from ui.connection_transfer_dialog import open_import_connections_dialog
+        result = open_import_connections_dialog(
+            self,
+            language=self.language,
+            preferred_categories=('models',),
+        )
+        if result is not None and result.changed_categories:
+            if 'models' in result.changed_categories:
+                self._reload_models()
+            win = self.window()
+            if hasattr(win, '_on_connections_imported'):
+                win._on_connections_imported(result.changed_categories)
+
+    def refresh_llm_health_banner(self, *, explicit_diagnostic=None):
+        banner = getattr(self, 'llm_banner', None)
+        if banner is None:
+            return
+        from tools.intranet_llm import load_model_catalog
+        from tools.llm_health import get_model_health, list_healthy_fallbacks
+
+        model = self._current_model()
+        if model is None:
+            catalog = load_model_catalog() or {}
+            has_disabled = bool(catalog.get('items'))
+            banner.show_no_model(has_disabled_profiles=has_disabled)
+            return
+
+        diag = explicit_diagnostic
+        if diag is None:
+            entry = get_model_health(model)
+            if entry is not None and entry.status == 'down' and entry.last_error is not None:
+                diag = entry.last_error
+        if diag is None:
+            banner.clear_banner()
+            return
+
+        enabled_models = [
+            self.model_combo.itemData(i)
+            for i in range(self.model_combo.count())
+            if isinstance(self.model_combo.itemData(i), dict)
+        ]
+        fallbacks = list_healthy_fallbacks(model, enabled_models)
+        label = str(model.get('name') or model.get('model') or '').strip()
+        banner.show_outage(
+            diag,
+            model_label=label,
+            fallback_model=(fallbacks[0] if fallbacks else None),
+        )
 
     def _is_ping_running(self) -> bool:
         worker = getattr(self, '_ping_worker', None)
@@ -532,6 +615,8 @@ class ModelChatPanel(QWidget):
         self.banner_text.setText('内网模型响应仅供参考，请勿用于非授权环境' if zh else 'Intranet model output is for reference only.')
         self.banner_close.setText('我知道了' if zh else 'Dismiss')
         self.empty.findChild(QLabel).setText('还没有对话' if zh else 'No conversation yet')
+        if hasattr(self, 'llm_banner'):
+            self.llm_banner.set_language(language)
         self._sync_trim_hint()
         self._sync_running_state()
 
@@ -699,6 +784,7 @@ class ModelChatPanel(QWidget):
         self.model_combo.blockSignals(False)
         if hasattr(self, 'model_pill'):
             self.model_pill.sync()
+        self.refresh_llm_health_banner()
         self._sync_send_enabled()
 
     def _current_model(self) -> dict | None:
@@ -711,6 +797,7 @@ class ModelChatPanel(QWidget):
             settings = load_settings()
             settings['model_chat_last_model_id'] = str(model.get('id') or '')
             save_settings(settings)
+        self.refresh_llm_health_banner()
         self._sync_send_enabled()
 
     def _sync_send_enabled(self):
@@ -930,7 +1017,7 @@ class ModelChatPanel(QWidget):
         if self._stop_requested:
             return
         if model is None:
-            show_warning(self, '请先选择模型' if zh else 'Pick a model', '请选择已启用的模型配置。')
+            self.refresh_llm_health_banner()
             return
 
         # 组合文本与附件
@@ -1008,7 +1095,7 @@ class ModelChatPanel(QWidget):
         self._worker = worker
         worker.ai_event.connect(lambda ev, g=gen: self._on_ai_event_for_gen(g, ev))
         worker.completed.connect(lambda text, g=gen, w=worker: self._on_chat_ok_for_gen(g, text, w))
-        worker.failed.connect(lambda msg, g=gen: self._on_chat_fail_for_gen(g, msg))
+        worker.failed.connect(lambda msg, g=gen, w=worker: self._on_chat_fail_for_gen(g, msg, w))
         worker.finished.connect(lambda g=gen, w=worker: self._on_chat_done_for_gen(g, w))
         worker.start()
         settings = load_settings()
@@ -1026,10 +1113,11 @@ class ModelChatPanel(QWidget):
         perf_stats = getattr(worker, 'perf_stats', None) if worker is not None else None
         self._on_chat_ok(text, perf_stats=perf_stats)
 
-    def _on_chat_fail_for_gen(self, gen: int, message: str) -> None:
+    def _on_chat_fail_for_gen(self, gen: int, message: str, worker=None) -> None:
         if gen != getattr(self, '_request_gen', 0):
             return
-        self._on_chat_fail(message)
+        diag = getattr(worker, 'last_diagnostic', None) if worker is not None else None
+        self._on_chat_fail(message, diagnostic=diag)
 
     def _on_chat_done_for_gen(self, gen: int, worker) -> None:
         if worker in self._stale_workers:
@@ -1101,22 +1189,28 @@ class ModelChatPanel(QWidget):
                 controller.complete(text)
                 if perf_stats:
                     bubble.set_perf_stats(perf_stats, zh=(self.language == 'zh'), live=False)
+        if hasattr(self, 'llm_banner'):
+            self.llm_banner.clear_banner()
 
-    def _on_chat_fail(self, message: str):
+    def _on_chat_fail(self, message: str, *, diagnostic=None):
         if self._stop_requested:
             return
+        from tools.llm_health import classify_llm_error
         reason = redact_error(message)
+        diag = diagnostic or classify_llm_error(message=reason)
+        display_text = diag.format_message(self.language) if diag.is_outage else reason
         if self._session and self._pending_id:
             updated = update_message(
                 self._session.get('id'), self._pending_id,
-                content=reason, status='failed',
+                content=display_text, status='failed',
             )
             if updated is not None:
                 self._session = updated
             bubble = self.chat.bubble(self._pending_id)
             if bubble is not None:
-                self.controller.fail(reason)
-        self.ping_status.setText(reason)
+                self.controller.fail(display_text)
+        self.ping_status.setText(diag.title(self.language))
+        self.refresh_llm_health_banner(explicit_diagnostic=diag)
 
     def _on_chat_done(self):
         self._is_running = False
@@ -1244,11 +1338,13 @@ class ModelChatPanel(QWidget):
         model = self._current_model()
         zh = self.language == 'zh'
         if model is None:
-            show_warning(self, '请先选择模型' if zh else 'Pick a model', '请选择已启用的模型配置。')
+            self.refresh_llm_health_banner()
             return
         cfg = dict(model)
         cfg['enabled'] = True
         self.ping_btn.setEnabled(False)
+        if hasattr(self, 'llm_banner') and self.llm_banner.mode == 'outage':
+            self.llm_banner.set_retrying(True)
         self.ping_status.setText('正在测试…' if zh else 'Testing…')
         self._set_ping_state('testing', '◌ 测试中…' if zh else '◌ Testing…', '正在测试连通性…' if zh else 'Testing connectivity…')
         worker = _PingWorker(cfg)
@@ -1337,6 +1433,8 @@ class ModelChatPanel(QWidget):
         name = data.get('name') or ''
         model = data.get('model') or ''
         elapsed = data.get('elapsed_ms')
+        if hasattr(self, 'llm_banner'):
+            self.llm_banner.set_retrying(False)
         if data.get('ok'):
             detail = (
                 f'成功 · {name} · {model} · {elapsed} ms' if zh else
@@ -1344,10 +1442,15 @@ class ModelChatPanel(QWidget):
             )
             self.ping_status.setText(detail)
             self._set_ping_state('ok', f'● {elapsed}ms' if elapsed is not None else ('● 已连通' if zh else '● OK'), detail)
+            if hasattr(self, 'llm_banner'):
+                self.llm_banner.clear_banner()
         else:
+            from tools.llm_health import classify_llm_error
+            diag = data.get('diagnostic') or classify_llm_error(message=str(data.get('error') or ''))
             detail = (
                 f'失败 · {elapsed} ms · {data.get("error") or ""}' if zh else
                 f'Failed · {elapsed} ms · {data.get("error") or ""}'
             )
             self.ping_status.setText(detail)
             self._set_ping_state('fail', '● 失败' if zh else '● Failed', detail)
+            self.refresh_llm_health_banner(explicit_diagnostic=diag)

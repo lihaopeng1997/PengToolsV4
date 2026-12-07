@@ -1120,7 +1120,13 @@ class ServerManageDialog(QDialog):
         self.del_btn = QPushButton('删除' if zh else 'Delete')
         apply_button(self.del_btn, 'danger', compact=True, icon='delete', icon_size=16)
         self.del_btn.clicked.connect(self._delete)
-        for b in (self.add_btn, self.clone_btn, self.edit_btn, self.copy_ssh_btn, self.test_btn, self.del_btn):
+        self.transfer_btn = QPushButton('导入/导出' if zh else 'Import / Export')
+        apply_button(self.transfer_btn, 'ghost', compact=True)
+        transfer_menu = QMenu(self.transfer_btn)
+        transfer_menu.addAction('导出服务器连接…' if zh else 'Export SSH servers…', self._export_servers)
+        transfer_menu.addAction('导入服务器连接…' if zh else 'Import SSH servers…', self._import_servers)
+        self.transfer_btn.setMenu(transfer_menu)
+        for b in (self.add_btn, self.clone_btn, self.edit_btn, self.copy_ssh_btn, self.test_btn, self.del_btn, self.transfer_btn):
             b.setAutoDefault(False)
             btn_row.addWidget(b)
         btn_row.addStretch(1)
@@ -1363,6 +1369,50 @@ class ServerManageDialog(QDialog):
         self._set_status(
             f'已新增服务器「{stored.get("name") or stored.get("host")}」'
             if zh else f'Added server "{stored.get("name") or stored.get("host")}"',
+            'ok',
+        )
+
+    def _export_servers(self):
+        from ui.connection_transfer_dialog import open_export_connections_dialog
+        zh = self.language == 'zh'
+        summary = open_export_connections_dialog(
+            self,
+            language=self.language,
+            default_categories=('ssh_servers',),
+        )
+        if summary:
+            total = sum(int(v) for v in (summary.get('counts') or {}).values())
+            self._set_status(
+                f'已导出 {total} 项连接配置' if zh else f'Exported {total} connection(s)',
+                'ok',
+            )
+
+    def _import_servers(self):
+        from ui.connection_transfer_dialog import open_import_connections_dialog
+        zh = self.language == 'zh'
+        result = open_import_connections_dialog(
+            self,
+            language=self.language,
+            preferred_categories=('ssh_servers',),
+        )
+        if result is None:
+            return
+        if 'ssh_servers' in result.changed_categories:
+            store = load_server_store()
+            self._servers = list(store.get('servers') or [])
+            self._categories = list(store.get('categories') or [])
+            self._changed = True
+            self._fill_filter()
+            self._reload()
+        other = result.changed_categories - {'ssh_servers'}
+        if other:
+            parent_win = self.parent().window() if self.parent() is not None else None
+            if parent_win is not None and hasattr(parent_win, '_on_connections_imported'):
+                parent_win._on_connections_imported(other)
+        self._set_status(
+            f'已导入 {result.total_imported} 项连接（跳过 {result.total_skipped} 项）'
+            if zh else
+            f'Imported {result.total_imported} connection(s) (skipped {result.total_skipped})',
             'ok',
         )
 
@@ -4621,6 +4671,15 @@ class OpsLogPanel(QWidget):
                 self._open_server_manage_dialog,
             )
         self._more_menu.addAction(
+            '导出服务器连接…' if zh else 'Export SSH servers…',
+            self._export_servers_quick,
+        )
+        self._more_menu.addAction(
+            '导入服务器连接…' if zh else 'Import SSH servers…',
+            self._import_servers_quick,
+        )
+        self._more_menu.addSeparator()
+        self._more_menu.addAction(
             '新终端' if zh else 'New terminal',
             self._add_term_tab,
         )
@@ -4637,6 +4696,30 @@ class OpsLogPanel(QWidget):
             self.more_btn.setToolTip(
                 '设置、服务器管理与终端辅助操作' if zh else 'Settings, servers, terminal helpers'
             )
+
+    def _export_servers_quick(self):
+        from ui.connection_transfer_dialog import open_export_connections_dialog
+        open_export_connections_dialog(
+            self,
+            language=self.language,
+            default_categories=('ssh_servers',),
+        )
+
+    def _import_servers_quick(self):
+        from ui.connection_transfer_dialog import open_import_connections_dialog
+        result = open_import_connections_dialog(
+            self,
+            language=self.language,
+            preferred_categories=('ssh_servers',),
+        )
+        if result is not None and result.changed_categories:
+            if 'ssh_servers' in result.changed_categories:
+                self._reload_servers()
+            other = result.changed_categories - {'ssh_servers'}
+            if other:
+                win = self.window()
+                if hasattr(win, '_on_connections_imported'):
+                    win._on_connections_imported(other)
 
     def _reset_host_fingerprint(self):
         """服务器重装/换密钥后，清除记录的主机指纹，下次连接重新信任。"""

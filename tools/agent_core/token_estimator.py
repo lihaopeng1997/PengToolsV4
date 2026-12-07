@@ -28,7 +28,10 @@ _SERVER_MAX_CTX_PATTERNS = (
     re.compile(r"maximum\s+context\s+length\s*(?:is|of|:|=)?\s*(\d{4,7})\s*tokens?", re.I),
     re.compile(r"max[_ ]?(?:model|context)[_ ]?(?:len|length|tokens)\s*(?:is|of|:|=)?\s*(\d{4,7})", re.I),
     re.compile(r"context\s+(?:window|limit)\s*(?:is|of|:|=)?\s*(\d{4,7})", re.I),
+    re.compile(r"range\s+of\s+input\s+length\s+should\s+be\s*\[\s*\d+\s*,\s*(\d{4,7})\s*\]", re.I),
+    re.compile(r"(?:input|prompt)\s+(?:length|tokens?)\s*(?:\(\d+\))?\s*exceeds?\s*(?:the\s+)?(?:maximum|limit|max)?\s*[\(:=]?\s*(\d{4,7})", re.I),
     re.compile(r"最大上下文(?:长度|窗口)?[^\d]{0,8}(\d{4,7})", re.I),
+    re.compile(r"(?:输入|上下文)?(?:最大|上限)[^\d]{0,8}(\d{4,7})\s*tokens?", re.I),
 )
 _OVERFLOW_KEYWORDS = (
     "maximum context length",
@@ -38,11 +41,29 @@ _OVERFLOW_KEYWORDS = (
     "too many tokens",
     "prompt is too long",
     "input is too long",
+    "range of input length",
+    "input length",
+    "token limit",
+    "tokens limit",
     "exceeds the maximum",
+    "exceeds maximum",
+    "exceeds limit",
+    "length limit",
     "max_model_len",
+    "max_tokens is too large",
+    "max_tokens must be",
+    "reduce the length",
+    "reduce your prompt",
+    "payload too large",
+    "request entity too large",
+    "string_above_max_length",
     "上下文长度",
     "超过最大长度",
     "超过模型上下文",
+    "超出最大",
+    "长度超限",
+    "超出限制",
+    "请求体过大",
 )
 
 
@@ -85,7 +106,9 @@ def infer_context_window_tokens(model_name: str = "", configured: Any = None) ->
 
 def is_context_overflow_hint(status_code: int | None, error_text: str = "", hint: str = "") -> bool:
     """Detect gateway HTTP 400/413/422 errors caused by exceeding the model context window."""
-    if status_code not in (400, 413, 422):
+    if status_code == 413:
+        return True
+    if status_code not in (400, 422):
         return False
     combined = f"{error_text or ''} {hint or ''}".lower()
     return any(keyword in combined for keyword in _OVERFLOW_KEYWORDS)

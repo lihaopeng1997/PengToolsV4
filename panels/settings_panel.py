@@ -6,7 +6,7 @@ from PyQt6.QtCore import QEvent, QRectF, QThread, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPen
 from PyQt6.QtWidgets import (
     QAbstractSpinBox, QCheckBox, QComboBox, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLayout,
-    QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton, QSlider,
+    QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QPushButton, QSlider,
     QScrollArea, QSizePolicy, QStackedWidget, QStyle, QStyleOptionComboBox,
     QVBoxLayout, QWidget,
 )
@@ -204,6 +204,10 @@ class SettingsPanel(QWidget):
     edit_floating_shortcuts = pyqtSignal()
     # 日报提醒已写入 data/daily_report_settings.json，供日报页即时同步
     reminder_settings_changed = pyqtSignal(object)
+    # 连接导入完成后通知其他已加载页面即时刷新（载荷为变更分类集合）
+    connections_imported = pyqtSignal(object)
+    # 模型配置增删改/设默认/导入后通知已加载 AI 页面即时同步
+    models_changed = pyqtSignal()
 
     def __init__(self, settings, language='zh'):
         super().__init__()
@@ -614,6 +618,25 @@ class SettingsPanel(QWidget):
         self.diag_export_status.setObjectName('field-hint')
         self.diag_export_status.setWordWrap(True)
         security.addRow(self.diag_export_status)
+        self.conn_transfer_label = QLabel()
+        conn_transfer_box = QWidget(self.security_group)
+        conn_transfer_row = QHBoxLayout(conn_transfer_box)
+        conn_transfer_row.setContentsMargins(0, 0, 0, 0)
+        conn_transfer_row.setSpacing(8)
+        self.conn_export_btn = QPushButton(conn_transfer_box)
+        size_compact_button(self.conn_export_btn)
+        self.conn_export_btn.clicked.connect(lambda: self._export_connections_bundle())
+        self.conn_import_btn = QPushButton(conn_transfer_box)
+        size_compact_button(self.conn_import_btn)
+        self.conn_import_btn.clicked.connect(lambda: self._import_connections_bundle())
+        conn_transfer_row.addWidget(self.conn_export_btn)
+        conn_transfer_row.addWidget(self.conn_import_btn)
+        conn_transfer_row.addStretch(1)
+        security.addRow(self.conn_transfer_label, conn_transfer_box)
+        self.conn_transfer_status = QLabel()
+        self.conn_transfer_status.setObjectName('field-hint')
+        self.conn_transfer_status.setWordWrap(True)
+        security.addRow(self.conn_transfer_status)
         self.security_note = QLabel()
         self.security_note.setObjectName('ops-safety-note')
         self.security_note.setWordWrap(True)
@@ -730,7 +753,15 @@ class SettingsPanel(QWidget):
         self.ai_import_btn = QPushButton()
         size_compact_button(self.ai_import_btn)
         self.ai_import_btn.clicked.connect(self._import_claude_code_config)
-        for btn in (self.ai_new_btn, self.ai_copy_btn, self.ai_del_btn, self.ai_default_btn, self.ai_import_btn):
+        self.ai_transfer_btn = QPushButton()
+        size_compact_button(self.ai_transfer_btn)
+        self.ai_transfer_menu = QMenu(self.ai_transfer_btn)
+        self.ai_export_conn_action = self.ai_transfer_menu.addAction('')
+        self.ai_export_conn_action.triggered.connect(lambda: self._export_connections_bundle(('models',)))
+        self.ai_import_conn_action = self.ai_transfer_menu.addAction('')
+        self.ai_import_conn_action.triggered.connect(lambda: self._import_connections_bundle(('models',)))
+        self.ai_transfer_btn.setMenu(self.ai_transfer_menu)
+        for btn in (self.ai_new_btn, self.ai_copy_btn, self.ai_del_btn, self.ai_default_btn, self.ai_import_btn, self.ai_transfer_btn):
             ai_crud.addWidget(btn)
         ai_crud.addStretch(1)
         ai_outer.addLayout(ai_crud)
@@ -1250,6 +1281,14 @@ class SettingsPanel(QWidget):
         self.section_picker.blockSignals(False)
         self._refresh_general_save_scope_text()
 
+    def focus_model_section(self, model_id: str = ''):
+        """一键定位到「模型服务」分组，并可选高亮指定模型配置。"""
+        if model_id:
+            self._ai_editing_id = str(model_id)
+        self._select_section(5)
+        self._refresh_ai_list()
+        self._schedule_ai_provider_control_fit()
+
     def _refresh_general_save_scope_text(self):
         if not hasattr(self, 'save_btn'):
             return
@@ -1383,6 +1422,62 @@ class SettingsPanel(QWidget):
         saved = f'已保存到 {path}' if zh else f'Saved to {path}'
         self.diag_export_status.setText(saved)
         show_info(self, title, saved)
+
+    def _export_connections_bundle(self, default_categories=None):
+        from ui.connection_transfer_dialog import open_export_connections_dialog
+        zh = self.language == 'zh'
+        summary = open_export_connections_dialog(
+            self,
+            language=self.language,
+            default_categories=default_categories,
+        )
+        if not summary:
+            return
+        total = sum(int(v) for v in (summary.get('counts') or {}).values())
+        mode_tag = (
+            ('口令加密包' if summary.get('mode') == 'encrypted' else '脱敏包')
+            if zh else
+            ('encrypted' if summary.get('mode') == 'encrypted' else 'sanitized')
+        )
+        msg = (
+            f'已导出 {total} 项连接（{mode_tag}）到 {os.path.basename(summary.get("path") or "")}'
+            if zh else
+            f'Exported {total} connection(s) ({mode_tag}) to {os.path.basename(summary.get("path") or "")}'
+        )
+        if default_categories == ('models',) and hasattr(self, 'ai_status'):
+            self.ai_status.setText(msg)
+        if hasattr(self, 'conn_transfer_status'):
+            self.conn_transfer_status.setText(msg)
+
+    def _import_connections_bundle(self, preferred_categories=None):
+        from ui.connection_transfer_dialog import open_import_connections_dialog
+        zh = self.language == 'zh'
+        result = open_import_connections_dialog(
+            self,
+            language=self.language,
+            preferred_categories=preferred_categories,
+        )
+        if result is None:
+            return
+        changed = set(result.changed_categories)
+        if 'models' in changed:
+            self._refresh_ai_list()
+            if hasattr(self, '_refresh_briefing_model_combo'):
+                try:
+                    self._refresh_briefing_model_combo()
+                except Exception:
+                    pass
+        if changed:
+            self.connections_imported.emit(changed)
+        msg = (
+            f'已导入 {result.total_imported} 项连接（跳过 {result.total_skipped} 项）'
+            if zh else
+            f'Imported {result.total_imported} connection(s) (skipped {result.total_skipped})'
+        )
+        if preferred_categories == ('models',) and hasattr(self, 'ai_status'):
+            self.ai_status.setText(msg)
+        if hasattr(self, 'conn_transfer_status'):
+            self.conn_transfer_status.setText(msg)
         logger.info('诊断包已导出 %s', os.path.basename(path))
 
     def _load_oracle_values(self, settings):
@@ -1975,7 +2070,10 @@ class SettingsPanel(QWidget):
             self.ai_status.setText(str(exc))
             return
         self._ai_editing_id = str(saved.get('id') or '')
+        from tools.llm_health import clear_model_health
+        clear_model_health(self._ai_editing_id or None)
         self._refresh_ai_list()
+        self.models_changed.emit()
         if zh:
             token_note = 'Token 已加密保存在本机' if profile.token else '配置中没有 Token，请手动填写'
             self.ai_status.setText(
@@ -2117,9 +2215,12 @@ class SettingsPanel(QWidget):
             saved = upsert_model_item(cfg, token_action=token_action)
             self._ai_editing_id = saved.get('id')
             self._ai_original_provider = saved.get('provider', 'intranet')
+            from tools.llm_health import clear_model_health
+            clear_model_health(saved)
             if saved.get('base_url'):
                 self.ai_base_url.setText(saved['base_url'])
             self._refresh_ai_list()
+            self.models_changed.emit()
             self.ai_status.setText('已保存' if zh else 'Saved')
             self._ai_save_in_progress = False
             self._restore_save_actions()
@@ -2152,6 +2253,7 @@ class SettingsPanel(QWidget):
         })
         self._ai_editing_id = item.get('id')
         self._refresh_ai_list()
+        self.models_changed.emit()
 
     def _copy_model_config(self):
         from tools.intranet_llm import upsert_model_item
@@ -2161,24 +2263,30 @@ class SettingsPanel(QWidget):
         saved = upsert_model_item(cfg, token_action=self._ai_token_action(new_profile=True))
         self._ai_editing_id = saved.get('id')
         self._refresh_ai_list()
+        self.models_changed.emit()
 
     def _delete_model_config(self):
         from tools.intranet_llm import delete_model_item
+        from tools.llm_health import clear_model_health
         from ui.confirm_dialog import confirm_action
         zh = self.language == 'zh'
         if not self._ai_editing_id:
             return
         if not confirm_action(self, '模型服务' if zh else 'Model service', '删除该模型配置？' if zh else 'Delete this model config?', confirm_text='删除' if zh else 'Delete', danger=True):
             return
-        delete_model_item(self._ai_editing_id)
+        deleted_id = self._ai_editing_id
+        delete_model_item(deleted_id)
+        clear_model_health(deleted_id)
         self._ai_editing_id = ''
         self._refresh_ai_list()
+        self.models_changed.emit()
 
     def _set_default_model_config(self):
         from tools.intranet_llm import set_active_model
         if self._ai_editing_id:
             set_active_model(self._ai_editing_id)
             self._refresh_ai_list()
+            self.models_changed.emit()
 
     def _probe_intranet_model(self):
         from ui.confirm_dialog import show_error
@@ -2875,6 +2983,19 @@ class SettingsPanel(QWidget):
         self.intranet_open_label.setText('内网模式（放开产品限制）' if zh else 'Intranet mode (relax product limits)')
         self.intranet_open.setText('启用（重启生效）' if zh else 'Enabled (restart to apply)')
         self.diag_export_btn.setText('导出诊断包…' if zh else 'Export diagnostics…')
+        self.conn_transfer_label.setText('连接备份与迁移' if zh else 'Connection transfer')
+        self.conn_export_btn.setText('导出全部连接…' if zh else 'Export connections…')
+        self.conn_export_btn.setToolTip(
+            '统一导出模型、数据中心数据库与 SSH 服务器连接；默认脱敏，可选口令加密迁移包'
+            if zh else
+            'Export model, database, and SSH server connections (sanitized by default or passphrase-encrypted)'
+        )
+        self.conn_import_btn.setText('导入连接…' if zh else 'Import connections…')
+        self.conn_import_btn.setToolTip(
+            '导入 PengTools 连接包（含脱敏与加密迁移包）或 Claude Code 配置文件'
+            if zh else
+            'Import a PengTools connection bundle (sanitized or encrypted) or Claude Code JSON config'
+        )
         self.security_ssl_verify.setText('启用（推荐）' if zh else 'Enabled (recommended)')
         self.security_confirm_remote_label.setText('远程请求确认' if zh else 'Confirm remote requests')
         self.security_confirm_remote.setText('启用（推荐）' if zh else 'Enabled (recommended)')
@@ -2963,6 +3084,14 @@ class SettingsPanel(QWidget):
             'Reads ANTHROPIC_* settings from the local VS Code Claude Code extension or ~/.claude/settings.json; '
             'the token is encrypted and kept on this computer only'
         )
+        self.ai_transfer_btn.setText('导入 / 导出' if zh else 'Import / Export')
+        self.ai_transfer_btn.setToolTip(
+            '导出模型连接包（默认脱敏，可选口令加密）或导入已有连接包'
+            if zh else
+            'Export model connections (sanitized or passphrase-encrypted) or import a bundle'
+        )
+        self.ai_export_conn_action.setText('导出模型连接…' if zh else 'Export model connections…')
+        self.ai_import_conn_action.setText('导入模型连接…' if zh else 'Import model connections…')
         self.ai_enabled_label.setText('启用' if zh else 'Enable')
         self.ai_enabled.setText('允许访问已配置的内网 Base URL' if zh else 'Allow the configured intranet URL')
         capability_labels = (

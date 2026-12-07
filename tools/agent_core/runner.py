@@ -1005,7 +1005,7 @@ class AgentRunner:
                     if (isinstance(error, ModelTransportError) and not isinstance(error, ModelDeadlineExceeded)
                             and turn_text_parts):
                         return interrupted_response("".join(turn_text_parts))
-                    if isinstance(error, ModelTransportError) and self.context_planner is not None and context_overflow_retries < 2:
+                    if isinstance(error, ModelTransportError) and self.context_planner is not None and context_overflow_retries < 4:
                         from .token_estimator import is_context_overflow_hint, parse_context_length_from_error
                         gw_hint = str(getattr(error, "gateway_hint", "") or "")
                         if is_context_overflow_hint(getattr(error, "status_code", None), str(error), gw_hint):
@@ -1017,7 +1017,7 @@ class AgentRunner:
                                     or getattr(getattr(self.context_planner, "limits", None), "context_window_tokens", None)
                                     or getattr(getattr(self.context_planner, "limits", None), "input_token_limit", 65_536)
                                 )
-                                target_win = parsed_limit if parsed_limit else max(16_384, int(current_win * 0.55))
+                                target_win = parsed_limit if parsed_limit else max(8_192, int(current_win * 0.5))
                                 if downshift_fn(target_win):
                                     context_overflow_retries += 1
                                     log_agent_event(
@@ -1048,6 +1048,16 @@ class AgentRunner:
                         details = repair_tool_format(error, turn_index, raw_draft="".join(turn_text_parts))
                         if details["will_retry"]:
                             continue
+                    elif isinstance(error, ModelTransportError):
+                        status_code = getattr(error, "status_code", None)
+                        gw_hint = str(getattr(error, "gateway_hint", "") or "").strip()
+                        if not gw_hint:
+                            raw_msg = str(error or "").strip()
+                            gw_hint = raw_msg.split(":", 1)[1].strip() if ":" in raw_msg else raw_msg
+                        details = {
+                            "status_code": status_code,
+                            "transport_detail": gw_hint[:240],
+                        }
                     log_failure(logger, 'MODEL_FAILED', error)
                     return finish(
                         AgentStatus.FAILED,

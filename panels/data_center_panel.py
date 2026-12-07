@@ -688,6 +688,11 @@ class DataCenterPanel(QWidget):
         for action, button in getattr(self, "_connection_menu_actions", ()):
             action.setText(button.text())
             action.setEnabled(button.isEnabled())
+        allowed = not self._manual_shutdown_gated and not self._tree_shutdown_started
+        if hasattr(self, "export_connections_action"):
+            self.export_connections_action.setEnabled(allowed)
+        if hasattr(self, "import_connections_action"):
+            self.import_connections_action.setEnabled(allowed)
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -753,6 +758,11 @@ class DataCenterPanel(QWidget):
             self._connection_menu_actions.append((action, button))
             button.setParent(toolbar)
             button.hide()
+        self.connection_menu.addSeparator()
+        self.export_connections_action = self.connection_menu.addAction("")
+        self.export_connections_action.triggered.connect(self._export_connections)
+        self.import_connections_action = self.connection_menu.addAction("")
+        self.import_connections_action.triggered.connect(self._import_connections)
         self.connection_menu.aboutToShow.connect(self._sync_connection_menu)
         self.connection_menu_btn.setMenu(self.connection_menu)
         self.connection_menu_btn.setStyleSheet("QPushButton::menu-indicator { width: 0; image: none; }")
@@ -900,10 +910,19 @@ class DataCenterPanel(QWidget):
         self.summary_hint.setObjectName("field-hint")
         self.summary_hint.setWordWrap(True)
         layout.addWidget(self.summary_hint)
+        summary_btn_row = QHBoxLayout()
+        summary_btn_row.setContentsMargins(0, 0, 0, 0)
+        summary_btn_row.setSpacing(8)
         self.summary_create_btn = QPushButton()
         apply_button(self.summary_create_btn, "secondary", compact=True)  # 工具条已有主操作，概览页不再抢第二个主按钮
         self.summary_create_btn.clicked.connect(self._new_connection)
-        layout.addWidget(self.summary_create_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        self.summary_import_btn = QPushButton()
+        apply_button(self.summary_import_btn, "ghost", compact=True)
+        self.summary_import_btn.clicked.connect(self._import_connections)
+        summary_btn_row.addWidget(self.summary_create_btn)
+        summary_btn_row.addWidget(self.summary_import_btn)
+        summary_btn_row.addStretch(1)
+        layout.addLayout(summary_btn_row)
         layout.addStretch(1)
         return page
 
@@ -1760,6 +1779,7 @@ class DataCenterPanel(QWidget):
                 "Each internal workspace is fixed to its connection ID. Switching tabs does not retarget or stop its tasks."
             )
             self.summary_create_btn.setVisible(count == 0)
+            self.summary_import_btn.setVisible(count == 0)
             self.workspace_tabs.setCurrentIndex(0)
             return
         self.summary_title.setText(summary.name)
@@ -1777,6 +1797,7 @@ class DataCenterPanel(QWidget):
             "The workspace is fixed to this connection ID. Test, refresh, or query only after an explicit action."
         )
         self.summary_create_btn.hide()
+        self.summary_import_btn.hide()
         if self.workspace_tabs.currentIndex() == 0:
             self.workspace_tabs.setCurrentIndex(0)
 
@@ -1805,6 +1826,34 @@ class DataCenterPanel(QWidget):
         if connection_id:
             self.tree.select_connection(connection_id)
             self._on_connection_selected(connection_id)
+
+    def _export_connections(self) -> None:
+        if self._manual_shutdown_gated:
+            return
+        from ui.connection_transfer_dialog import open_export_connections_dialog
+        open_export_connections_dialog(
+            self,
+            language=self.language,
+            default_categories=("databases",),
+        )
+
+    def _import_connections(self) -> None:
+        if self._manual_shutdown_gated:
+            return
+        from ui.connection_transfer_dialog import open_import_connections_dialog
+        result = open_import_connections_dialog(
+            self,
+            language=self.language,
+            preferred_categories=("databases",),
+        )
+        if result is not None and result.changed_categories:
+            if "databases" in result.changed_categories:
+                self.refresh_catalog()
+            other = result.changed_categories - {"databases"}
+            if other:
+                win = self.window()
+                if hasattr(win, "_on_connections_imported"):
+                    win._on_connections_imported(other)
 
     def _edit_connection(self) -> None:
         if self._manual_shutdown_gated:
@@ -2821,6 +2870,8 @@ class DataCenterPanel(QWidget):
         self.delete_btn.setText("删除" if zh else "Delete")
         self.favorite_btn.setText("收藏" if zh else "Favorite")
         self.refresh_btn.setText("刷新目录" if zh else "Refresh catalog")
+        self.export_connections_action.setText("导出连接…" if zh else "Export connections…")
+        self.import_connections_action.setText("导入连接…" if zh else "Import connections…")
         self.workspace_btn.setText("工作区" if zh else "Workspace")
         self.workspace_save_action.setText("保存当前工作区" if zh else "Save current workspace")
         self.workspace_restore_action.setText("恢复上次工作区" if zh else "Restore saved workspace")
@@ -2836,6 +2887,7 @@ class DataCenterPanel(QWidget):
         self.agent_btn.setToolTip("打开/收起 AI 侧栏（绑定当前连接）" if zh else "Toggle the AI panel bound to this connection")
         self.workspace_tabs.setTabText(0, "连接概览" if zh else "Connections")
         self.summary_create_btn.setText("新建连接" if zh else "New connection")
+        self.summary_import_btn.setText("导入连接…" if zh else "Import connections…")
         self._show_connection_summary(self.tree.selected_connection_id())
         self._sync_actions()
 
@@ -2889,6 +2941,8 @@ class DataCenterPanel(QWidget):
             self.workspace_tabs.updateGeometry()
         self.summary_create_btn.setVisible(not selected and not self._visible_summaries())
         self.summary_create_btn.setEnabled(allowed)
+        self.summary_import_btn.setVisible(not selected and not self._visible_summaries())
+        self.summary_import_btn.setEnabled(allowed)
 
     def manual_shutdown_snapshot(self):
         """Combine safe owner snapshots from open connection workspaces only."""

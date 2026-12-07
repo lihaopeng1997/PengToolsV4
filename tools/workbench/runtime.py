@@ -1037,6 +1037,17 @@ def _safe_status_text(result) -> str:
         return '模型连续未返回数据，已停止等待；已完成的工具结果保留，可继续此任务。请结合日志检查内网服务或连接。'
     if 'ModelDeadlineExceeded' in code:
         return '模型本轮达到客户端总时限，已保留已有记录。可能仍在生成内容，请检查设置中的单轮最长时间；不能仅凭此错误认定模型服务故障。'
+    if code == 'MODEL_FAILED:ModelTransportError':
+        from tools.llm_health import classify_llm_error
+        failed = next((event.payload for event in reversed(result.events) if event.event_type == 'failed'), {})
+        status_code = failed.get('status_code')
+        detail = str(failed.get('transport_detail') or '').strip()
+        diag = classify_llm_error(
+            status_code=status_code if isinstance(status_code, int) else None,
+            gateway_hint=detail,
+            message=detail or code,
+        )
+        return diag.format_message('zh')
     return f'Agent 执行失败（{code}）。'
 
 

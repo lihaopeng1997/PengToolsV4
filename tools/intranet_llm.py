@@ -38,6 +38,12 @@ from tools.llm_transport import (
     force_close_http_response,
     normalize_max_tokens,
 )
+from tools.llm_health import (
+    DEFAULT_CONNECT_TIMEOUT_SECONDS,
+    classify_llm_error,
+    record_model_failure,
+    record_model_ok,
+)
 from tools.security_redaction import is_sensitive_name
 
 INTRANET_DEFAULT_NAME = 'qianwen3.8'
@@ -767,13 +773,75 @@ def canonical_base_url(url: str, provider='intranet') -> str:
     return rebuilt.rstrip('/')
 
 
-def _direct_opener(verify_ssl: bool):
-    """绕过系统代理；内网自签可关校验。"""
-    https_handler = urllib.request.HTTPSHandler(
-        context=ssl.create_default_context() if verify_ssl else ssl._create_unverified_context()
-    )
+class _FastConnectError(OSError):
+    """TCP/TLS 建连超时（与慢模型响应超时区分，便于快速失败并明确提示）。"""
+
+
+def _make_fast_connect_handlers(verify_ssl: bool, connect_timeout: float = DEFAULT_CONNECT_TIMEOUT_SECONDS):
+    """构建带快速建连超时的 HTTP/HTTPS Handler，连上后立即恢复完整读超时。"""
+    ctx = ssl.create_default_context() if verify_ssl else ssl._create_unverified_context()
+    cap = max(0.5, float(connect_timeout or DEFAULT_CONNECT_TIMEOUT_SECONDS))
+
+    class _FastHTTPConnection(http.client.HTTPConnection):
+        def connect(self):
+            orig = self.timeout
+            try:
+                if orig is None or orig is socket._GLOBAL_DEFAULT_TIMEOUT:
+                    self.timeout = cap
+                else:
+                    self.timeout = min(float(orig), cap)
+                try:
+                    super().connect()
+                except (TimeoutError, socket.timeout) as exc:
+                    raise _FastConnectError(f'建立连接超时（{self.timeout:.0f}s）') from exc
+            finally:
+                self.timeout = orig
+                if self.sock is not None and orig is not None and orig is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                    try:
+                        self.sock.settimeout(orig)
+                    except OSError:
+                        pass
+
+    class _FastHTTPSConnection(http.client.HTTPSConnection):
+        def connect(self):
+            orig = self.timeout
+            try:
+                if orig is None or orig is socket._GLOBAL_DEFAULT_TIMEOUT:
+                    self.timeout = cap
+                else:
+                    self.timeout = min(float(orig), cap)
+                try:
+                    super().connect()
+                except (TimeoutError, socket.timeout) as exc:
+                    raise _FastConnectError(f'建立连接超时（{self.timeout:.0f}s）') from exc
+            finally:
+                self.timeout = orig
+                if self.sock is not None and orig is not None and orig is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                    try:
+                        self.sock.settimeout(orig)
+                    except OSError:
+                        pass
+
+    class _FastHTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(_FastHTTPConnection, req)
+
+    class _FastHTTPSHandler(urllib.request.HTTPSHandler):
+        def __init__(self):
+            super().__init__(context=ctx)
+
+        def https_open(self, req):
+            return self.do_open(_FastHTTPSConnection, req, context=self._context)
+
+    return _FastHTTPHandler(), _FastHTTPSHandler()
+
+
+def _direct_opener(verify_ssl: bool, *, connect_timeout: float = DEFAULT_CONNECT_TIMEOUT_SECONDS):
+    """绕过系统代理；内网自签可关校验；TCP/TLS 建连快速失败。"""
+    http_handler, https_handler = _make_fast_connect_handlers(verify_ssl, connect_timeout)
     return urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
+        http_handler,
         https_handler,
     )
 
@@ -783,16 +851,18 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def opener_for_profile(cfg: dict):
+def opener_for_profile(cfg: dict, *, connect_timeout: float = DEFAULT_CONNECT_TIMEOUT_SECONDS):
     provider = provider_for_config(cfg)
     validate_profile_config(cfg, require_base_url=(provider == 'deepseek'))
     if provider == 'deepseek':
+        http_handler, https_handler = _make_fast_connect_handlers(True, connect_timeout)
         return urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
-            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+            http_handler,
+            https_handler,
             _NoRedirectHandler(),
         )
-    return _direct_opener(bool(cfg.get('ssl_verify', True)))
+    return _direct_opener(bool(cfg.get('ssl_verify', True)), connect_timeout=connect_timeout)
 
 
 def _join(base_url: str, suffix: str, provider='intranet') -> str:
@@ -1090,15 +1160,25 @@ def _open_http(cfg: dict, method: str, suffix: str, body, timeout: int):
             detail = redact_llm_error(exc.read().decode('utf-8', errors='replace')[:400])
         except Exception:
             detail = str(exc)
-        raise _IntranetHttpError(exc.code, detail or str(exc.reason or '')) from exc
+        err = _IntranetHttpError(exc.code, detail or str(exc.reason or ''))
+        err.diagnostic = classify_llm_error(status_code=exc.code, gateway_hint=detail, exc=exc)
+        raise err from exc
     except urllib.error.URLError as exc:
-        raise IntranetLlmError(f'无法连接内网模型：{exc.reason}') from exc
+        reason = redact_llm_error(str(exc.reason or exc))
+        err = IntranetLlmError(f'无法连接内网模型：{reason}')
+        err.diagnostic = classify_llm_error(message=f'无法连接内网模型：{reason}', exc=exc)
+        raise err from exc
     except TimeoutError as exc:
-        raise IntranetLlmError(f'连接超时（{timeout}s）') from exc
+        err = IntranetLlmError(f'模型响应超时（{timeout}s）')
+        err.diagnostic = classify_llm_error(message=str(err), exc=exc)
+        raise err from exc
     except IntranetLlmError:
         raise
     except Exception as exc:
-        raise IntranetLlmError(redact_llm_error(str(exc))) from exc
+        msg = redact_llm_error(str(exc))
+        err = IntranetLlmError(msg)
+        err.diagnostic = classify_llm_error(message=msg, exc=exc)
+        raise err from exc
 
 
 def _request(cfg: dict, method: str, suffix: str, body=None, *, cancellation: CancellationToken | None = None) -> dict:
@@ -1388,6 +1468,7 @@ def chat_completions(messages: list[dict], cfg=None, model_config_id: str | None
     the non-streaming request.
     """
 
+    started = time.perf_counter()
     _check_chat_cancelled(cancellation)
     cfg = _cfg_for_call(cfg, model_config_id)
     provider = provider_for_config(cfg)
@@ -1402,19 +1483,38 @@ def chat_completions(messages: list[dict], cfg=None, model_config_id: str | None
     }
     if provider == 'deepseek':
         body['thinking'] = {'type': 'enabled'}
-    if anthropic_compat.protocol_for_config(cfg) == anthropic_compat.PROTOCOL_ANTHROPIC:
-        return _completion_from_request(cfg, body, cancellation, usage_out=usage_out)
     try:
-        return _finish_stream(cfg, body, on_delta=on_delta, cancellation=cancellation, usage_out=usage_out)
-    except _IntranetHttpError as exc:
-        _check_chat_cancelled(cancellation)
-        if exc.status_code not in {400, 406, 415, 422, 501} or not _STREAM_REJECTED.search(exc.detail):
+        if anthropic_compat.protocol_for_config(cfg) == anthropic_compat.PROTOCOL_ANTHROPIC:
+            answer = _completion_from_request(cfg, body, cancellation, usage_out=usage_out)
+        else:
+            try:
+                answer = _finish_stream(cfg, body, on_delta=on_delta, cancellation=cancellation, usage_out=usage_out)
+            except _IntranetHttpError as exc:
+                _check_chat_cancelled(cancellation)
+                if exc.status_code not in {400, 406, 415, 422, 501} or not _STREAM_REJECTED.search(exc.detail):
+                    raise
+                if isinstance(usage_out, dict):
+                    usage_out.clear()
+                answer = _completion_from_request(cfg, body, cancellation, usage_out=usage_out)
+            except _StreamFallback:
+                if isinstance(usage_out, dict):
+                    usage_out.clear()
+                answer = _completion_from_request(cfg, body, cancellation, usage_out=usage_out)
+    except ChatRequestCancelled:
+        raise
+    except Exception as exc:
+        if cancellation is not None and cancellation.is_cancelled():
             raise
-    except _StreamFallback:
-        pass  # No visible answer was delivered by the compatibility parser.
-    if isinstance(usage_out, dict):
-        usage_out.clear()
-    return _completion_from_request(cfg, body, cancellation, usage_out=usage_out)
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        diag = classify_llm_error(exc=exc, message=str(exc))
+        try:
+            setattr(exc, 'diagnostic', diag)
+        except Exception:
+            pass
+        record_model_failure(cfg, diag, elapsed_ms=elapsed_ms)
+        raise
+    record_model_ok(cfg, elapsed_ms=int((time.perf_counter() - started) * 1000))
+    return answer
 
 
 def probe_tool_capability(cfg=None, model_config_id: str | None = None) -> dict:
@@ -1501,18 +1601,27 @@ def ping_model(cfg=None, model_config_id: str | None = None) -> dict:
     try:
         canonical_base_url(probe.get('base_url') or '', provider=provider_for_config(probe))
         chat_completions([{'role': 'user', 'content': 'ping'}], cfg=probe)
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        record_model_ok(target, elapsed_ms=elapsed_ms)
         return {
             'ok': True,
-            'elapsed_ms': int((time.perf_counter() - started) * 1000),
+            'elapsed_ms': elapsed_ms,
             'model': str(target.get('model') or ''),
             'name': str(target.get('name') or ''),
             'error': '',
+            'error_kind': '',
+            'diagnostic': None,
         }
     except Exception as exc:
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        diag = classify_llm_error(exc=exc, message=str(exc))
+        record_model_failure(target, diag, elapsed_ms=elapsed_ms)
         return {
             'ok': False,
-            'elapsed_ms': int((time.perf_counter() - started) * 1000),
+            'elapsed_ms': elapsed_ms,
             'model': str(target.get('model') or ''),
             'name': str(target.get('name') or ''),
             'error': redact_llm_error(str(exc)),
+            'error_kind': diag.kind,
+            'diagnostic': diag,
         }

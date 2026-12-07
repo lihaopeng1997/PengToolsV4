@@ -572,7 +572,21 @@ class _WorkbenchWorker(QThread):
             self.failed.emit(self.task_id, f'{detail}\n{trace[-1200:]}')
 
 
+class _AgentPingWorker(QThread):
+    completed = pyqtSignal(object)
+
+    def __init__(self, cfg: dict):
+        super().__init__()
+        self.cfg = dict(cfg)
+
+    def run(self):
+        from tools.intranet_llm import ping_model
+        self.completed.emit(ping_model(self.cfg))
+
+
 class AgentWorkbenchPanel(QWidget):
+    open_model_settings = pyqtSignal(str)
+
     def __init__(self, language='zh'):
         super().__init__()
         self.language = language
@@ -580,6 +594,8 @@ class AgentWorkbenchPanel(QWidget):
         self._tool_calls = []            # 当前任务累计 tool_calls
         self._agent_worker = None        # _WorkbenchWorker 引用
         self._stale_workers: list[_WorkbenchWorker] = []
+        self._ping_worker: _AgentPingWorker | None = None
+        self._stale_ping_workers: list[_AgentPingWorker] = []
         self._rollback_workers: list[_RollbackWorker] = []
         self._rollback_bubbles: dict[str, object] = {}
         self._active_task = None
@@ -635,7 +651,8 @@ class AgentWorkbenchPanel(QWidget):
         # 模块 Tab 已显示“Agent 工作台”，页内只保留一行工具条
         header.hide()
         root.addWidget(header)
-        self.model_combo = QComboBox()
+        self.model_combo = QComboBox(self)
+        self.model_combo.hide()
         size_pick_combo(self.model_combo)
         # 窄窗口时模型名可收缩（悬停看全名），把宽度让给执行方式
         self.model_combo.setMinimumWidth(140)
@@ -643,17 +660,15 @@ class AgentWorkbenchPanel(QWidget):
         self.model_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.model_combo.setMinimumContentsLength(10)
         self.model_combo.setToolTip('任务执行使用的内网模型')
-        self.dir_btn = QPushButton()
+        self.dir_btn = QPushButton(self)
         apply_button(self.dir_btn, 'ghost', compact=True)
         self.dir_btn.clicked.connect(self._bind_directory)
-        self.dir_label = QLabel()
-        self.dir_label.setObjectName('field-hint')
-        self.dir_label.setMaximumWidth(280)
-        self.dir_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.dir_btn.hide()
 
         self.model_combo.currentIndexChanged.connect(self._on_model_changed)
 
-        self.exec_mode_combo = QComboBox()
+        self.exec_mode_combo = QComboBox(self)
+        self.exec_mode_combo.hide()
         from ui.field_metrics import size_enum_combo
         size_enum_combo(self.exec_mode_combo, min_w=100, max_w=160)
         self.exec_mode_combo.currentIndexChanged.connect(self._on_exec_mode_changed)
@@ -829,6 +844,25 @@ class AgentWorkbenchPanel(QWidget):
         self.scroll.hide()
         center_l.addWidget(thread_container, 1)
 
+        from ui.llm_status_banner import LlmStatusBanner
+        banner_host = QWidget()
+        banner_host.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        banner_row = QHBoxLayout(banner_host)
+        banner_row.setContentsMargins(0, 0, 0, 0)
+        banner_row.addStretch(1)
+        self.llm_banner = LlmStatusBanner(banner_host, language=self.language)
+        self.llm_banner.setMaximumWidth(900)
+        self.llm_banner.open_settings_requested.connect(self._request_open_model_settings)
+        self.llm_banner.switch_model_requested.connect(self._switch_to_fallback_model)
+        self.llm_banner.retry_requested.connect(self._ping_current_model)
+        self.llm_banner.import_requested.connect(self._import_connections_from_banner)
+        self.llm_banner.close_btn.clicked.connect(lambda: banner_host.hide())
+        banner_row.addWidget(self.llm_banner, 100)
+        banner_row.addStretch(1)
+        banner_host.hide()
+        self._llm_banner_host = banner_host
+        center_l.addWidget(banner_host, 0)
+
         composer_container = QFrame()
         composer_container.setObjectName('agent-composer-card')
         composer_container.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
@@ -900,7 +934,7 @@ class AgentWorkbenchPanel(QWidget):
         )
         self.exec_mode_combo.currentIndexChanged.connect(lambda *_: self._sync_model_pill_mode())
 
-        self.send_hint = QLabel()
+        self.send_hint = QLabel(self)
         self.send_hint.setObjectName('field-hint')
         self.send_hint.setMinimumWidth(0)
         self.send_hint.setWordWrap(False)
@@ -911,7 +945,7 @@ class AgentWorkbenchPanel(QWidget):
         apply_button(self.send_btn, 'primary', compact=True)
         self.send_btn.setFixedHeight(28)
         self.send_btn.clicked.connect(self._on_action_clicked)
-        self.stop_btn = QPushButton()
+        self.stop_btn = QPushButton(self)
         apply_button(self.stop_btn, 'secondary', compact=True)
         self.stop_btn.clicked.connect(self._stop)
         self.stop_btn.hide()
@@ -1045,6 +1079,8 @@ class AgentWorkbenchPanel(QWidget):
         self.context_toggle_btn.setToolTip('显示/隐藏项目文件与预览面板' if zh else 'Toggle project files and preview panel')
         self._set_conflict_button_count(self._conflict_count)
         self.space_title.setText('工作区' if zh else 'Workspaces')
+        if hasattr(self, 'llm_banner'):
+            self.llm_banner.set_language(language)
         self.space_search.setPlaceholderText('搜索对话…' if zh else 'Search chats…')
         self.space_empty.setText(
             '还没有工作区。点「新建工作区」，或直接点上方「新对话」开始。' if zh else
@@ -1092,7 +1128,7 @@ class AgentWorkbenchPanel(QWidget):
         self.exec_mode_combo.addItem('直接执行' if zh else 'Run directly', False)
         self.exec_mode_combo.addItem('先列计划' if zh else 'Plan first', True)
         self.exec_mode_combo.setCurrentIndex(1 if self._plan_confirm else 0)
-        self.exec_mode_combo.setVisible(True)
+        self.exec_mode_combo.hide()
         self.exec_mode_combo.blockSignals(False)
         # Keep every translated option readable at narrow window sizes. The
         # generic enum metric has a 160px cap, which clips the English labels.
@@ -1255,18 +1291,149 @@ class AgentWorkbenchPanel(QWidget):
     # ── 模型选择 ──────────────────────────────────────────────────────────
 
     def _populate_model_popup_extras(self, menu: QMenu):
-        if self.exec_mode_combo.count() <= 0:
-            return
-        menu.addSeparator()
         zh = self.language == 'zh'
-        sec = menu.addAction('执行方式' if zh else 'Execution mode')
-        sec.setEnabled(False)
-        cur = self.exec_mode_combo.currentIndex()
-        for idx in range(self.exec_mode_combo.count()):
-            label = self.exec_mode_combo.itemText(idx)
-            prefix = '✓  ' if idx == cur else '    '
-            act = menu.addAction(f'{prefix}{label}')
-            act.triggered.connect(lambda _checked=False, i=idx: self.exec_mode_combo.setCurrentIndex(i))
+        if self.exec_mode_combo.count() > 0:
+            menu.addSeparator()
+            sec = menu.addAction('执行方式' if zh else 'Execution mode')
+            sec.setEnabled(False)
+            cur = self.exec_mode_combo.currentIndex()
+            for idx in range(self.exec_mode_combo.count()):
+                label = self.exec_mode_combo.itemText(idx)
+                prefix = '✓  ' if idx == cur else '    '
+                act = menu.addAction(f'{prefix}{label}')
+                act.triggered.connect(lambda _checked=False, i=idx: self.exec_mode_combo.setCurrentIndex(i))
+        menu.addSeparator()
+        ping_act = menu.addAction('⚡ 测试当前模型连通性' if zh else '⚡ Test model connectivity')
+        ping_act.setEnabled(self.model_combo.count() > 0 and self._ping_worker is None)
+        ping_act.triggered.connect(self._ping_current_model)
+        settings_act = menu.addAction('⚙ 前往模型设置…' if zh else '⚙ Model settings…')
+        settings_act.triggered.connect(self._request_open_model_settings)
+
+    def _request_open_model_settings(self):
+        model = self._current_model() or {}
+        self.open_model_settings.emit(str(model.get('id') or ''))
+
+    def _switch_to_fallback_model(self, model_id: str):
+        target = str(model_id or '').strip()
+        if not target:
+            return
+        for idx in range(self.model_combo.count()):
+            data = self.model_combo.itemData(idx)
+            if isinstance(data, dict) and str(data.get('id') or '') == target:
+                self.model_combo.setCurrentIndex(idx)
+                if hasattr(self, 'model_pill'):
+                    self.model_pill.sync()
+                self.refresh_llm_health_banner()
+                return
+
+    def _import_connections_from_banner(self):
+        from ui.connection_transfer_dialog import open_import_connections_dialog
+        result = open_import_connections_dialog(
+            self,
+            language=self.language,
+            preferred_categories=('models',),
+        )
+        if result is not None and result.changed_categories:
+            if 'models' in result.changed_categories:
+                self._reload_models()
+            win = self.window()
+            if hasattr(win, '_on_connections_imported'):
+                win._on_connections_imported(result.changed_categories)
+
+    def _ping_current_model(self):
+        if self._closing or self._ping_worker is not None:
+            return
+        model = self._current_model()
+        if model is None:
+            self.refresh_llm_health_banner()
+            return
+        cfg = dict(model)
+        cfg['enabled'] = True
+        if hasattr(self, 'llm_banner') and self.llm_banner.mode == 'outage':
+            self.llm_banner.set_retrying(True)
+        self._set_transient_status('正在测试当前模型连通性…' if self.language == 'zh' else 'Testing model connectivity…')
+        worker = _AgentPingWorker(cfg)
+        self._ping_worker = worker
+        worker.completed.connect(lambda payload, w=worker: self._on_agent_ping_done(payload, w))
+        worker.finished.connect(lambda w=worker: self._on_agent_ping_finished(w))
+        worker.start()
+
+    def _on_agent_ping_done(self, payload: dict, worker=None):
+        if self._closing or (worker is not None and self._ping_worker is not None and worker is not self._ping_worker):
+            return
+        zh = self.language == 'zh'
+        if hasattr(self, 'llm_banner'):
+            self.llm_banner.set_retrying(False)
+        data = payload if isinstance(payload, dict) else {}
+        if data.get('ok'):
+            elapsed = data.get('elapsed_ms')
+            self._set_transient_status(
+                f'模型连通正常（{elapsed} ms）' if zh and elapsed is not None else
+                ('模型连通正常' if zh else 'Model connectivity OK')
+            )
+            self._hide_llm_banner()
+        else:
+            from tools.llm_health import classify_llm_error
+            diag = data.get('diagnostic') or classify_llm_error(message=str(data.get('error') or ''))
+            self._clear_transient_status()
+            self.refresh_llm_health_banner(explicit_diagnostic=diag)
+
+    def _on_agent_ping_finished(self, worker):
+        if worker in self._stale_ping_workers:
+            self._stale_ping_workers.remove(worker)
+        if self._ping_worker is worker:
+            self._ping_worker = None
+        if worker is not None:
+            try:
+                worker.deleteLater()
+            except RuntimeError:
+                pass
+
+    def _hide_llm_banner(self):
+        if hasattr(self, 'llm_banner'):
+            self.llm_banner.clear_banner()
+        host = getattr(self, '_llm_banner_host', None)
+        if host is not None:
+            host.hide()
+
+    def refresh_llm_health_banner(self, *, explicit_diagnostic=None):
+        banner = getattr(self, 'llm_banner', None)
+        host = getattr(self, '_llm_banner_host', None)
+        if banner is None or host is None:
+            return
+        from tools.intranet_llm import load_model_catalog
+        from tools.llm_health import get_model_health, list_healthy_fallbacks
+
+        model = self._current_model()
+        if model is None or not model.get('enabled') or not model.get('base_url'):
+            catalog = load_model_catalog() or {}
+            has_disabled = bool(catalog.get('items'))
+            banner.show_no_model(has_disabled_profiles=has_disabled)
+            host.show()
+            return
+
+        diag = explicit_diagnostic
+        if diag is None:
+            entry = get_model_health(model)
+            if entry is not None and entry.status == 'down' and entry.last_error is not None:
+                diag = entry.last_error
+        if diag is None:
+            self._hide_llm_banner()
+            return
+
+        enabled_models = [
+            self.model_combo.itemData(i)
+            for i in range(self.model_combo.count())
+            if isinstance(self.model_combo.itemData(i), dict)
+        ]
+        fallbacks = list_healthy_fallbacks(model, enabled_models)
+        label = str(model.get('name') or model.get('model') or '').strip()
+        banner.show_outage(
+            diag,
+            model_label=label,
+            fallback_model=(fallbacks[0] if fallbacks else None),
+        )
+        host.show()
 
     def _sync_model_pill_mode(self):
         pill = getattr(self, 'model_pill', None)
@@ -1289,6 +1456,7 @@ class AgentWorkbenchPanel(QWidget):
         self.model_combo.blockSignals(False)
         if hasattr(self, 'model_pill'):
             self.model_pill.sync()
+        self.refresh_llm_health_banner()
         self._refresh_context_meter_preview()
 
     def _on_model_changed(self, idx: int = 0):
@@ -1298,6 +1466,7 @@ class AgentWorkbenchPanel(QWidget):
             s = load_settings()
             s['model_chat_last_model_id'] = data.get('id')
             save_settings(s)
+        self.refresh_llm_health_banner()
         self._refresh_context_meter_preview()
 
     def _current_model(self) -> dict | None:
@@ -2584,6 +2753,10 @@ class AgentWorkbenchPanel(QWidget):
         user_text = self.input.toPlainText().strip()
         if not user_text and not self._file_attachments and not self._image_attachments:
             return
+        model_cfg = dict(self._current_model() or {})
+        if not model_cfg.get('enabled') or not model_cfg.get('base_url'):
+            self.refresh_llm_health_banner()
+            return
         if not self._workspace_session:
             self._new_workspace()
         ws = self._workspace_session
@@ -2593,7 +2766,6 @@ class AgentWorkbenchPanel(QWidget):
         if not ws_dir or not os.path.isdir(ws_dir):
             self._append_message('assistant', '请先绑定工作文件夹，再发起任务。' if self.language == 'zh' else 'Bind a workspace folder before starting a task.')
             return
-        model_cfg = dict(self._current_model() or {})
         skill_snapshot = None
         if self._selected_skill is not None:
             try:
@@ -2656,9 +2828,6 @@ class AgentWorkbenchPanel(QWidget):
         conv = self._active_conversation_of(ws)
         if conv is None:
             self._append_message('assistant', '请先新建对话。' if self.language == 'zh' else 'Create a conversation before starting a task.')
-            return
-        if not model_cfg.get('enabled') or not model_cfg.get('base_url'):
-            self._append_message('assistant', '当前模型未启用或未配置 Base URL，请在设置中检查。' if self.language == 'zh' else 'The selected model is disabled or has no Base URL. Check Settings.')
             return
         self.input.clear()
         import copy
@@ -3083,6 +3252,14 @@ class AgentWorkbenchPanel(QWidget):
                 self._refresh_tree(ws_dir)
             self._refresh_space_tree(select_ws_id=task['workspace_id'],
                                      select_conv_id=task['conversation_id'])
+            # 同步共享模型健康态横幅：本次命中宕机时展示切换备用模型/设置入口，正常完成时收起横幅
+            from tools.llm_health import get_model_health
+            profile_id = str(task.get('profile_id') or '')
+            entry = get_model_health(profile_id) if profile_id else None
+            if entry is not None and entry.status == 'down' and entry.last_error is not None:
+                self.refresh_llm_health_banner(explicit_diagnostic=entry.last_error)
+            elif not reason:
+                self._hide_llm_banner()
 
     def _finalize_stream_bubble_in_place(
         self,
@@ -3398,6 +3575,9 @@ class AgentWorkbenchPanel(QWidget):
         self._clear_transient_status()
         self._clear_stream_preview()
         zh = self.language == 'zh'
+        from tools.llm_health import classify_llm_error
+        diag = classify_llm_error(message=error_text)
+        self.refresh_llm_health_banner(explicit_diagnostic=diag)
         self._append_message('assistant',
             (f'⚠️ 工作台任务异常：{error_text}' if zh
              else f'⚠️ Workbench task error: {error_text}'))
@@ -3468,6 +3648,10 @@ class AgentWorkbenchPanel(QWidget):
             if task and task.get('cancellation') is not None:
                 task['invalidated'] = True
                 task['cancellation'].cancel('application shutdown')
+            if self._ping_worker is not None:
+                if self._ping_worker.isRunning():
+                    self._stale_ping_workers.append(self._ping_worker)
+                self._ping_worker = None
             active_workers = [w for w in ([self._agent_worker, *self._stale_workers]) if w is not None]
             for worker in active_workers:
                 worker.stop()

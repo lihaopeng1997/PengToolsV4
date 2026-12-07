@@ -549,6 +549,163 @@ def _strict_response_format(config: Mapping[str, Any]) -> dict[str, Any]:
     return {"type": kind} if kind in {"json_object", "json_schema"} else {"type": "json_object"}
 
 
+def _merge_wire_content(left: Any, right: Any) -> Any:
+    """Losslessly join two adjacent same-role wire message contents."""
+    if left in (None, ""):
+        return right
+    if right in (None, ""):
+        return left
+    if isinstance(left, str) and isinstance(right, str):
+        return f"{left}\n\n{right}"
+
+    def _to_blocks(val: Any) -> list[Any]:
+        if isinstance(val, list):
+            return list(val)
+        return [{"type": "text", "text": str(val)}]
+
+    return _to_blocks(left) + _to_blocks(right)
+
+
+def _normalize_openai_wire_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Ensure OpenAI/Qwen/vLLM strict chat-template validity on the wire only.
+
+    Canonical in-memory and persisted history stays untouched. On the wire:
+    - All ``system`` messages appear only at the leading prefix.
+    - ``tool_call_id`` values are unique across turns while preserving exact
+      ``assistant.tool_calls`` <-> ``role=tool`` pairing.
+    - Orphan ``tool`` messages or incomplete tool blocks are never emitted.
+    - Adjacent ``user -> user`` or ``assistant -> assistant`` sequences (e.g. from
+      ``MemoryContextPlanner`` inserting a historical context note adjacent to a
+      prior assistant reply or before ``assistant.tool_calls``) are merged cleanly.
+    - The first non-system message is always ``role=user``.
+    """
+    leading_system: list[dict[str, Any]] = []
+    body: list[dict[str, Any]] = []
+    for item in messages:
+        if not isinstance(item, dict):
+            continue
+        msg = dict(item)
+        role = str(msg.get("role") or "").strip().lower()
+        msg["role"] = role
+        if role == "system":
+            leading_system.append(msg)
+        elif role in {"user", "assistant", "tool"}:
+            body.append(msg)
+
+    # Pass 1: validate tool exchanges & disambiguate duplicate tool_call_ids across turns.
+    validated: list[dict[str, Any]] = []
+    used_call_ids: set[str] = set()
+    remap_seq = 0
+    idx = 0
+    while idx < len(body):
+        msg = body[idx]
+        role = msg["role"]
+        if role == "tool":
+            # Orphan tool message without a matching preceding assistant tool_calls block.
+            idx += 1
+            continue
+        raw_calls = msg.get("tool_calls") if role == "assistant" else None
+        if isinstance(raw_calls, list) and raw_calls:
+            expected_ids: list[str] = []
+            valid_calls: list[dict[str, Any]] = []
+            for call in raw_calls:
+                if not isinstance(call, Mapping):
+                    continue
+                cid = str(call.get("id") or "").strip()
+                if not cid or cid in expected_ids:
+                    continue
+                expected_ids.append(cid)
+                valid_calls.append(dict(call))
+            cursor = idx + 1
+            tool_by_id: dict[str, dict[str, Any]] = {}
+            while cursor < len(body) and body[cursor]["role"] == "tool":
+                tmsg = dict(body[cursor])
+                tid = str(tmsg.get("tool_call_id") or "").strip()
+                if tid in expected_ids and tid not in tool_by_id:
+                    tool_by_id[tid] = tmsg
+                cursor += 1
+            if valid_calls and len(tool_by_id) == len(expected_ids):
+                id_map: dict[str, str] = {}
+                rebuilt_calls: list[dict[str, Any]] = []
+                for call in valid_calls:
+                    old_id = str(call["id"]).strip()
+                    new_id = old_id
+                    if new_id in used_call_ids:
+                        remap_seq += 1
+                        new_id = f"{old_id}__t{remap_seq}"
+                        while new_id in used_call_ids:
+                            remap_seq += 1
+                            new_id = f"{old_id}__t{remap_seq}"
+                    used_call_ids.add(new_id)
+                    id_map[old_id] = new_id
+                    ccopy = dict(call)
+                    ccopy["id"] = new_id
+                    rebuilt_calls.append(ccopy)
+                asst_copy = dict(msg)
+                asst_copy["tool_calls"] = rebuilt_calls
+                validated.append(asst_copy)
+                for old_id in expected_ids:
+                    tcopy = dict(tool_by_id[old_id])
+                    tcopy["tool_call_id"] = id_map[old_id]
+                    validated.append(tcopy)
+            else:
+                # Incomplete/corrupted tool exchange: keep only visible text if any.
+                text_only = msg.get("content")
+                if text_only not in (None, ""):
+                    fallback_asst = {"role": "assistant", "content": text_only}
+                    validated.append(fallback_asst)
+            idx = cursor
+            continue
+        validated.append(msg)
+        idx += 1
+
+    # Pass 2: enforce role alternation (no user->user, no plain assistant->assistant,
+    # and no leading assistant right after system).
+    normalized: list[dict[str, Any]] = []
+    for msg in validated:
+        role = msg["role"]
+        has_calls = role == "assistant" and bool(msg.get("tool_calls"))
+        if role == "user":
+            if msg.get("content") in (None, ""):
+                msg = dict(msg, content="（空）")
+            if normalized and normalized[-1]["role"] == "user":
+                normalized[-1] = dict(
+                    normalized[-1],
+                    content=_merge_wire_content(normalized[-1].get("content"), msg.get("content")),
+                )
+            else:
+                normalized.append(msg)
+            continue
+        if role == "assistant":
+            if not has_calls and msg.get("content") in (None, ""):
+                msg = dict(msg, content="（空）")
+            if normalized and normalized[-1]["role"] == "assistant" and not normalized[-1].get("tool_calls"):
+                # Merge previous plain assistant (e.g. MemoryContextPlanner note or prior
+                # assistant text) into this assistant turn so strict gateways never see
+                # consecutive `assistant -> assistant`.
+                merged = dict(msg)
+                merged["content"] = _merge_wire_content(normalized[-1].get("content"), msg.get("content"))
+                if not merged.get("reasoning_content") and normalized[-1].get("reasoning_content"):
+                    merged["reasoning_content"] = normalized[-1]["reasoning_content"]
+                normalized[-1] = merged
+            else:
+                normalized.append(msg)
+            continue
+        # role == "tool" (already guaranteed to follow its matching assistant tool_calls)
+        normalized.append(msg)
+
+    if normalized and normalized[0]["role"] == "assistant":
+        normalized.insert(0, {"role": "user", "content": "（历史会话上下文）"})
+
+    if len(leading_system) > 1:
+        merged_sys = "\n\n".join(
+            str(m.get("content") or "").strip() for m in leading_system if str(m.get("content") or "").strip()
+        )
+        leading_system = [{"role": "system", "content": merged_sys}] if merged_sys else []
+
+    return leading_system + normalized
+
+
 def _messages_without_native_tool_roles(
     messages: list[dict[str, Any]],
     *,
@@ -1034,6 +1191,7 @@ class ModelAdapter:
             already_system = bool(messages) and messages[0].get("role") == "system"
             if not already_system:
                 messages.insert(0, {"role": "system", "content": system_prompt})
+        messages = _normalize_openai_wire_messages(messages)
         body: dict[str, Any] = {
             "model": configured_model,
             "messages": messages,
@@ -1613,18 +1771,9 @@ class ModelAdapter:
         return turn
 
     @staticmethod
-    def _extract_http_error_hint(error: urllib.error.HTTPError) -> str:
-        """Read a tiny sanitized snippet of a gateway error body for classification only."""
-        raw = b""
-        try:
-            reader = getattr(error, "read", None)
-            if callable(reader):
-                raw = reader(2048) or b""
-        except Exception:
-            raw = b""
-        if not raw:
-            return ""
-        text = raw.decode("utf-8", errors="ignore").strip()
+    def _extract_http_error_text(raw_text: str) -> str:
+        """Extract a sanitized, human-readable error snippet from a gateway response body."""
+        text = str(raw_text or "").strip()
         if not text:
             return ""
         pieces: list[str] = []
@@ -1645,14 +1794,32 @@ class ModelAdapter:
                     pieces.append(val.strip())
         if not pieces and not text.lstrip().startswith("<"):
             pieces.append(text)
-        hint = " ".join(pieces)[:240]
+        hint = " ".join(pieces)[:360]
         if hint:
             try:
-                from tools.sql_guard import redact_error
-                hint = redact_error(hint)
+                from tools import intranet_llm
+                hint = intranet_llm.redact_llm_error(hint)
             except Exception:
-                pass
+                try:
+                    from tools.sql_guard import redact_error
+                    hint = redact_error(hint)
+                except Exception:
+                    pass
         return hint
+
+    @staticmethod
+    def _extract_http_error_hint(error: urllib.error.HTTPError) -> str:
+        """Read a tiny sanitized snippet of a gateway error body for classification only."""
+        raw = b""
+        try:
+            reader = getattr(error, "read", None)
+            if callable(reader):
+                raw = reader(4096) or b""
+        except Exception:
+            raw = b""
+        if not raw:
+            return ""
+        return ModelAdapter._extract_http_error_text(raw.decode("utf-8", errors="ignore"))
 
     @staticmethod
     def _as_transport_error(error: Exception) -> ModelAdapterError:
@@ -1682,6 +1849,7 @@ class ModelAdapter:
             turn = self._complete_turn(request, cancellation=cancellation, on_delta=on_delta)
         except Exception as error:
             log_agent_event('model_turn_failed', run_id=run_id, error_type=type(error).__name__,
+                            status_code=_status_code(error),
                             elapsed_ms=int((time.monotonic() - started) * 1000),
                             cancelled=_is_cancelled(cancellation))
             raise
@@ -1942,6 +2110,7 @@ class UrlLibStreamingTransport:
             reader = _response_reader(response)
             if reader is None:
                 raise ModelTransportError("model response has no readable stream")
+            health_recorded = False
             while True:
                 if _is_cancelled(cancellation):
                     return
@@ -1982,31 +2151,65 @@ class UrlLibStreamingTransport:
                         if tail:
                             yield tail
                     return
+                if not health_recorded:
+                    health_recorded = True
+                    from tools.llm_health import record_model_ok
+                    record_model_ok(cfg)
                 if translator is not None:
                     chunk = translator.feed(chunk)
                     if not chunk:
                         continue
                 yield chunk
         except urllib.error.HTTPError as exc:
-            detail = ""
+            from tools.llm_health import classify_llm_error, record_model_failure
+            raw_text = ""
             try:
-                raw_err = exc.read()
+                raw_err = exc.read(4096)
                 if raw_err:
-                    detail = intranet_llm.redact_llm_error(raw_err.decode("utf-8", errors="replace")[:240])
+                    raw_text = raw_err.decode("utf-8", errors="replace")
             except Exception:
-                detail = ""
+                raw_text = ""
+            detail = ModelAdapter._extract_http_error_text(raw_text)
+            diag = classify_llm_error(status_code=exc.code, gateway_hint=detail, exc=exc)
+            record_model_failure(cfg, diag)
             message = f"model gateway HTTP {exc.code}" + (f": {detail}" if detail else "")
-            raise ModelTransportError(message, status_code=exc.code) from exc
+            err = ModelTransportError(message, status_code=exc.code)
+            err.gateway_hint = detail
+            err.diagnostic = diag
+            err.error_kind = diag.kind
+            raise err from exc
         except urllib.error.URLError as exc:
-            raise ModelTransportError("cannot connect to intranet model", retryable=True) from exc
+            from tools.llm_health import classify_llm_error, record_model_failure
+            reason = intranet_llm.redact_llm_error(str(exc.reason or exc))
+            diag = classify_llm_error(message=f"cannot connect to intranet model: {reason}", exc=exc)
+            record_model_failure(cfg, diag)
+            err = ModelTransportError("cannot connect to intranet model", retryable=True)
+            err.gateway_hint = reason
+            err.diagnostic = diag
+            err.error_kind = diag.kind
+            raise err from exc
         except ModelTransportError:
             raise
         except TimeoutError as exc:
-            raise ModelTransportError("model gateway timed out", retryable=True) from exc
+            from tools.llm_health import classify_llm_error, record_model_failure
+            diag = classify_llm_error(message="model gateway timed out", exc=exc)
+            record_model_failure(cfg, diag)
+            err = ModelTransportError("model gateway timed out", retryable=True)
+            err.diagnostic = diag
+            err.error_kind = diag.kind
+            raise err from exc
         except OSError as exc:
             if _is_cancelled(cancellation):
                 return
-            raise ModelTransportError("model transport failed", retryable=True) from exc
+            from tools.llm_health import classify_llm_error, record_model_failure
+            reason = intranet_llm.redact_llm_error(str(exc))
+            diag = classify_llm_error(message=reason or "model transport failed", exc=exc)
+            record_model_failure(cfg, diag)
+            err = ModelTransportError("model transport failed", retryable=True)
+            err.gateway_hint = reason
+            err.diagnostic = diag
+            err.error_kind = diag.kind
+            raise err from exc
         finally:
             watcher_stop.set()
             close_response()
