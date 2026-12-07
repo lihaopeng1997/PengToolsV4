@@ -4,10 +4,11 @@ import datetime
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QFrame, QHeaderView, QHBoxLayout,
+    QApplication, QComboBox, QFrame, QHeaderView, QHBoxLayout,
     QLabel, QPushButton, QSizePolicy, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
+from ui.file_dialog import get_save_file_name
 
 from ui.confirm_dialog import show_error, show_warning
 from tools.vin_generator import (
@@ -331,7 +332,11 @@ class VinPanel(QWidget):
     def _export(self):
         from tools.dialog_paths import get_dialog_save_path, remember_dialog_path
         start = get_dialog_save_path('vin_export_csv', 'vin_test_data.csv')
-        path, _ = QFileDialog.getSaveFileName(self, 'CSV', start, 'CSV (*.csv)')
+        zh = self.language == 'zh'
+        path, _ = get_save_file_name(
+            self, '导出 CSV' if zh else 'Export CSV', start, 'CSV (*.csv)',
+            language=self.language,
+        )
         if not path:
             return
         remember_dialog_path('vin_export_csv', path)

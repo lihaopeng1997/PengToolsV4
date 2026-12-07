@@ -10,11 +10,12 @@ import uuid
 from PyQt6.QtCore import QEvent, QPoint, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QFont, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout,
+    QAbstractItemView, QComboBox, QDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QPlainTextEdit,
     QPushButton, QScrollArea, QSizePolicy, QSplitter, QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit,
     QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
+from ui.file_dialog import get_save_file_name
 
 from config import SQL_DRAFTS_DIR
 from panels.ai_token_edit import AiPromptEdit, ObjectPickDialog
@@ -2651,8 +2652,9 @@ class AiWorkbenchPanel(QWidget):
         os.makedirs(SQL_DRAFTS_DIR, exist_ok=True)
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('sql_draft', SQL_DRAFTS_DIR)
-        path, _filter = QFileDialog.getSaveFileName(
+        path, _filter = get_save_file_name(
             self, '保存 SQL 草稿' if zh else 'Save SQL draft', start, 'SQL (*.sql)',
+            language=self.language,
         )
         if not path:
             return

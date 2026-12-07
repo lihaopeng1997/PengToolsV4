@@ -3,10 +3,11 @@
 from pathlib import Path
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QVBoxLayout
+from PyQt6.QtWidgets import QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QVBoxLayout
 
 from ui.confirm_dialog import confirm_action
 from ui.design_system import apply_button
+from ui.file_dialog import get_open_file_name, get_save_file_name
 
 
 class MongoTransferDialog(QDialog):
@@ -87,10 +88,22 @@ class MongoTransferDialog(QDialog):
 
     def _browse(self):
         if self.exporting:
-            path, _ = QFileDialog.getSaveFileName(self, self.windowTitle(), '', 'Extended JSON Lines (*.jsonl)',
-                                                 options=QFileDialog.Option.DontConfirmOverwrite)
+            path, _ = get_save_file_name(
+                self,
+                self.windowTitle(),
+                '',
+                'Extended JSON Lines (*.jsonl)',
+                language=self.language,
+                confirm_overwrite=False,
+            )
         else:
-            path, _ = QFileDialog.getOpenFileName(self, self.windowTitle(), '', 'Extended JSON (*.json *.jsonl *.ndjson)')
+            path, _ = get_open_file_name(
+                self,
+                self.windowTitle(),
+                '',
+                'Extended JSON (*.json *.jsonl *.ndjson)',
+                language=self.language,
+            )
         if path:
             self.path.setText(path)
 

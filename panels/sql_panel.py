@@ -6,11 +6,12 @@ import sys
 from PyQt6.QtCore import QDate, QThread, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog, QFormLayout,
+    QApplication, QCheckBox, QComboBox, QDateEdit, QDialog, QFormLayout,
     QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
     QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSplitter, QTableWidget,
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
+from ui.file_dialog import get_existing_directory, get_open_file_names
 
 from config import DELIVERY_TEMPLATE, VALIDATION_TEMPLATE, load_last_choices, load_systems, save_systems, update_last_choices
 from tools.sql_tool import (
@@ -390,7 +391,10 @@ class SqlToolPanel(QWidget):
     def _choose_release_root(self):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('sql_release_root', self.release_root.text())
-        path = QFileDialog.getExistingDirectory(self, '选择生产发版任务清单目录', start)
+        path = get_existing_directory(
+            self, '选择生产发版任务清单目录', start,
+            language=getattr(self, 'language', 'zh'),
+        )
         if path:
             remember_dialog_path('sql_release_root', path, is_directory=True)
             self.release_root.setText(path)
@@ -1487,7 +1491,14 @@ class SqlToolPanel(QWidget):
     def _load_file(self):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('sql_import_files')
-        paths, _ = QFileDialog.getOpenFileNames(self, 'SQL', start, 'SQL (*.sql *.txt);;All files (*.*)')
+        zh = getattr(self, 'language', 'zh') == 'zh'
+        paths, _ = get_open_file_names(
+            self,
+            '选择 SQL 文件' if zh else 'SQL',
+            start,
+            'SQL 文件 (*.sql *.txt);;所有文件 (*.*)' if zh else 'SQL (*.sql *.txt);;All files (*.*)',
+            language=getattr(self, 'language', 'zh'),
+        )
         if not paths:
             return
         remember_dialog_path('sql_import_files', paths)
@@ -1712,7 +1723,13 @@ class SqlToolPanel(QWidget):
     def _choose_root(self):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('sql_output_root', self.output_root.text())
-        path = QFileDialog.getExistingDirectory(self, 'Output', start)
+        zh = getattr(self, 'language', 'zh') == 'zh'
+        path = get_existing_directory(
+            self,
+            '选择输出目录' if zh else 'Output',
+            start,
+            language=getattr(self, 'language', 'zh'),
+        )
         if path:
             remember_dialog_path('sql_output_root', path, is_directory=True)
             self.output_root.setText(path)

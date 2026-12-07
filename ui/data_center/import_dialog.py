@@ -12,7 +12,6 @@ from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
-    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -308,11 +307,14 @@ class ManualImportDialog(QDialog):
         return zh if self._zh else en
 
     def _browse_source(self) -> None:
-        path, _selected_filter = QFileDialog.getOpenFileName(
+        from ui.file_dialog import get_open_file_name
+
+        path, _selected_filter = get_open_file_name(
             self,
             self._tr("选择 CSV 或 XLSX 文件", "Choose a CSV or XLSX file"),
             self.path_edit.text().strip(),
             "CSV/XLSX (*.csv *.xlsx);;CSV (*.csv);;Excel (*.xlsx)",
+            language="zh" if self._zh else "en",
         )
         if path:
             self.path_edit.setText(path)

@@ -4,10 +4,11 @@ import base64
 from pathlib import Path
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout
+from PyQt6.QtWidgets import QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout
 
 from ui.confirm_dialog import confirm_action
 from ui.design_system import apply_button
+from ui.file_dialog import get_save_file_name
 
 
 class RedisExportDialog(QDialog):
@@ -75,7 +76,14 @@ class RedisExportDialog(QDialog):
         self.export_btn.setEnabled(not self._completed and self._worker is None and bool(self.path.text().strip()) and type(self.keys.currentData()) is bytes)
 
     def _browse(self):
-        path, _ = QFileDialog.getSaveFileName(self, self.windowTitle(), '', 'JSON (*.json)', options=QFileDialog.Option.DontConfirmOverwrite)
+        path, _ = get_save_file_name(
+            self,
+            self.windowTitle(),
+            '',
+            'JSON (*.json)',
+            language=self.language,
+            confirm_overwrite=False,
+        )
         if path:
             self.path.setText(path)
 

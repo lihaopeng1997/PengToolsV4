@@ -16,11 +16,12 @@ from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QBrush, QColor, QFont
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-    QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMenu, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
     QSplitter, QTableWidget, QTableWidgetItem, QTabBar, QTabWidget, QToolButton, QVBoxLayout,
     QWidget,
 )
+from ui.file_dialog import get_open_file_name, get_save_file_name
 
 try:
     from PyQt6.sip import isdeleted as _sip_isdeleted
@@ -1485,11 +1486,12 @@ class InterfaceDebugPanel(QWidget):
     def _pick_browser(self):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('browser_exe', os.environ.get('PROGRAMFILES', 'C:\\'))
-        path, _ = QFileDialog.getOpenFileName(
+        path, _ = get_open_file_name(
             self,
             '选择浏览器 EXE' if self.language == 'zh' else 'Pick browser EXE',
             start,
             'Executable (*.exe);;All (*.*)',
+            language=self.language,
         )
         if not path:
             return
@@ -3218,8 +3220,9 @@ class InterfaceDebugPanel(QWidget):
             return
         from tools.dialog_paths import get_dialog_save_path, remember_dialog_path
         start = get_dialog_save_path('interface_session_export', 'pengtools_iface_session.json')
-        path, _ = QFileDialog.getSaveFileName(
+        path, _ = get_save_file_name(
             self, '导出会话明细', start, 'JSON (*.json)',
+            language=getattr(self, 'language', 'zh'),
         )
         if not path:
             return
@@ -3561,8 +3564,9 @@ class InterfaceDebugPanel(QWidget):
     def _rt_import_file(self):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('interface_session_import')
-        path, _ = QFileDialog.getOpenFileName(
+        path, _ = get_open_file_name(
             self, '导入会话明细', start, 'JSON (*.json);;All (*.*)',
+            language=getattr(self, 'language', 'zh'),
         )
         if not path:
             return

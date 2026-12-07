@@ -4,10 +4,10 @@ import io
 import os
 import tempfile
 
-from PyQt6.QtCore import QDate, QFileInfo, QEvent, QThread, QUrl, Qt, pyqtSignal
+from PyQt6.QtCore import QDate, QEvent, QThread, QUrl, Qt, pyqtSignal
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QCalendarWidget, QDateEdit, QFileDialog, QFileIconProvider,
+    QAbstractItemView, QCalendarWidget, QDateEdit, QFileIconProvider,
     QFormLayout, QFrame, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMenu, QPlainTextEdit, QPushButton,
     QSplitter, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget, QSizePolicy,
@@ -26,10 +26,26 @@ from ui.aurora_progress import AuroraProgress
 from ui.confirm_dialog import confirm_action, show_error, show_info, show_success, show_warning
 from ui.design_system import apply_button
 from ui.field_metrics import CAPTION_W, apply_caption, apply_form, size_compact_button, size_date, size_field_height, size_line
+from ui.file_dialog import get_existing_directory, get_open_file_name, get_open_file_names
 from ui.date_picker import UnifiedDateEdit
 from ui.page_chrome import make_page_header
 
-_FILE_ICON_PROVIDER = QFileIconProvider()
+_FILE_ICON_PROVIDER = None
+
+
+def _safe_file_icon(*, is_dir: bool = False):
+    """Return a standard folder/file icon without per-file Windows Shell COM probing."""
+    global _FILE_ICON_PROVIDER
+    if _FILE_ICON_PROVIDER is None:
+        provider = QFileIconProvider()
+        try:
+            provider.setOptions(QFileIconProvider.Option.DontUseCustomDirectoryIcons)
+        except Exception:
+            pass
+        _FILE_ICON_PROVIDER = provider
+    return _FILE_ICON_PROVIDER.icon(
+        QFileIconProvider.IconType.Folder if is_dir else QFileIconProvider.IconType.File
+    )
 
 
 class DocxUpdateWorker(QThread):
@@ -638,7 +654,12 @@ class DocxUpdatePanel(QWidget):
     def _choose_folder(self):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('docx_doc_folder', self.folder_path.text().strip())
-        path = QFileDialog.getExistingDirectory(self, '选择接口文档文件夹' if self.language == 'zh' else 'Choose document folder', start)
+        path = get_existing_directory(
+            self,
+            '选择接口文档文件夹' if self.language == 'zh' else 'Choose document folder',
+            start,
+            language=self.language,
+        )
         if path:
             remember_dialog_path('docx_doc_folder', path, is_directory=True)
             self.folder_path.setText(os.path.abspath(path))
@@ -650,7 +671,12 @@ class DocxUpdatePanel(QWidget):
     def _choose_output_dir(self):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('docx_output_dir', self.output_dir.text().strip())
-        path = QFileDialog.getExistingDirectory(self, '选择输出目录' if self.language == 'zh' else 'Choose output directory', start)
+        path = get_existing_directory(
+            self,
+            '选择输出目录' if self.language == 'zh' else 'Choose output directory',
+            start,
+            language=self.language,
+        )
         if path:
             remember_dialog_path('docx_output_dir', path, is_directory=True)
             self.output_dir.setText(os.path.abspath(path))
@@ -659,7 +685,13 @@ class DocxUpdatePanel(QWidget):
     def _choose_docx(self):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('docx_file', self.folder_path.text().strip() or self.output_dir.text().strip())
-        path, _ = QFileDialog.getOpenFileName(self, '选择接口文档' if self.language == 'zh' else 'Choose document', start, 'Word (*.docx)')
+        path, _ = get_open_file_name(
+            self,
+            '选择接口文档' if self.language == 'zh' else 'Choose document',
+            start,
+            'Word 文档 (*.docx)' if self.language == 'zh' else 'Word (*.docx)',
+            language=self.language,
+        )
         if path:
             remember_dialog_path('docx_file', path)
             path = os.path.abspath(path)
@@ -689,7 +721,7 @@ class DocxUpdatePanel(QWidget):
         self.doc_list.clear()
         self._folder_docs = self._list_docx_files(folder)
         for path in self._folder_docs:
-            item = QListWidgetItem(_FILE_ICON_PROVIDER.icon(QFileInfo(path)), os.path.basename(path))
+            item = QListWidgetItem(_safe_file_icon(is_dir=False), os.path.basename(path))
             item.setData(Qt.ItemDataRole.UserRole, path)
             item.setToolTip(path)
             self.doc_list.addItem(item)
@@ -757,7 +789,7 @@ class DocxUpdatePanel(QWidget):
                 path = os.path.join(current, name)
                 rel = os.path.relpath(path, root)
                 item = QTreeWidgetItem(parent, (name, '文件夹', '--'))
-                item.setIcon(0, _FILE_ICON_PROVIDER.icon(QFileInfo(path)))
+                item.setIcon(0, _safe_file_icon(is_dir=True))
                 item.setData(0, Qt.ItemDataRole.UserRole, path)
                 item.setData(0, Qt.ItemDataRole.UserRole + 1, True)
                 item.setTextAlignment(0, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
@@ -776,7 +808,7 @@ class DocxUpdatePanel(QWidget):
                 except OSError:
                     size = '--'
                 item = QTreeWidgetItem(parent, (name, kind, size))
-                item.setIcon(0, _FILE_ICON_PROVIDER.icon(QFileInfo(path)))
+                item.setIcon(0, _safe_file_icon(is_dir=False))
                 item.setData(0, Qt.ItemDataRole.UserRole, path)
                 item.setData(0, Qt.ItemDataRole.UserRole + 1, False)
                 item.setTextAlignment(0, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
@@ -843,7 +875,12 @@ class DocxUpdatePanel(QWidget):
         if not target:
             from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
             start = get_dialog_start_dir('docx_checkout_dir')
-            target = QFileDialog.getExistingDirectory(self, '选择 SVN 检出输出目录' if zh else 'Choose checkout directory', start)
+            target = get_existing_directory(
+                self,
+                '选择 SVN 检出输出目录' if zh else 'Choose checkout directory',
+                start,
+                language=self.language,
+            )
             if not target:
                 return
             remember_dialog_path('docx_checkout_dir', target, is_directory=True)
@@ -892,8 +929,14 @@ class DocxUpdatePanel(QWidget):
 
     def _load_sql(self):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
-        start = get_dialog_start_dir('docx_sql_import')
-        paths, _ = QFileDialog.getOpenFileNames(self, 'SQL', start, 'SQL (*.sql *.txt);;All files (*.*)')
+        start = get_dialog_start_dir('docx_sql_import', self.folder_path.text().strip())
+        paths, _ = get_open_file_names(
+            self,
+            '选择 SQL 文件' if self.language == 'zh' else 'Load SQL',
+            start,
+            'SQL 文件 (*.sql *.txt);;所有文件 (*.*)' if self.language == 'zh' else 'SQL (*.sql *.txt);;All files (*.*)',
+            language=self.language,
+        )
         if not paths:
             return
         remember_dialog_path('docx_sql_import', paths)

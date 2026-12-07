@@ -7,12 +7,13 @@ from PyQt6.QtCore import QDate, QEvent, QModelIndex, QStringListModel, QThread, 
 from PyQt6.QtGui import QBrush, QColor, QCursor
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QCompleter, QDateEdit, QDialog, QDialogButtonBox,
-    QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMenu, QPlainTextEdit, QPushButton,
     QInputDialog, QHeaderView, QToolTip,
     QScrollArea, QSizePolicy, QSplitter, QStackedWidget, QTabBar, QTableView, QTableWidget, QTableWidgetItem, QTextEdit,
     QTimeEdit, QVBoxLayout, QWidget,
 )
+from ui.file_dialog import get_open_file_name, get_open_file_names, get_save_file_name
 
 from tools.daily_reports import (
     REPORT_FIELDS, aggregate_period_report, days_in_month, fields_snapshot,
@@ -1350,8 +1351,9 @@ class KnowledgeTab(QWidget):
         suffix = '当前展示' if visible_only else '整表'
         suggested = f"{os.path.splitext(self._current.get('source', '学习资料'))[0]}_{self._current.get('sheet_name', 'Sheet')}_{suffix}.xlsx"
         start = get_dialog_save_path('personal_table_export', suggested)
-        path, _ = QFileDialog.getSaveFileName(
+        path, _ = get_save_file_name(
             self, f'导出{suffix}', start, 'Excel 工作簿 (*.xlsx)',
+            language=getattr(self, 'language', 'zh'),
         )
         if not path:
             return
@@ -1384,8 +1386,9 @@ class KnowledgeTab(QWidget):
         from tools.dialog_paths import get_dialog_save_path, remember_dialog_path
         suggested = f"{os.path.splitext(self._current.get('source', '学习资料'))[0]}_编辑后.docx"
         start = get_dialog_save_path('personal_word_export', suggested)
-        path, _ = QFileDialog.getSaveFileName(
+        path, _ = get_save_file_name(
             self, '导出 Word 文档', start, 'Word 文档 (*.docx)',
+            language=getattr(self, 'language', 'zh'),
         )
         if not path:
             return
@@ -1436,9 +1439,10 @@ class KnowledgeTab(QWidget):
             show_info(self, '文档导入', '已有文档正在后台解析导入中，请稍候。')
             return
         start = get_dialog_start_dir('personal_doc_import')
-        paths, _ = QFileDialog.getOpenFileNames(
+        paths, _ = get_open_file_names(
             self, '选择要整理的文档', start,
-            '支持的文档 (*.txt *.md *.log *.sql *.json *.xml *.yaml *.yml *.csv *.docx *.xlsx)'
+            '支持的文档 (*.txt *.md *.log *.sql *.json *.xml *.yaml *.yml *.csv *.docx *.xlsx)',
+            language=getattr(self, 'language', 'zh'),
         )
         if not paths:
             return
@@ -1587,8 +1591,9 @@ class KnowledgeTab(QWidget):
         file_filter = 'Excel 工作簿 (*.xlsx)' if is_table else '文档 (*.txt *.md *.log *.sql *.json *.xml *.yaml *.yml *.csv *.docx)'
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('personal_doc_update')
-        path, _ = QFileDialog.getOpenFileName(
+        path, _ = get_open_file_name(
             self, '选择更新后的文件', start, file_filter,
+            language=getattr(self, 'language', 'zh'),
         )
         if not path:
             return
@@ -2060,9 +2065,10 @@ class DailyReportTab(QWidget):
         editor = self._focused_editor()
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('personal_image_insert')
-        paths, _ = QFileDialog.getOpenFileNames(
+        paths, _ = get_open_file_names(
             self, '选择图片', start,
             'Images (*.png *.jpg *.jpeg *.gif *.webp *.bmp);;All (*.*)',
+            language=getattr(self, 'language', 'zh'),
         )
         if not paths:
             return
@@ -2923,11 +2929,12 @@ class PeriodReportDialog(QDialog):
         ext = '.md' if is_md else '.txt'
         default_name = f"summary_{self._last_bundle.get('start_date', 'report')}_{self._last_bundle.get('end_date', '')}{ext}"
         start = get_dialog_save_path('daily_period_summary_export', default_name)
-        path, _ = QFileDialog.getSaveFileName(
+        path, _ = get_save_file_name(
             self,
             '导出工作汇总',
             start,
             'Markdown (*.md);;Text (*.txt)' if is_md else 'Text (*.txt);;Markdown (*.md)',
+            language=getattr(self, 'language', 'zh'),
         )
         if not path:
             return

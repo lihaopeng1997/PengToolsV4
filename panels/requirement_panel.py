@@ -7,7 +7,7 @@ import re
 from PyQt6.QtCore import QDate, QEvent, QFileInfo, QItemSelectionModel, QRect, QSignalBlocker, QSize, QThread, QTimer, QUrl, Qt, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QDesktopServices, QFont, QFontMetrics, QKeySequence, QTextOption
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QApplication, QCalendarWidget, QCheckBox, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFileDialog, QFileIconProvider, QFormLayout,
+    QAbstractItemView, QApplication, QCalendarWidget, QCheckBox, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFileIconProvider, QFormLayout,
     QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMenu, QPlainTextEdit, QPushButton, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
     QHeaderView, QScrollArea, QSizePolicy, QSplitter, QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit,
@@ -169,7 +169,29 @@ class _WrapTextDelegate(QStyledItemDelegate):
         h = max(self._min_height, lines * fm.lineSpacing() + 8)
         return QSize(width, h)
 
-_FILE_ICON_PROVIDER = QFileIconProvider()
+from ui.file_dialog import (
+    get_existing_directory,
+    get_open_file_name,
+    get_open_file_names,
+    get_save_file_name,
+)
+
+_FILE_ICON_PROVIDER = None
+
+
+def _safe_file_icon(*, is_dir: bool = False):
+    """Return a standard folder/file icon without per-file Windows Shell COM probing."""
+    global _FILE_ICON_PROVIDER
+    if _FILE_ICON_PROVIDER is None:
+        provider = QFileIconProvider()
+        try:
+            provider.setOptions(QFileIconProvider.Option.DontUseCustomDirectoryIcons)
+        except Exception:
+            pass
+        _FILE_ICON_PROVIDER = provider
+    return _FILE_ICON_PROVIDER.icon(
+        QFileIconProvider.IconType.Folder if is_dir else QFileIconProvider.IconType.File
+    )
 
 from config import (
     REQUIREMENTS_FILE, SVN_WORKSPACE_DIR, SYSTEMS_FILE,
@@ -744,8 +766,9 @@ class RequirementAttachmentDialog(QDialog):
         from tools.dialog_paths import get_dialog_save_path, remember_dialog_path
         start = get_dialog_save_path('requirement_export', 'requirement.xlsx')
         self._sync_excel()
-        path, _ = QFileDialog.getSaveFileName(
+        path, _ = get_save_file_name(
             self, '导出 Excel', start, 'Excel 工作簿 (*.xlsx)',
+            language=getattr(self, 'language', 'zh'),
         )
         if not path: return
         remember_dialog_path('requirement_export', path)
@@ -758,8 +781,9 @@ class RequirementAttachmentDialog(QDialog):
         from tools.dialog_paths import get_dialog_save_path, remember_dialog_path
         entry = copy.deepcopy(self._entry); entry['content'] = self.editor.toPlainText(); entry['document_html'] = self.editor.toHtml()
         start = get_dialog_save_path('requirement_export', 'requirement.docx')
-        path, _ = QFileDialog.getSaveFileName(
+        path, _ = get_save_file_name(
             self, '导出 Word', start, 'Word 文档 (*.docx)',
+            language=getattr(self, 'language', 'zh'),
         )
         if path:
             remember_dialog_path('requirement_export', path)
@@ -843,8 +867,9 @@ class SvnCheckoutDialog(_GlassPrismDialog):
     def _browse(self):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('requirement_local_root', self.root_edit.text())
-        folder = QFileDialog.getExistingDirectory(
+        folder = get_existing_directory(
             self, '选择本机存放目录', start,
+            language=getattr(self, 'language', 'zh'),
         )
         if folder:
             remember_dialog_path('requirement_local_root', folder, is_directory=True)
@@ -1376,8 +1401,9 @@ class RequirementDialog(QDialog):
     def _pick_path_into(self, editor):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('requirement_project_dir', editor.text().strip() or self.local_path_edit.text().strip())
-        path = QFileDialog.getExistingDirectory(
+        path = get_existing_directory(
             self, '选择本地开发项目目录', start,
+            language=getattr(self, 'language', 'zh'),
         )
         if path:
             remember_dialog_path('requirement_project_dir', path, is_directory=True)
@@ -1437,7 +1463,10 @@ class RequirementDialog(QDialog):
     def _bind_local_folder(self):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('requirement_svn_wc', self.local_path_edit.text())
-        path = QFileDialog.getExistingDirectory(self, '绑定需求的 SVN 工作副本或资料目录', start)
+        path = get_existing_directory(
+            self, '绑定需求的 SVN 工作副本或资料目录', start,
+            language=getattr(self, 'language', 'zh'),
+        )
         if not path:
             return
         remember_dialog_path('requirement_svn_wc', path, is_directory=True)
@@ -1454,9 +1483,10 @@ class RequirementDialog(QDialog):
     def _load_documents(self):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('requirement_doc_attach')
-        paths, _ = QFileDialog.getOpenFileNames(
+        paths, _ = get_open_file_names(
             self, '选择需求相关文档', start,
-            '需求文档 (*.docx *.xlsx *.txt *.md *.json *.xml *.yaml *.yml *.csv)'
+            '需求文档 (*.docx *.xlsx *.txt *.md *.json *.xml *.yaml *.yml *.csv)',
+            language=getattr(self, 'language', 'zh'),
         )
         if not paths:
             return
@@ -1478,7 +1508,10 @@ class RequirementDialog(QDialog):
     def _load_sql(self):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('requirement_sql_attach')
-        paths, _ = QFileDialog.getOpenFileNames(self, '选择需求 SQL', start, 'SQL 文件 (*.sql *.txt)')
+        paths, _ = get_open_file_names(
+            self, '选择需求 SQL', start, 'SQL 文件 (*.sql *.txt)',
+            language=getattr(self, 'language', 'zh'),
+        )
         if not paths:
             return
         remember_dialog_path('requirement_sql_attach', paths)
@@ -4492,7 +4525,10 @@ class RequirementPanel(QWidget):
     def _scan_folder(self):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('requirement_month_root')
-        folder = QFileDialog.getExistingDirectory(self, '选择按月份整理的需求根目录', start)
+        folder = get_existing_directory(
+            self, '选择按月份整理的需求根目录', start,
+            language=getattr(self, 'language', 'zh'),
+        )
         if folder:
             remember_dialog_path('requirement_month_root', folder, is_directory=True)
             if self._active_worker is not None and self._task_shows_loading:
@@ -4843,7 +4879,7 @@ class RequirementPanel(QWidget):
                 item.setTextAlignment(col, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
             # 仅名称列带系统图标；类型/时间/大小/路径不设图标
             from PyQt6.QtGui import QIcon
-            item.setIcon(0, _FILE_ICON_PROVIDER.icon(QFileInfo(entry['path'])))
+            item.setIcon(0, _safe_file_icon(is_dir=bool(entry.get('is_dir'))))
             blank = QIcon()
             for col in range(1, 5):
                 item.setIcon(col, blank)
@@ -5160,7 +5196,10 @@ class RequirementPanel(QWidget):
             return
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('requirement_export_dir')
-        dest = QFileDialog.getExistingDirectory(self, '选择导出目录', start)
+        dest = get_existing_directory(
+            self, '选择导出目录', start,
+            language=getattr(self, 'language', 'zh'),
+        )
         if not dest:
             return
         remember_dialog_path('requirement_export_dir', dest, is_directory=True)
@@ -5297,7 +5336,10 @@ class RequirementPanel(QWidget):
         if not path: return
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('requirement_svn_add_files')
-        paths, _ = QFileDialog.getOpenFileNames(self, '选择要复制并加入 SVN 的文件', start)
+        paths, _ = get_open_file_names(
+            self, '选择要复制并加入 SVN 的文件', start,
+            language=getattr(self, 'language', 'zh'),
+        )
         if not paths: return
         remember_dialog_path('requirement_svn_add_files', paths)
         folder, accepted = QInputDialog.getText(self, '目标子目录', '工作副本内的目标子目录，可留空：')
@@ -5543,8 +5585,9 @@ class RequirementPanel(QWidget):
     def _import_requirement(self):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('requirement_import')
-        path, _ = QFileDialog.getOpenFileName(
-            self, '导入需求文档', start, '需求文档 (*.docx *.xlsx *.txt *.md *.json *.xml *.yaml *.yml *.csv)'
+        path, _ = get_open_file_name(
+            self, '导入需求文档', start, '需求文档 (*.docx *.xlsx *.txt *.md *.json *.xml *.yaml *.yml *.csv)',
+            language=getattr(self, 'language', 'zh'),
         )
         if not path:
             return

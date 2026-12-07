@@ -16,15 +16,27 @@ from datetime import datetime
 from PyQt6.QtCore import QFileInfo, QSize, Qt, QObject, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont, QIcon, QKeySequence, QShortcut, QTextCursor
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileIconProvider, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QPlainTextEdit,
     QPushButton, QSplitter, QTabWidget, QTableWidget, QTableWidgetItem, QToolButton,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-# 与需求管理「文件库」一致：系统文件夹/文件类型图标
-_REMOTE_FILE_ICON_PROVIDER = QFileIconProvider()
+# 延迟初始化，避免导入期创建 Qt GUI 对象及 Windows Shell 扩展探测
+_REMOTE_FILE_ICON_PROVIDER = None
+
+
+def _get_remote_file_icon_provider() -> QFileIconProvider:
+    global _REMOTE_FILE_ICON_PROVIDER
+    if _REMOTE_FILE_ICON_PROVIDER is None:
+        provider = QFileIconProvider()
+        try:
+            provider.setOptions(QFileIconProvider.Option.DontUseCustomDirectoryIcons)
+        except Exception:
+            pass
+        _REMOTE_FILE_ICON_PROVIDER = provider
+    return _REMOTE_FILE_ICON_PROVIDER
 _PREVIEW_MAX_BYTES = 256 * 1024
 _PREVIEW_MAX_LINE_CHARS = 2000
 _PREVIEW_MAX_LINES = 2000
@@ -4916,12 +4928,11 @@ class OpsLogPanel(QWidget):
 
     # ── 远端目录 ────────────────────────────────────────
     def _remote_entry_icon(self, entry: dict) -> QIcon:
-        """与需求管理文件库相同：系统文件夹/按扩展名文件图标。"""
-        name = str(entry.get('name') or '')
+        """系统标准文件夹/文件图标，避免触发 Windows Shell 扩展探测。"""
+        provider = _get_remote_file_icon_provider()
         if entry.get('is_dir'):
-            return _REMOTE_FILE_ICON_PROVIDER.icon(QFileIconProvider.IconType.Folder)
-        # 用文件名扩展名匹配系统图标（路径无需真实存在于本机）
-        return _REMOTE_FILE_ICON_PROVIDER.icon(QFileInfo(name or 'file'))
+            return provider.icon(QFileIconProvider.IconType.Folder)
+        return provider.icon(QFileIconProvider.IconType.File)
 
     def _remote_entry_type_label(self, entry: dict) -> str:
         zh = self.language == 'zh'

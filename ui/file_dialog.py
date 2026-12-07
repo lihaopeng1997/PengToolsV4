@@ -345,6 +345,7 @@ def _apply_windows_explorer_polish(
 ) -> None:
     dlg.setObjectName('pengtools-file-dialog')
     dlg.setOption(QFileDialog.Option.DontUseNativeDialog, True)
+    dlg.setOption(QFileDialog.Option.DontUseCustomDirectoryIcons, True)
     if dir_only:
         dlg.setOption(QFileDialog.Option.ShowDirsOnly, True)
     dlg.setViewMode(QFileDialog.ViewMode.Detail)
@@ -491,6 +492,29 @@ def _apply_windows_explorer_polish(
     )
 
 
+def _new_safe_file_dialog(
+    parent: QWidget | None,
+    caption: str,
+    start_dir: str,
+    localized_filter: str = '',
+) -> QFileDialog:
+    """Create a QFileDialog with non-native and safe-icon flags set BEFORE directory init.
+
+    Setting DontUseNativeDialog + DontUseCustomDirectoryIcons immediately prevents
+    Windows COM IFileDialog / Shell extension probing inside Chromium/QtWebEngine
+    processes.
+    """
+    dlg = QFileDialog(parent)
+    dlg.setOption(QFileDialog.Option.DontUseNativeDialog, True)
+    dlg.setOption(QFileDialog.Option.DontUseCustomDirectoryIcons, True)
+    dlg.setWindowTitle(caption)
+    if localized_filter:
+        dlg.setNameFilter(localized_filter)
+    if start_dir and os.path.isdir(start_dir):
+        dlg.setDirectory(start_dir)
+    return dlg
+
+
 def get_existing_directory(
     parent: QWidget | None,
     caption: str,
@@ -503,7 +527,7 @@ def get_existing_directory(
     if zh:
         _ensure_zh_translators()
     start_dir, _ = _resolve_initial_location(directory, is_dir_only=True)
-    dlg = QFileDialog(parent, caption or ('选择文件夹' if zh else 'Select folder'), start_dir)
+    dlg = _new_safe_file_dialog(parent, caption or ('选择文件夹' if zh else 'Select folder'), start_dir)
     dlg.setFileMode(QFileDialog.FileMode.Directory)
     dlg.setAcceptMode(QFileDialog.AcceptMode.AcceptOpen)
     _apply_windows_explorer_polish(
@@ -532,7 +556,12 @@ def get_open_file_name(
         _ensure_zh_translators()
     start_dir, preselect = _resolve_initial_location(directory, is_dir_only=False)
     localized_filter = _localize_filter(file_filter, zh=zh)
-    dlg = QFileDialog(parent, caption or ('打开文件' if zh else 'Open file'), start_dir, localized_filter)
+    dlg = _new_safe_file_dialog(
+        parent,
+        caption or ('打开文件' if zh else 'Open file'),
+        start_dir,
+        localized_filter,
+    )
     dlg.setFileMode(QFileDialog.FileMode.ExistingFile)
     dlg.setAcceptMode(QFileDialog.AcceptMode.AcceptOpen)
     if preselect:
@@ -563,7 +592,12 @@ def get_open_file_names(
         _ensure_zh_translators()
     start_dir, preselect = _resolve_initial_location(directory, is_dir_only=False)
     localized_filter = _localize_filter(file_filter, zh=zh)
-    dlg = QFileDialog(parent, caption or ('选择文件' if zh else 'Select files'), start_dir, localized_filter)
+    dlg = _new_safe_file_dialog(
+        parent,
+        caption or ('选择文件' if zh else 'Select files'),
+        start_dir,
+        localized_filter,
+    )
     dlg.setFileMode(QFileDialog.FileMode.ExistingFiles)
     dlg.setAcceptMode(QFileDialog.AcceptMode.AcceptOpen)
     if preselect:
@@ -594,7 +628,12 @@ def get_save_file_name(
         _ensure_zh_translators()
     start_dir, preselect = _resolve_initial_location(directory, is_dir_only=False)
     localized_filter = _localize_filter(file_filter, zh=zh)
-    dlg = QFileDialog(parent, caption or ('保存文件' if zh else 'Save file'), start_dir, localized_filter)
+    dlg = _new_safe_file_dialog(
+        parent,
+        caption or ('保存文件' if zh else 'Save file'),
+        start_dir,
+        localized_filter,
+    )
     dlg.setFileMode(QFileDialog.FileMode.AnyFile)
     dlg.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
     if not confirm_overwrite:

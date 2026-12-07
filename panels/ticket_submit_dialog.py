@@ -8,10 +8,11 @@ import os
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
+from ui.file_dialog import get_open_file_name
 
 from config import load_systems
 from tools.requirements import requirement_identity
@@ -272,7 +273,10 @@ class TicketSubmitConfigDialog(QDialog):
     def _pick_seed(self):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('ticket_seed_doc', self.seed_edit.text().strip())
-        path, _ = QFileDialog.getOpenFileName(self, '选择种子签文档', start, 'Excel (*.xls *.xlsx)')
+        path, _ = get_open_file_name(
+            self, '选择种子签文档', start, 'Excel (*.xls *.xlsx)',
+            language=getattr(self, 'language', 'zh'),
+        )
         if path:
             remember_dialog_path('ticket_seed_doc', path)
             self.seed_edit.setText(path)

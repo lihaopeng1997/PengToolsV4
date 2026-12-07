@@ -9,7 +9,7 @@ from PyQt6.QtGui import QTextCursor
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QPushButton,
     QComboBox, QLineEdit, QLabel, QCheckBox, QSpinBox, QSplitter, QPlainTextEdit,
     QTableWidget, QTableWidgetItem, QAbstractItemView, QTabWidget, QTabBar,
-    QFileDialog, QApplication, QMenu, QScrollArea, QGroupBox)
+    QApplication, QMenu, QScrollArea, QGroupBox)
 
 from tools.log_analysis.service import LogService
 from tools.log_analysis.events import Redactor

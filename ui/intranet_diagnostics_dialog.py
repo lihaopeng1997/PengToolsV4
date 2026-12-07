@@ -12,12 +12,13 @@ import uuid
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout,
+    QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout,
     QLabel, QLineEdit, QListWidget, QPlainTextEdit, QPushButton,
     QVBoxLayout, QWidget,
 )
 
 from ui.confirm_dialog import show_warning
+from ui.file_dialog import get_existing_directory, get_open_file_names
 from tools import outbound_authorization as auth
 from tools.intranet_scenario import IntranetScenario, load_scenario, save_scenario
 from tools.log_materials import MaterialReader
@@ -196,13 +197,21 @@ class IntranetDiagnosticsDialog(QDialog):
         self.materials.addItems(list(self.scenario.log_materials))
 
     def _pick_root(self):
-        folder = QFileDialog.getExistingDirectory(self, self._t('选择代码根目录', 'Select code root'),
-                                                  self.code_root_edit.text() or os.getcwd())
+        folder = get_existing_directory(
+            self,
+            self._t('选择代码根目录', 'Select code root'),
+            self.code_root_edit.text() or os.getcwd(),
+            language=getattr(self, 'language', 'zh'),
+        )
         if folder:
             self.code_root_edit.setText(folder)
 
     def _add_material(self):
-        paths, _ = QFileDialog.getOpenFileNames(self, self._t('选择日志文件', 'Select log files'))
+        paths, _ = get_open_file_names(
+            self,
+            self._t('选择日志文件', 'Select log files'),
+            language=getattr(self, 'language', 'zh'),
+        )
         for path in paths:
             if path and not self.materials.findItems(path, Qt.MatchFlag.MatchExactly):
                 self.materials.addItem(path)

@@ -18,7 +18,6 @@ from PyQt6.QtGui import QStandardItemModel
 from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
-    QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -28,6 +27,7 @@ from PyQt6.QtWidgets import (
 )
 
 from ui.confirm_dialog import confirm_action
+from ui.file_dialog import get_save_file_name
 from tools.data_center.result_export import (
     ExportError,
     ExportReceipt,
@@ -298,11 +298,12 @@ class ResultExportDialog(QDialog):
             "json": "JSON (*.json)",
             "xlsx": "Excel (*.xlsx)",
         }
-        path, _selected_filter = QFileDialog.getSaveFileName(
+        path, _selected_filter = get_save_file_name(
             self,
             self._tr("导出查询结果", "Export query results"),
             self.path_edit.text().strip(),
             filters.get(fmt, ""),
+            language="zh" if getattr(self, "_zh", True) else "en",
         )
         if path:
             self.path_edit.setText(path)

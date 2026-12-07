@@ -11,7 +11,6 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
-    QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -23,6 +22,7 @@ from PyQt6.QtWidgets import (
 from ui.confirm_dialog import show_warning
 from ui.design_system import apply_button
 from ui.dialog_buttons import clamp_dialog_geometry
+from ui.file_dialog import get_open_file_name
 from ui.field_metrics import size_compact_button, size_enum_combo, size_line
 from ui.password_field import PasswordField
 
@@ -152,8 +152,11 @@ class DataCenterTransportDialog(QDialog):
 
     @staticmethod
     def _choose_file(edit: QLineEdit) -> None:
-        title = "选择文件" if getattr(edit.window(), "zh", False) else "Select file"
-        path, _selected = QFileDialog.getOpenFileName(edit.window(), title, edit.text())
+        zh = bool(getattr(edit.window(), "zh", False))
+        title = "选择文件" if zh else "Select file"
+        path, _selected = get_open_file_name(
+            edit.window(), title, edit.text(), language="zh" if zh else "en",
+        )
         if path:
             edit.setText(path)
 

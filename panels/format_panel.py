@@ -9,9 +9,10 @@ import re
 from PyQt6.QtCore import QBuffer, QIODevice, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont, QImage, QPixmap
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QPlainTextEdit,
+    QApplication, QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QPlainTextEdit,
     QPushButton, QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
+from ui.file_dialog import get_open_file_name, get_save_file_name
 
 from tools.media_base64 import (
     MAX_MEDIA_FILE_BYTES, MediaBase64Result, decode_base64_to_media,
@@ -189,11 +190,12 @@ class _SqlFormatTab(QWidget):
     def _open_file(self):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('format_sql_open')
-        path, _ = QFileDialog.getOpenFileName(
+        path, _ = get_open_file_name(
             self,
             '打开 SQL' if self.language == 'zh' else 'Open SQL',
             start,
             'SQL (*.sql *.txt);;All (*.*)',
+            language=self.language,
         )
         if not path:
             return
@@ -301,11 +303,12 @@ class _SqlFormatTab(QWidget):
     def _export(self):
         from tools.dialog_paths import get_dialog_save_path, remember_dialog_path
         start = get_dialog_save_path('format_sql_export', 'formatted.sql')
-        path, _ = QFileDialog.getSaveFileName(
+        path, _ = get_save_file_name(
             self,
             '导出 SQL' if self.language == 'zh' else 'Export SQL',
             start,
             'SQL (*.sql);;Text (*.txt)',
+            language=self.language,
         )
         if not path:
             return
@@ -893,11 +896,12 @@ class _MediaBase64Tab(QWidget):
             if zh else
             'Images & PDF (*.png *.jpg *.jpeg *.webp *.gif *.bmp *.svg *.ico *.tif *.tiff *.pdf);;All Files (*)'
         )
-        path, _ = QFileDialog.getOpenFileName(
+        path, _ = get_open_file_name(
             self,
             '选择要转 Base64 的图片或 PDF' if zh else 'Select image or PDF',
             start,
             flt,
+            language=self.language,
         )
         if not path:
             return
@@ -1139,11 +1143,12 @@ class _MediaBase64Tab(QWidget):
         base = os.path.splitext(self._current_result.filename)[0] if self._current_result else 'media'
         default_dir = get_dialog_start_dir('format_media_base64_export')
         default_path = os.path.join(default_dir, f'{base}_base64.txt') if default_dir else f'{base}_base64.txt'
-        path, _ = QFileDialog.getSaveFileName(
+        path, _ = get_save_file_name(
             self,
             '导出 Base64 文本' if zh else 'Export Base64 text',
             default_path,
             'Text Files (*.txt);;All Files (*)',
+            language=self.language,
         )
         if not path:
             return
@@ -1166,11 +1171,12 @@ class _MediaBase64Tab(QWidget):
             self._current_result.filename if self._current_result else f'restored{ext}'
         )
         default_path = os.path.join(default_dir, default_name) if default_dir else default_name
-        path, _ = QFileDialog.getSaveFileName(
+        path, _ = get_save_file_name(
             self,
             '保存还原后的图片 / PDF' if zh else 'Save decoded file',
             default_path,
             f'Media (*{ext});;All Files (*)',
+            language=self.language,
         )
         if not path:
             return

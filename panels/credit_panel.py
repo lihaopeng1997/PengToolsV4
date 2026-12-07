@@ -3,10 +3,11 @@ import csv
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QHeaderView,
+    QApplication, QCheckBox, QComboBox, QDialog, QFrame, QHeaderView,
     QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy, QTabWidget,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
+from ui.file_dialog import get_save_file_name
 
 from ui.confirm_dialog import show_error, show_warning
 from tools.credit_code import (
@@ -652,7 +653,11 @@ class CreditCodePanel(QWidget):
             return
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         start = get_dialog_start_dir('credit_csv_export')
-        path, _ = QFileDialog.getSaveFileName(self, 'Export CSV', start, 'CSV Files (*.csv)')
+        zh = self.language == 'zh'
+        path, _ = get_save_file_name(
+            self, '导出 CSV' if zh else 'Export CSV', start, 'CSV (*.csv)',
+            language=self.language,
+        )
         if not path:
             return
         remember_dialog_path('credit_csv_export', path)

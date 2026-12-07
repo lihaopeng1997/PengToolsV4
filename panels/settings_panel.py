@@ -5,11 +5,12 @@ from copy import deepcopy
 from PyQt6.QtCore import QEvent, QRectF, QThread, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPen
 from PyQt6.QtWidgets import (
-    QAbstractSpinBox, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLayout,
+    QAbstractSpinBox, QCheckBox, QComboBox, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLayout,
     QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton, QSlider,
     QScrollArea, QSizePolicy, QStackedWidget, QStyle, QStyleOptionComboBox,
     QVBoxLayout, QWidget,
 )
+from ui.file_dialog import get_existing_directory, get_open_file_name, get_save_file_name
 
 from config import DEFAULT_SETTINGS, normalize_settings, save_settings
 from ui.field_metrics import (
@@ -1363,9 +1364,10 @@ class SettingsPanel(QWidget):
             return
         filename = 'PengToolsHub-diag-' + datetime.now().strftime('%Y%m%d-%H%M') + '.zip'
         start = get_dialog_save_path('diagnostics_bundle', filename)
-        path, _chosen = QFileDialog.getSaveFileName(
+        path, _chosen = get_save_file_name(
             self, title, start,
             'Zip (*.zip)' if zh else 'Zip (*.zip)',
+            language=self.language,
         )
         if not path:
             return
@@ -1396,11 +1398,12 @@ class SettingsPanel(QWidget):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         zh = self.language == 'zh'
         start = get_dialog_start_dir('oceanbase_agent_jar', self.oceanbase_agent_jar.text().strip())
-        path, _filter = QFileDialog.getOpenFileName(
+        path, _filter = get_open_file_name(
             self,
             '导入 OceanBase Java Agent' if zh else 'Import OceanBase Java Agent',
             start,
             'Java Agent (*.jar);;所有文件 (*.*)' if zh else 'Java Agent (*.jar);;All (*.*)',
+            language=self.language,
         )
         if path:
             remember_dialog_path('oceanbase_agent_jar', path)
@@ -1411,11 +1414,12 @@ class SettingsPanel(QWidget):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         zh = self.language == 'zh'
         start = get_dialog_start_dir('oceanbase_java', self.oceanbase_java_bin.text().strip())
-        path, _filter = QFileDialog.getOpenFileName(
+        path, _filter = get_open_file_name(
             self,
             '选择 Java 21 的 java.exe' if zh else 'Choose Java 21 java.exe',
             start,
             'java.exe (java.exe);;可执行文件 (*.exe);;所有文件 (*.*)' if zh else 'java.exe;;All (*.*)',
+            language=self.language,
         )
         if path:
             remember_dialog_path('oceanbase_java', path)
@@ -1426,9 +1430,10 @@ class SettingsPanel(QWidget):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         zh = self.language == 'zh'
         start = get_dialog_start_dir('oracle_home', self.oracle_home.text().strip())
-        path = QFileDialog.getExistingDirectory(
+        path = get_existing_directory(
             self, '选择 Oracle 主目录' if zh else 'Oracle home folder',
             start,
+            language=self.language,
         )
         if path:
             remember_dialog_path('oracle_home', path, is_directory=True)
@@ -1439,11 +1444,12 @@ class SettingsPanel(QWidget):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         zh = self.language == 'zh'
         start = get_dialog_start_dir('oracle_oci', self.oracle_oci.text().strip() or self.oracle_home.text().strip())
-        path, _filter = QFileDialog.getOpenFileName(
+        path, _filter = get_open_file_name(
             self,
             '选择 oci.dll' if zh else 'Choose oci.dll',
             start,
             'OCI 库 (oci.dll);;DLL (*.dll);;所有文件 (*.*)' if zh else 'OCI library (oci.dll);;DLL (*.dll);;All (*.*)',
+            language=self.language,
         )
         if path:
             remember_dialog_path('oracle_oci', path)
@@ -1922,11 +1928,12 @@ class SettingsPanel(QWidget):
         profiles = find_profiles()
         profile = next((item for item in profiles if item.token), profiles[0] if profiles else None)
         if profile is None:
-            path, _filter = QFileDialog.getOpenFileName(
+            path, _filter = get_open_file_name(
                 self,
                 '选择 Claude Code 配置（settings.json）' if zh else 'Choose Claude Code settings.json',
                 os.environ.get('APPDATA') or os.path.expanduser('~'),
                 'JSON (*.json);;All files (*)',
+                language=self.language,
             )
             if not path:
                 return
@@ -2016,8 +2023,9 @@ class SettingsPanel(QWidget):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         zh = self.language == 'zh'
         start = get_dialog_start_dir('harness_skill_md')
-        path, _filter = QFileDialog.getOpenFileName(
-            self, '安装技能' if zh else 'Install skill', start, 'Markdown (*.md)'
+        path, _filter = get_open_file_name(
+            self, '安装技能' if zh else 'Install skill', start, 'Markdown (*.md)',
+            language=self.language,
         )
         if not path:
             return
@@ -2034,9 +2042,10 @@ class SettingsPanel(QWidget):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
         zh = self.language == 'zh'
         start = get_dialog_start_dir('harness_xml_folder')
-        folder = QFileDialog.getExistingDirectory(
+        folder = get_existing_directory(
             self, '选择含表名的 XML 目录（可选）' if zh else 'Pick XML folder (optional)',
             start,
+            language=self.language,
         )
         if not folder:
             return

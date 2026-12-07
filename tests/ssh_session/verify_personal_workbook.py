@@ -15,7 +15,7 @@ def main():
     from openpyxl import Workbook, load_workbook
     from PyQt6.QtCore import QCoreApplication, QEvent, QPoint, Qt
     from PyQt6.QtTest import QTest
-    from PyQt6.QtWidgets import QApplication, QDialog, QFileDialog, QHeaderView, QInputDialog, QLabel
+    from PyQt6.QtWidgets import QApplication, QDialog, QHeaderView, QInputDialog, QLabel
 
     from panels.personal_panel import KnowledgeTab
     from tools.personal_knowledge import export_workbook_entry, extract_workbook_entries, masked_workbook_rows, WORKBOOK_MASK
@@ -96,7 +96,7 @@ def main():
     def export_from_panel(visible_only):
         destination = temp / ('visible.xlsx' if visible_only else 'all.xlsx')
         with ExitStack() as stack:
-            stack.enter_context(patch.object(QFileDialog, 'getSaveFileName', return_value=(str(destination), '')))
+            stack.enter_context(patch('panels.personal_panel.get_save_file_name', return_value=(str(destination), '')))
             stack.enter_context(patch('tools.dialog_paths.remember_dialog_path'))
             stack.enter_context(patch('panels.personal_panel.show_success'))
             stack.enter_context(patch('panels.personal_panel.confirm_action', side_effect=fake_confirm))
@@ -193,7 +193,7 @@ def main():
     confirm_result['allow'] = False
     blocked = temp / 'cancelled.xlsx'
     with ExitStack() as stack:
-        stack.enter_context(patch.object(QFileDialog, 'getSaveFileName', return_value=(str(blocked), '')))
+        stack.enter_context(patch('panels.personal_panel.get_save_file_name', return_value=(str(blocked), '')))
         stack.enter_context(patch('tools.dialog_paths.remember_dialog_path'))
         stack.enter_context(patch('panels.personal_panel.show_success'))
         stack.enter_context(patch('panels.personal_panel.confirm_action', side_effect=fake_confirm))
@@ -204,7 +204,7 @@ def main():
     confirm_result['allow'] = True
     allowed = temp / 'confirmed.xlsx'
     with ExitStack() as stack:
-        stack.enter_context(patch.object(QFileDialog, 'getSaveFileName', return_value=(str(allowed), '')))
+        stack.enter_context(patch('panels.personal_panel.get_save_file_name', return_value=(str(allowed), '')))
         stack.enter_context(patch('tools.dialog_paths.remember_dialog_path'))
         stack.enter_context(patch('panels.personal_panel.show_success'))
         stack.enter_context(patch('panels.personal_panel.confirm_action', side_effect=fake_confirm))
@@ -219,7 +219,7 @@ def main():
             result.close()
     clean = temp / 'clean.xlsx'
     with ExitStack() as stack:
-        stack.enter_context(patch.object(QFileDialog, 'getSaveFileName', return_value=(str(clean), '')))
+        stack.enter_context(patch('panels.personal_panel.get_save_file_name', return_value=(str(clean), '')))
         stack.enter_context(patch('tools.dialog_paths.remember_dialog_path'))
         stack.enter_context(patch('panels.personal_panel.show_success'))
         stack.enter_context(patch('panels.personal_panel.confirm_action', side_effect=fake_confirm))
@@ -237,7 +237,7 @@ def main():
     confirm_result['allow'] = False
     doc_blocked = temp / 'word-cancelled.docx'
     with ExitStack() as stack:
-        stack.enter_context(patch.object(QFileDialog, 'getSaveFileName', return_value=(str(doc_blocked), '')))
+        stack.enter_context(patch('panels.personal_panel.get_save_file_name', return_value=(str(doc_blocked), '')))
         stack.enter_context(patch('tools.dialog_paths.remember_dialog_path'))
         stack.enter_context(patch('panels.personal_panel.show_success'))
         stack.enter_context(patch('panels.personal_panel.confirm_action', side_effect=fake_confirm))
@@ -247,7 +247,7 @@ def main():
     confirm_result['allow'] = True
     doc_kept = temp / 'word-kept.docx'
     with ExitStack() as stack:
-        stack.enter_context(patch.object(QFileDialog, 'getSaveFileName', return_value=(str(doc_kept), '')))
+        stack.enter_context(patch('panels.personal_panel.get_save_file_name', return_value=(str(doc_kept), '')))
         stack.enter_context(patch('tools.dialog_paths.remember_dialog_path'))
         stack.enter_context(patch('panels.personal_panel.show_success'))
         stack.enter_context(patch('panels.personal_panel.confirm_action', side_effect=fake_confirm))
@@ -258,7 +258,7 @@ def main():
     tab._show_entry_detail(dict(sensitive_doc, id='word-clean', content='普通的整理说明，没有凭据。'))
     doc_clean = temp / 'word-clean.docx'
     with ExitStack() as stack:
-        stack.enter_context(patch.object(QFileDialog, 'getSaveFileName', return_value=(str(doc_clean), '')))
+        stack.enter_context(patch('panels.personal_panel.get_save_file_name', return_value=(str(doc_clean), '')))
         stack.enter_context(patch('tools.dialog_paths.remember_dialog_path'))
         stack.enter_context(patch('panels.personal_panel.show_success'))
         stack.enter_context(patch('panels.personal_panel.confirm_action', side_effect=fake_confirm))
