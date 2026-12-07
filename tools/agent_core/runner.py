@@ -520,6 +520,8 @@ class AgentRunner:
         external_sink = on_event or self.on_event
         diagnostic_started = time.monotonic()
         sink_failure_logged = False
+        from .token_estimator import TokenSpeedTracker
+        speed_tracker = TokenSpeedTracker(estimator=getattr(self.context_planner, "estimator", None))
 
         def record_event(event: AgentEvent) -> None:
             nonlocal sink_failure_logged
@@ -611,6 +613,9 @@ class AgentRunner:
             }
             if payload:
                 final_payload.update(dict(payload))
+            final_perf_stats = speed_tracker.finish_turn()
+            if final_perf_stats is not None:
+                final_payload["perf_stats"] = final_perf_stats
             if terminal_failure_reason:
                 final_payload["failure_reason"] = terminal_failure_reason
             if event_type is not None:
@@ -875,6 +880,18 @@ class AgentRunner:
                 streamed_output_tokens: int | None = None
                 streamed_argument_bytes = 0
                 turn_open = True
+                last_perf_emit = 0.0
+
+                def maybe_live_perf() -> dict[str, Any] | None:
+                    nonlocal last_perf_emit
+                    now = time.monotonic()
+                    if now - last_perf_emit < 0.2:
+                        return None
+                    snap = speed_tracker.snapshot(live=True)
+                    if snap is None:
+                        return None
+                    last_perf_emit = now
+                    return {**snap, "live": True}
 
                 def on_delta(raw_delta: Any) -> None:
                     nonlocal saw_text_delta, streamed_output_tokens, streamed_argument_bytes
@@ -893,10 +910,12 @@ class AgentRunner:
                         if not text or not run_budget.add_bytes(text):
                             return
                         reasoning_parts.append(text)
-                        emit(
-                            AgentEventType.MODEL_REASONING_DELTA,
-                            {"turn_index": turn_index, "text": text},
-                        )
+                        speed_tracker.note_delta(text, kind="reasoning")
+                        delta_payload: dict[str, Any] = {"turn_index": turn_index, "text": text}
+                        live_perf = maybe_live_perf()
+                        if live_perf is not None:
+                            delta_payload["perf_stats"] = live_perf
+                        emit(AgentEventType.MODEL_REASONING_DELTA, delta_payload)
                         return
                     if kind in _TEXT_KINDS or kind == "":
                         if not text or not run_budget.add_bytes(text):
@@ -904,10 +923,12 @@ class AgentRunner:
                         saw_text_delta = True
                         turn_text_parts.append(text)
                         all_displayed_text.append(text)
-                        emit(
-                            AgentEventType.MODEL_TEXT_DELTA,
-                            {"turn_index": turn_index, "text": text},
-                        )
+                        speed_tracker.note_delta(text, kind="text")
+                        delta_payload = {"turn_index": turn_index, "text": text}
+                        live_perf = maybe_live_perf()
+                        if live_perf is not None:
+                            delta_payload["perf_stats"] = live_perf
+                        emit(AgentEventType.MODEL_TEXT_DELTA, delta_payload)
                         return
                     if kind in _TOOL_DELTA_KINDS:
                         # Tool-call fragments are deliberately buffered in the
@@ -915,11 +936,13 @@ class AgentRunner:
                         # runnable call.  The complete AgentTurn is the only
                         # boundary at which this runner schedules a tool.
                         if delta.arguments_delta:
+                            speed_tracker.note_delta(delta.arguments_delta, kind="tool_args")
                             size = len(delta.arguments_delta.encode("utf-8", errors="replace"))
                             streamed_argument_bytes += size
                             run_budget.add_bytes(size)
                         return
                     if kind in _USAGE_KINDS and delta.usage:
+                        speed_tracker.note_usage(delta.usage)
                         tokens = delta.usage.get("completion_tokens", delta.usage.get("output_tokens"))
                         if tokens is not None:
                             try:
@@ -945,6 +968,7 @@ class AgentRunner:
                 )
                 try:
                     turn_open = True
+                    speed_tracker.begin_turn()
                     raw_turn = self.model_adapter.complete_turn(
                         request,
                         cancellation=token,
@@ -952,6 +976,7 @@ class AgentRunner:
                     )
                 except RequestInputLimitExceeded as error:
                     turn_open = False
+                    speed_tracker.finish_turn()
                     if token.is_cancelled():
                         return cancellation_result()
                     emit(AgentEventType.BUDGET, {
@@ -968,6 +993,13 @@ class AgentRunner:
                     )
                 except Exception as error:
                     turn_open = False
+                    speed_tracker.finish_turn(
+                        usage=getattr(error, "usage", None),
+                        streamed_usage_tokens=streamed_output_tokens,
+                        fallback_text="".join(turn_text_parts),
+                        fallback_reasoning="".join(reasoning_parts),
+                        fallback_tool_args_bytes=streamed_argument_bytes,
+                    )
                     if token.is_cancelled():
                         return cancellation_result()
                     if (isinstance(error, ModelTransportError) and not isinstance(error, ModelDeadlineExceeded)
@@ -1072,6 +1104,13 @@ class AgentRunner:
                     run_budget.add_output_tokens(streamed_output_tokens)
                 elif visible_text:
                     run_budget.add_output_tokens(_estimate_tokens(visible_text))
+                speed_tracker.finish_turn(
+                    usage=turn.usage,
+                    streamed_usage_tokens=streamed_output_tokens,
+                    fallback_text=visible_text or complete_text,
+                    fallback_reasoning="".join(reasoning_parts),
+                    fallback_tool_args_bytes=streamed_argument_bytes,
+                )
 
                 # Online calibration of WeightedCharTokenEstimator using gateway prompt_tokens.
                 prompt_tokens = turn.usage.get("prompt_tokens", turn.usage.get("input_tokens"))

@@ -370,6 +370,12 @@ class MessageBubble(QWidget):
         self.copy_btn = QPushButton('复制')
         self.copy_btn.setObjectName('chat-copy-btn')
         self.copy_btn.clicked.connect(self._copy_body)
+        self.speed_label = QLabel('')
+        self.speed_label.setObjectName('chat-speed-meta')
+        self.speed_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.speed_label.setProperty('live', False)
+        self.speed_label.hide()
+        self._perf_stats = None
         self._rollback_run_id = ''
         self.rollback_btn = QPushButton('撤销本轮修改')
         self.rollback_btn.setObjectName('chat-rollback-btn')
@@ -397,8 +403,9 @@ class MessageBubble(QWidget):
             box.addWidget(self.error_card)
             self._actions_host = QWidget()
             actions = QHBoxLayout(self._actions_host)
-            actions.setContentsMargins(0, 0, 0, 0)
+            actions.setContentsMargins(0, 2, 0, 0)
             actions.setSpacing(6)
+            actions.addWidget(self.speed_label, 0)
             actions.addStretch(1)
             actions.addWidget(self.rollback_btn, 0)
             actions.addWidget(self.copy_btn, 0)
@@ -412,6 +419,12 @@ class MessageBubble(QWidget):
                 self.stopped.show()
             elif status == 'failed':
                 self.show_error(str(self.message.get('content') or ''))
+            if status in ('complete', 'stopped') and self.message.get('perf_stats'):
+                self.set_perf_stats(
+                    self.message.get('perf_stats'),
+                    zh=(str(self.message.get('language') or 'zh') != 'en'),
+                    live=False,
+                )
         if user:
             row.addStretch(1)
             row.addWidget(self.card, 0)
@@ -483,7 +496,10 @@ class MessageBubble(QWidget):
             if full_mode:
                 target = max_card
             else:
-                natural = self.markdown.natural_width() + 28
+                footer_min = 0
+                if hasattr(self, 'speed_label') and not self.speed_label.isHidden() and self.speed_label.text():
+                    footer_min = self.speed_label.fontMetrics().horizontalAdvance(self.speed_label.text()) + 96
+                natural = max(self.markdown.natural_width() + 28, footer_min)
                 target = max(140, min(max_card, natural))
             self.card.setFixedWidth(target)
             self.markdown.set_width(max(100, target - 24))
@@ -601,6 +617,38 @@ class MessageBubble(QWidget):
             return
         self.markdown.append_plain_delta(delta)
 
+    def set_perf_stats(self, stats, *, zh: bool = True, live: bool = False) -> None:
+        """Render live or final token-generation speed on the assistant bubble footer."""
+        if self.role == 'user' or not hasattr(self, 'speed_label'):
+            return
+        from tools.agent_core.token_estimator import format_perf_stats, normalize_perf_stats
+
+        clean = normalize_perf_stats(stats)
+        badge, tip = format_perf_stats(clean, zh=zh, live=live)
+        if not badge:
+            self.speed_label.clear()
+            self.speed_label.setToolTip('')
+            self.speed_label.hide()
+            if hasattr(self, '_actions_host'):
+                show_actions = (not self.copy_btn.isHidden()) or (not self.rollback_btn.isHidden())
+                self._actions_host.setVisible(show_actions)
+            return
+        self._perf_stats = clean
+        self.message['perf_stats'] = clean
+        prev_live = bool(self.speed_label.property('live'))
+        self.speed_label.setText(badge)
+        self.speed_label.setToolTip(tip)
+        if prev_live != bool(live):
+            self.speed_label.setProperty('live', bool(live))
+            _polish(self.speed_label)
+        was_hidden = self.speed_label.isHidden()
+        self.speed_label.show()
+        if hasattr(self, '_actions_host'):
+            self._actions_host.show()
+        need_grow = self.card.width() < (self.speed_label.fontMetrics().horizontalAdvance(badge) + 96)
+        if was_hidden or not live or need_grow:
+            self._sync_assistant_width()
+
     def set_rollback_run(self, run_id: str, *, zh: bool = True, file_count: int = 0) -> None:
         """Expose a lightweight run-level shadow-checkpoint rollback trigger on this bubble."""
         if self.role == 'user':
@@ -641,6 +689,8 @@ class MessageBubble(QWidget):
         self.phase.stop()
         self.stopped.hide()
         self.copy_btn.hide()
+        if hasattr(self, 'speed_label'):
+            self.speed_label.hide()
         if hasattr(self, '_actions_host'):
             self._actions_host.hide()
         self.error_card.set_reason(reason, tip)

@@ -238,6 +238,12 @@ def _clean_message(raw) -> dict | None:
                 cnt = 0
             if cnt > 0:
                 cleaned['checkpoint_file_count'] = cnt
+        if raw.get('perf_stats'):
+            from tools.agent_core.token_estimator import normalize_perf_stats
+
+            perf_stats = normalize_perf_stats(raw.get('perf_stats'))
+            if perf_stats is not None:
+                cleaned['perf_stats'] = perf_stats
     if role == 'assistant' and 'tool_calls' in raw:
         native_calls = _clean_native_tool_calls(raw.get('tool_calls'))
         if native_calls:

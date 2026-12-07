@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import json
+
 from PyQt6.QtCore import QObject, QTimer
 
 from ui.chat_kit.view import ChatView
@@ -61,6 +63,20 @@ class ChatController(QObject):
                 'running',
             )
             self.view.note_activity()
+            return
+        if kind == 'perf_stats':
+            raw = str(getattr(event, 'text', '') or '')
+            if raw:
+                try:
+                    data = json.loads(raw)
+                except (TypeError, ValueError):
+                    data = None
+                if isinstance(data, dict) and hasattr(self._bubble, 'set_perf_stats'):
+                    self._bubble.set_perf_stats(
+                        data,
+                        zh=(str(getattr(event, 'state', '') or 'zh') != 'en'),
+                        live=bool(data.get('live')),
+                    )
             return
         if kind == 'finished':
             self.complete(str(getattr(event, 'text', '') or ''))

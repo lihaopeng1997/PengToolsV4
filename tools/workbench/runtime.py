@@ -1642,6 +1642,14 @@ def _run_workbench_turn_body(
                 if not event_cb_failure_logged:
                     event_cb_failure_logged = True
                     log_failure(logger, 'AGENT_EVENT_CB_FAILED', exc, level=logging.WARNING)
+        perf_stats = payload.get('perf_stats')
+        if isinstance(perf_stats, dict) and perf_stats:
+            try:
+                progress_cb('perf_stats', json.dumps(perf_stats, ensure_ascii=False))
+            except Exception as exc:
+                if not event_cb_failure_logged:
+                    event_cb_failure_logged = True
+                    log_failure(logger, 'AGENT_EVENT_CB_FAILED', exc, level=logging.WARNING)
 
     monitor_stop = threading.Event()
     monitor = None
@@ -1799,6 +1807,24 @@ def _run_workbench_turn_body(
         if answer and (not generated or generated[-1].get('role') != 'assistant' or
                        str(generated[-1].get('content') or '') != answer):
             message_list.append({'id': _new_id(), 'role': 'assistant', 'content': answer, 'created_at': _now()})
+        terminal_perf_stats = None
+        for event in reversed(result.events):
+            raw_perf = event.payload.get('perf_stats') if isinstance(event.payload, dict) else None
+            if isinstance(raw_perf, dict):
+                from tools.agent_core.token_estimator import normalize_perf_stats
+                terminal_perf_stats = normalize_perf_stats(raw_perf)
+                if terminal_perf_stats is not None:
+                    break
+        if terminal_perf_stats is not None and message_list:
+            for item in reversed(message_list):
+                if (
+                    isinstance(item, dict)
+                    and item.get('role') == 'assistant'
+                    and not item.get('tool_calls')
+                    and str(item.get('content') or '').strip()
+                ):
+                    item['perf_stats'] = terminal_perf_stats
+                    break
         for event in result.events:
             if event.event_type != AgentEventType.TOOL_RESULT.value or event.payload.get('reused'):
                 continue

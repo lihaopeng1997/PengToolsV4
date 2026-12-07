@@ -915,7 +915,7 @@ def _emit_delta(on_delta, kind: str, text: str) -> None:
     on_delta(kind, text)
 
 
-def consume_openai_sse(chunks, on_delta=None) -> str:
+def consume_openai_sse(chunks, on_delta=None, *, usage_out: dict | None = None) -> str:
     """Parse OpenAI SSE with :class:`ModelStreamParser` and split ``<think>`` tags.
 
     ``ModelStreamParser`` keeps ``<think>`` inside ordinary text on purpose, so
@@ -935,6 +935,10 @@ def consume_openai_sse(chunks, on_delta=None) -> str:
     def take(item: dict) -> None:
         nonlocal saw_sse
         kind = str(item.get('kind') or '')
+        if kind == 'usage':
+            if isinstance(usage_out, dict) and isinstance(item.get('usage'), dict):
+                usage_out.update(item['usage'])
+            return
         if kind == 'turn_done':
             saw_sse = True
             return
@@ -986,6 +990,8 @@ def consume_openai_sse(chunks, on_delta=None) -> str:
         _stop(exc)
     if not saw_sse:
         raise _StreamFallback('not-sse')
+    if isinstance(usage_out, dict) and isinstance(parser.usage, dict) and parser.usage:
+        usage_out.update(parser.usage)
     return ''.join(texts).strip()
 
 
@@ -1141,13 +1147,29 @@ def _completion_text(data: dict) -> str:
     return text
 
 
-def _completion_from_request(cfg: dict, body: dict, cancellation: CancellationToken | None = None) -> str:
+def _completion_from_request(
+    cfg: dict,
+    body: dict,
+    cancellation: CancellationToken | None = None,
+    *,
+    usage_out: dict | None = None,
+) -> str:
     payload = dict(body)
     payload['stream'] = False
-    return _completion_text(_request(cfg, 'POST', 'chat/completions', payload, cancellation=cancellation))
+    data = _request(cfg, 'POST', 'chat/completions', payload, cancellation=cancellation)
+    if isinstance(usage_out, dict) and isinstance(data, dict) and isinstance(data.get('usage'), dict):
+        usage_out.update(data['usage'])
+    return _completion_text(data)
 
 
-def _finish_stream(cfg: dict, body: dict, on_delta=None, *, cancellation: CancellationToken | None = None) -> str:
+def _finish_stream(
+    cfg: dict,
+    body: dict,
+    on_delta=None,
+    *,
+    cancellation: CancellationToken | None = None,
+    usage_out: dict | None = None,
+) -> str:
     timeout = int(cfg.get('timeout_seconds') or 120)
     stream_body = dict(body)
     stream_body['stream'] = True
@@ -1174,9 +1196,12 @@ def _finish_stream(cfg: dict, body: dict, on_delta=None, *, cancellation: Cancel
                     raw.extend(chunk)
                     if len(raw) > 16 * 1024 * 1024:
                         raise IntranetLlmError('模型响应超过本机读取上限')
-                text = _completion_text(_decode_body(raw.decode('utf-8'), getattr(resp, 'status', 200)))
+                decoded = _decode_body(raw.decode('utf-8'), getattr(resp, 'status', 200))
+                if isinstance(usage_out, dict) and isinstance(decoded, dict) and isinstance(decoded.get('usage'), dict):
+                    usage_out.update(decoded['usage'])
+                text = _completion_text(decoded)
             else:
-                text = consume_openai_sse(chain((first,), chunks), on_delta=on_delta)
+                text = consume_openai_sse(chain((first,), chunks), on_delta=on_delta, usage_out=usage_out)
         except IntranetLlmError:
             raise
         except _StreamFallback:
@@ -1355,7 +1380,7 @@ def scrub_chat_messages(messages: list[dict]) -> list[dict]:
 
 
 def chat_completions(messages: list[dict], cfg=None, model_config_id: str | None = None, on_delta=None,
-                     *, cancellation: CancellationToken | None = None) -> str:
+                     *, cancellation: CancellationToken | None = None, usage_out: dict | None = None) -> str:
     """Return the full visible answer. ``on_delta(kind, text)`` receives live pieces.
 
     ``kind`` is ``reasoning`` or ``text``. Callers that omit ``on_delta`` still
@@ -1378,16 +1403,18 @@ def chat_completions(messages: list[dict], cfg=None, model_config_id: str | None
     if provider == 'deepseek':
         body['thinking'] = {'type': 'enabled'}
     if anthropic_compat.protocol_for_config(cfg) == anthropic_compat.PROTOCOL_ANTHROPIC:
-        return _completion_from_request(cfg, body, cancellation)
+        return _completion_from_request(cfg, body, cancellation, usage_out=usage_out)
     try:
-        return _finish_stream(cfg, body, on_delta=on_delta, cancellation=cancellation)
+        return _finish_stream(cfg, body, on_delta=on_delta, cancellation=cancellation, usage_out=usage_out)
     except _IntranetHttpError as exc:
         _check_chat_cancelled(cancellation)
         if exc.status_code not in {400, 406, 415, 422, 501} or not _STREAM_REJECTED.search(exc.detail):
             raise
     except _StreamFallback:
         pass  # No visible answer was delivered by the compatibility parser.
-    return _completion_from_request(cfg, body, cancellation)
+    if isinstance(usage_out, dict):
+        usage_out.clear()
+    return _completion_from_request(cfg, body, cancellation, usage_out=usage_out)
 
 
 def probe_tool_capability(cfg=None, model_config_id: str | None = None) -> dict:

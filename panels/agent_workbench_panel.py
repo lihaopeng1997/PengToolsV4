@@ -20,7 +20,7 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import QDesktopServices, QKeyEvent, QTextCursor, QTextOption
 from PyQt6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout,
+    QApplication, QComboBox, QDialog, QFrame, QGridLayout,
     QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QPlainTextEdit, QPushButton,
     QSizePolicy, QSplitter, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
@@ -503,12 +503,19 @@ class _WorkbenchWorker(QThread):
         self.skill_snapshot = skill_snapshot
         self.checkpoint = checkpoint
         self.failure_reason = ''
+        self.perf_stats: dict | None = None
 
     def _capture_terminal_event(self, event):
-        if event.event_type in {'final', 'failed'}:
+        if event.event_type in {'final', 'failed', 'cancelled', 'budget_exhausted'}:
             reason = str(event.payload.get('failure_reason') or '')
             if reason:
                 self.failure_reason = reason
+            raw_perf = event.payload.get('perf_stats')
+            if isinstance(raw_perf, dict):
+                from tools.agent_core.token_estimator import normalize_perf_stats
+                clean_perf = normalize_perf_stats(raw_perf)
+                if clean_perf is not None:
+                    self.perf_stats = clean_perf
 
     def stop(self):
         self.cancellation.cancel('cancelled')
@@ -593,6 +600,8 @@ class AgentWorkbenchPanel(QWidget):
         self._image_attachments: list[str] = []
         self._transient_holder = None
         self._transient_indicator = None
+        self._live_perf_stats = None
+        self._live_perf_in_tool = False
         self._context_budget_state = None
         self._conflict_count = 0
         self._conflict_viewer = None
@@ -2181,6 +2190,8 @@ class AgentWorkbenchPanel(QWidget):
                                        'Tool arguments could not be parsed. Cause and step count are unknown.\n\n'
                                        'Details: MODEL_FAILED:MalformedToolCallError')
                     bubble = self._append_message('assistant', content, message=msg)
+                    if msg.get('perf_stats'):
+                        bubble.set_perf_stats(msg.get('perf_stats'), zh=(self.language == 'zh'), live=False)
                 if turn_artifacts:
                     bubble.set_artifacts(list(turn_artifacts), zh=(self.language == 'zh'))
                     turn_artifacts.clear()
@@ -2884,14 +2895,27 @@ class AgentWorkbenchPanel(QWidget):
             return
         elapsed = int(time.monotonic() - getattr(self, '_transient_started', time.monotonic()))
         text = getattr(self, '_transient_text', '')
+        parts = [text] if text else []
+        live_perf = getattr(self, '_live_perf_stats', None)
+        if isinstance(live_perf, dict) and not getattr(self, '_live_perf_in_tool', False):
+            try:
+                tps = float(live_perf.get('tokens_per_sec') or 0.0)
+            except (TypeError, ValueError):
+                tps = 0.0
+            if tps > 0.0:
+                parts.append(f'⚡ {tps:.1f} tok/s')
+        if elapsed >= 1:
+            parts.append(f'{elapsed}s')
         try:
-            self._transient_indicator.set_text(f'{text} · {elapsed}s' if elapsed >= 1 else text)
+            self._transient_indicator.set_text(' · '.join(parts))
         except RuntimeError:
             self._transient_indicator = None
             self._transient_holder = None
 
     def _clear_transient_status(self):
         """清理并销毁瞬态指示器。"""
+        self._live_perf_stats = None
+        self._live_perf_in_tool = False
         clock = getattr(self, '_transient_clock', None)
         if clock is not None:
             try:
@@ -2963,6 +2987,11 @@ class AgentWorkbenchPanel(QWidget):
         if answer_message is not None and touched_for_persist:
             answer_message['checkpoint_run_id'] = task_id
             answer_message['checkpoint_file_count'] = len(touched_for_persist)
+        worker_perf = getattr(self._agent_worker, 'perf_stats', None)
+        if worker_perf is None and isinstance(answer_message, dict):
+            worker_perf = answer_message.get('perf_stats')
+        if answer_message is not None and worker_perf:
+            answer_message['perf_stats'] = worker_perf
         reason = getattr(self._agent_worker, 'failure_reason', '')
         if reason and answer_message is not None:
             message_id = str(answer_message.get('id') or '')
@@ -3043,6 +3072,7 @@ class AgentWorkbenchPanel(QWidget):
                     new_tool_calls=list(tool_calls or [])[task['base_tool_call_count']:],
                     run_id=task_id if touched_files else '',
                     touched_count=len(touched_files),
+                    perf_stats=worker_perf,
                 )
                 if bubble is not None:
                     self._follow_scroll_if_at_bottom()
@@ -3063,6 +3093,7 @@ class AgentWorkbenchPanel(QWidget):
         new_tool_calls: list | None = None,
         run_id: str = '',
         touched_count: int = 0,
+        perf_stats: dict | None = None,
     ):
         """Finalize the active streaming bubble in place into Markdown without rebuilding the thread."""
         zh = self.language == 'zh'
@@ -3126,6 +3157,8 @@ class AgentWorkbenchPanel(QWidget):
         if run_id and touched_count > 0:
             bubble.set_rollback_run(run_id, zh=zh, file_count=touched_count)
             bubble.rollback_requested.connect(self._rollback_run_changes)
+        if not reason and perf_stats:
+            bubble.set_perf_stats(perf_stats, zh=zh, live=False)
         return bubble
 
     def _bind_bubble_checkpoint(self, bubble, run_id: str, ws_dir: str) -> None:
@@ -3483,10 +3516,31 @@ class AgentWorkbenchPanel(QWidget):
                     self._show_context_budget_state(safe_state)
             elif kind == 'status' and content.startswith('turn_started:'):
                 flush_deltas()
+                self._live_perf_in_tool = False
                 self._reset_stream_preview()
                 self._set_transient_status('正在生成回复…' if self.language == 'zh' else 'Generating response…')
+            elif kind == 'perf_stats':
+                flush_deltas()
+                try:
+                    perf = json.loads(content)
+                except (TypeError, ValueError):
+                    perf = None
+                if isinstance(perf, dict):
+                    self._live_perf_stats = perf
+                    self._live_perf_in_tool = False
+                    if self._stream_holder is not None:
+                        try:
+                            self._stream_holder.set_perf_stats(
+                                perf,
+                                zh=(self.language == 'zh'),
+                                live=bool(perf.get('live')),
+                            )
+                        except RuntimeError:
+                            pass
+                    self._tick_transient_status()
             elif kind == 'step':
                 flush_deltas()
+                self._live_perf_in_tool = True
                 self._reset_stream_preview()
                 try:
                     step = json.loads(content)
@@ -3495,8 +3549,10 @@ class AgentWorkbenchPanel(QWidget):
                 if isinstance(step, dict):
                     self._append_step(step.get('name'), step.get('arguments'))
             elif kind == 'reasoning_delta':
+                self._live_perf_in_tool = False
                 summary_parts.append(content)
             elif kind == 'assistant_delta':
+                self._live_perf_in_tool = False
                 body_parts.append(content)
             elif kind == 'tool_format_repair':
                 try:
@@ -3517,6 +3573,8 @@ class AgentWorkbenchPanel(QWidget):
                 else:
                     self._set_transient_status(f'{steps} steps completed. Repairing tool call (attempt {retry}).')
             elif kind in ('tool', 'status'):
+                if kind == 'tool':
+                    self._live_perf_in_tool = True
                 if content == 'run_started':
                     self._set_transient_status('正在分析项目…' if self.language == 'zh' else 'Analyzing project…')
                 elif content == 'budget_exhausted':
@@ -3530,6 +3588,12 @@ class AgentWorkbenchPanel(QWidget):
             return
         if self._stream_holder is None:
             self._stream_holder = self._append_message('assistant', '', status='pending')
+            if isinstance(getattr(self, '_live_perf_stats', None), dict):
+                self._stream_holder.set_perf_stats(
+                    self._live_perf_stats,
+                    zh=(self.language == 'zh'),
+                    live=True,
+                )
         try:
             if kind == 'reasoning_delta':
                 self._stream_holder.thinking.add_delta(content, expand=False)

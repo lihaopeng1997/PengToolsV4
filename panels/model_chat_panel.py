@@ -14,7 +14,7 @@ import uuid
 from PyQt6.QtCore import QRect, QRectF, QSize, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QCursor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QFileDialog, QFrame,
+    QApplication, QComboBox, QDialog, QFrame,
     QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem,
     QMenu, QPushButton, QSplitter, QStyle, QStyledItemDelegate, QToolTip, QVBoxLayout, QWidget,
 )
@@ -181,24 +181,62 @@ class _ChatWorker(QThread):
     failed = pyqtSignal(str)
     ai_event = pyqtSignal(object)
 
-    def __init__(self, messages, cfg):
+    def __init__(self, messages, cfg, *, language: str = 'zh'):
         super().__init__()
         self.messages = messages
         self.cfg = cfg
         self.cancellation = CancellationToken()
+        self._language = str(language or 'zh')
+        self._tracker = None
+        self.perf_stats: dict | None = None
 
     def cancel(self):
         self.cancellation.cancel()
 
+    def current_perf_stats(self) -> dict | None:
+        if self.perf_stats is not None:
+            return dict(self.perf_stats)
+        tracker = self._tracker
+        if tracker is not None:
+            return tracker.snapshot(live=False)
+        return None
+
     def run(self):
+        import inspect
+        import json
+        import time
+
+        from tools.agent_core.token_estimator import TokenSpeedTracker
         from tools.ai_events import AiEvent, ReasoningBuffer, make_phase
         from tools.intranet_llm import chat_completions, scrub_chat_messages
 
         # Thinking stays in this buffer and is never logged or saved.
         reasoning = ReasoningBuffer()
         announced_thinking = False
+        tracker = TokenSpeedTracker()
+        self._tracker = tracker
+        tracker.begin_turn()
+        usage_out: dict = {}
+        last_perf_emit = 0.0
         try:
             self.ai_event.emit(make_phase('model_turn_reset'))
+
+            def emit_live_perf() -> None:
+                nonlocal last_perf_emit
+                now = time.monotonic()
+                if now - last_perf_emit < 0.2:
+                    return
+                if usage_out:
+                    tracker.note_usage(usage_out)
+                snap = tracker.snapshot(live=True)
+                if snap is None:
+                    return
+                last_perf_emit = now
+                self.ai_event.emit(AiEvent(
+                    kind='perf_stats',
+                    state=self._language,
+                    text=json.dumps({**snap, 'live': True}, ensure_ascii=False),
+                ))
 
             def on_delta(kind, text):
                 nonlocal announced_thinking
@@ -206,19 +244,36 @@ class _ChatWorker(QThread):
                     return
                 if kind == 'reasoning':
                     reasoning.add(text)
+                    tracker.note_delta(text, kind='reasoning')
                     if not announced_thinking:
                         announced_thinking = True
                         self.ai_event.emit(make_phase('thinking'))
                     self.ai_event.emit(AiEvent(kind='reasoning_delta', text=text))
+                    emit_live_perf()
                     return
                 if kind == 'text':
+                    tracker.note_delta(text, kind='text')
                     self.ai_event.emit(AiEvent(kind='text_delta', text=text))
+                    emit_live_perf()
 
-            text = chat_completions(
-                scrub_chat_messages(self.messages), cfg=self.cfg, on_delta=on_delta, cancellation=self.cancellation,
-            )
+            call_kwargs = dict(cfg=self.cfg, on_delta=on_delta, cancellation=self.cancellation)
+            try:
+                params = inspect.signature(chat_completions).parameters
+                if 'usage_out' in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                    call_kwargs['usage_out'] = usage_out
+            except (TypeError, ValueError):
+                pass
+            text = chat_completions(scrub_chat_messages(self.messages), **call_kwargs)
             if self.cancellation.is_cancelled():
                 return
+            final_stats = tracker.finish_turn(usage=usage_out, fallback_text=text)
+            self.perf_stats = final_stats
+            if final_stats is not None:
+                self.ai_event.emit(AiEvent(
+                    kind='perf_stats',
+                    state=self._language,
+                    text=json.dumps(final_stats, ensure_ascii=False),
+                ))
             self.ai_event.emit(AiEvent(kind='finished', text=text))
             self.completed.emit(text)
         except Exception as exc:
@@ -845,7 +900,14 @@ class ModelChatPanel(QWidget):
         self.chat.set_messages(messages)
         pending_status = ''
         for message in messages:
-            self._bind_bubble(self.chat.bubble(message.get('id')))
+            bubble = self.chat.bubble(message.get('id'))
+            self._bind_bubble(bubble)
+            if (
+                bubble is not None
+                and message.get('perf_stats')
+                and str(message.get('status') or 'complete') in {'complete', 'stopped'}
+            ):
+                bubble.set_perf_stats(message.get('perf_stats'), zh=(self.language == 'zh'), live=False)
             if str(message.get('id') or '') == str(self._pending_id or ''):
                 pending_status = str(message.get('status') or '')
         pending = self.chat.bubble(self._pending_id)
@@ -942,10 +1004,10 @@ class ModelChatPanel(QWidget):
         self._stop_requested = False
         self._sync_running_state()
         self._live_answer = ''
-        worker = _ChatWorker(messages, cfg)
+        worker = _ChatWorker(messages, cfg, language=self.language)
         self._worker = worker
         worker.ai_event.connect(lambda ev, g=gen: self._on_ai_event_for_gen(g, ev))
-        worker.completed.connect(lambda text, g=gen: self._on_chat_ok_for_gen(g, text))
+        worker.completed.connect(lambda text, g=gen, w=worker: self._on_chat_ok_for_gen(g, text, w))
         worker.failed.connect(lambda msg, g=gen: self._on_chat_fail_for_gen(g, msg))
         worker.finished.connect(lambda g=gen, w=worker: self._on_chat_done_for_gen(g, w))
         worker.start()
@@ -958,10 +1020,11 @@ class ModelChatPanel(QWidget):
             return
         self._on_ai_event(event)
 
-    def _on_chat_ok_for_gen(self, gen: int, text: str) -> None:
+    def _on_chat_ok_for_gen(self, gen: int, text: str, worker=None) -> None:
         if gen != getattr(self, '_request_gen', 0):
             return
-        self._on_chat_ok(text)
+        perf_stats = getattr(worker, 'perf_stats', None) if worker is not None else None
+        self._on_chat_ok(text, perf_stats=perf_stats)
 
     def _on_chat_fail_for_gen(self, gen: int, message: str) -> None:
         if gen != getattr(self, '_request_gen', 0):
@@ -1016,13 +1079,18 @@ class ModelChatPanel(QWidget):
         if body is not None:
             body.setText(self._live_answer)
 
-    def _on_chat_ok(self, text: str):
+    def _on_chat_ok(self, text: str, perf_stats: dict | None = None):
         if getattr(self, '_stop_requested', False):
             return
+        if perf_stats is None and self._worker is not None:
+            perf_stats = getattr(self._worker, 'perf_stats', None)
         session = getattr(self, '_session', None)
         pending = getattr(self, '_pending_id', '')
         if session and pending:
-            updated = update_message(session.get('id'), pending, content=text, status='complete')
+            updated = update_message(
+                session.get('id'), pending,
+                content=text, status='complete', perf_stats=perf_stats,
+            )
             if updated is not None:
                 self._session = updated
         chat = getattr(self, 'chat', None)
@@ -1031,6 +1099,8 @@ class ModelChatPanel(QWidget):
             bubble = chat.bubble(pending)
             if bubble is not None:
                 controller.complete(text)
+                if perf_stats:
+                    bubble.set_perf_stats(perf_stats, zh=(self.language == 'zh'), live=False)
 
     def _on_chat_fail(self, message: str):
         if self._stop_requested:
@@ -1059,6 +1129,11 @@ class ModelChatPanel(QWidget):
         self._request_gen = int(getattr(self, '_request_gen', 0)) + 1
         self._stop_requested = True
         worker = self._worker
+        partial_stats = (
+            worker.current_perf_stats()
+            if worker is not None and hasattr(worker, 'current_perf_stats')
+            else None
+        )
         if worker is not None:
             worker.cancel()
             self._stale_workers.append(worker)
@@ -1067,6 +1142,8 @@ class ModelChatPanel(QWidget):
         bubble = self.chat.bubble(self._pending_id) if self._pending_id else None
         if bubble is not None:
             self.controller.stop()
+            if partial_stats:
+                bubble.set_perf_stats(partial_stats, zh=zh, live=False)
             text = bubble.visible_text()
         elif self._session and self._pending_id:
             for msg in self._session.get('messages') or []:
@@ -1076,7 +1153,7 @@ class ModelChatPanel(QWidget):
         if self._session and self._pending_id:
             updated = update_message(
                 self._session.get('id'), self._pending_id,
-                content=text, status='stopped',
+                content=text, status='stopped', perf_stats=partial_stats,
             )
             if updated is not None:
                 self._session = updated

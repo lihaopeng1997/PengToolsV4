@@ -3818,6 +3818,15 @@ QFrame#chat-composer-card QLabel#field-hint {
     font-family: __FONT_UI__;
     font-size: 12px;
 }
+QLabel#chat-speed-meta {
+    background: transparent;
+    color: __TEXT_MUTED__;
+    font-family: __FONT_UI__;
+    font-size: 11px;
+}
+QLabel#chat-speed-meta[live="true"] {
+    color: __PRIMARY__;
+}
 QTextBrowser#chat-markdown {
     background: transparent;
     color: __TEXT__;

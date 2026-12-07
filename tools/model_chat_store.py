@@ -102,6 +102,12 @@ def _clean_message(raw) -> dict | None:
         message['has_images'] = True
     if role == 'assistant' and raw.get('reply_to_id'):
         message['reply_to_id'] = str(raw['reply_to_id'])
+    if role == 'assistant' and raw.get('perf_stats'):
+        from tools.agent_core.token_estimator import normalize_perf_stats
+
+        perf_stats = normalize_perf_stats(raw.get('perf_stats'))
+        if perf_stats is not None:
+            message['perf_stats'] = perf_stats
     return message
 
 
@@ -248,6 +254,7 @@ def append_message(session_id: str, role: str, content: str, **extra) -> dict | 
         'status': extra.get('status') or 'complete',
         'has_images': extra.get('has_images'),
         'reply_to_id': extra.get('reply_to_id'),
+        'perf_stats': extra.get('perf_stats'),
     })
     if message is None:
         return session
@@ -283,6 +290,14 @@ def update_message(session_id: str, message_id: str, **fields) -> dict | None:
                 item['content'] = str(fields.get('content') or '')
             if 'status' in fields:
                 item['status'] = str(fields.get('status') or item.get('status') or 'complete')
+            if 'perf_stats' in fields:
+                from tools.agent_core.token_estimator import normalize_perf_stats
+
+                perf_stats = normalize_perf_stats(fields.get('perf_stats'))
+                if perf_stats is not None:
+                    item['perf_stats'] = perf_stats
+                else:
+                    item.pop('perf_stats', None)
             break
     return save_session(session)
 
