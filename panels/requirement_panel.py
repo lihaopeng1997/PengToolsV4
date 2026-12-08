@@ -7,9 +7,9 @@ import re
 from PyQt6.QtCore import QDate, QEvent, QFileInfo, QItemSelectionModel, QRect, QSignalBlocker, QSize, QThread, QTimer, QUrl, Qt, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QDesktopServices, QFont, QFontMetrics, QKeySequence, QTextOption
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QApplication, QCalendarWidget, QCheckBox, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFileIconProvider, QFormLayout,
+    QAbstractItemView, QApplication, QButtonGroup, QCalendarWidget, QCheckBox, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFileIconProvider, QFormLayout,
     QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMenu, QPlainTextEdit, QPushButton, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
+    QListWidget, QListWidgetItem, QMenu, QPlainTextEdit, QPushButton, QRadioButton, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
     QHeaderView, QScrollArea, QSizePolicy, QSplitter, QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
@@ -203,7 +203,7 @@ from tools.personal_knowledge import (
 )
 from tools.requirements import (
     CATEGORIES, FLAG_DEFS, FLAG_CHIP_LABELS, PRIORITIES, STATUSES, active_flags, apply_auto_inference,
-    binding_for, classify_requirement, clear_workspace_binding, flag_chip_text, flag_is_active, flag_status_text,
+    batch_update_release_schedule, binding_for, classify_requirement, clear_workspace_binding, flag_chip_text, flag_is_active, flag_status_text,
     load_requirements, merge_working_copies, merged_sql, normalize_flag_done,
     normalize_requirement, normalize_test_points, requirement_from_text, requirement_from_working_copy,
     requirement_matches_system, requirement_search_text, requirement_systems,
@@ -481,7 +481,9 @@ class MonthPickerDialog(QDialog):
         row.addWidget(self.year_spin)
         row.addWidget(QLabel('月'))
         self.month_combo = QComboBox()
+        self.month_combo.setObjectName('month-select-combo')
         size_combo(self.month_combo, 'sm')
+        self.month_combo.setFixedHeight(32)
         for value in range(1, 13):
             self.month_combo.addItem(f'{value:02d} 月', value)
         self.month_combo.setCurrentIndex(max(0, min(11, month - 1)))
@@ -517,8 +519,10 @@ class MonthSelect(QWidget):
         self.year_spin = CompactStepper(2000, 2099, year, edit_width=56, suffix='')
         year_unit = QLabel('年', self)
         year_unit.setObjectName('field-hint')
+        year_unit.setContentsMargins(2, 0, 2, 0)
         year_unit.setAlignment(Qt.AlignmentFlag.AlignVCenter)
         self.month_combo = QComboBox()
+        self.month_combo.setObjectName('month-select-combo')
         self.month_combo.setFixedHeight(32)
         self.month_combo.setMinimumWidth(92)
         self.month_combo.setMaximumWidth(116)
@@ -894,6 +898,122 @@ class SvnCheckoutDialog(_GlassPrismDialog):
         return {'url': url, 'title': title, 'record_kind': kind, 'online_month': month, 'target': target}
 
 
+class BatchReleaseDateDialog(_GlassPrismDialog):
+    """单选或多选需求批量修改上线日期 / 上线月份弹窗。"""
+
+    def __init__(self, requirements, parent=None):
+        super().__init__(parent)
+        self._requirements = list(requirements or [])
+        count = len(self._requirements)
+        clamp_dialog_geometry(self, 560, 360, min_width=460, min_height=310)
+        title = f'批量修改上线日期（已选 {count} 项）' if count > 1 else '修改上线日期'
+        root = self._init_glass_shell(title, margins=(20, 16, 20, 16), spacing=12)
+
+        # 选中项摘要预览
+        names = [
+            (f"{item.get('code')} · {item.get('title')}" if item.get('code') and item.get('title')
+             else (item.get('title') or item.get('code') or '未命名需求'))
+            for item in self._requirements[:4]
+        ]
+        if count > 4:
+            names.append(f'…… 等共 {count} 项')
+        preview = QLabel('目标需求：' + '、'.join(names))
+        preview.setObjectName('ops-safety-note')
+        preview.setWordWrap(True)
+        root.addWidget(preview)
+
+        # 取首个已存在的日期/月份作为初始值
+        init_date = next(
+            (str(r.get('actual_release_date') or r.get('actual_online_date') or '').strip()
+             for r in self._requirements
+             if str(r.get('actual_release_date') or r.get('actual_online_date') or '').strip()),
+            '',
+        )
+        init_month = next(
+            (str(r.get('online_month') or '').strip()
+             for r in self._requirements
+             if str(r.get('online_month') or '').strip()),
+            init_date[:7] if init_date else '',
+        )
+
+        self._mode_group = QButtonGroup(self)
+        self.date_radio = QRadioButton('指定上线日期（YYYY-MM-DD，同步更新上线月份）', self)
+        self.month_radio = QRadioButton('仅修改上线月份（YYYY-MM）', self)
+        self.clear_radio = QRadioButton('清空上线日期与月份（归入未分月）', self)
+        for rb in (self.date_radio, self.month_radio, self.clear_radio):
+            self._mode_group.addButton(rb)
+        self.date_radio.setChecked(True)
+
+        self.date_input = DateInput(init_date or QDate.currentDate().toString('yyyy-MM-dd'), month_only=False, parent=self)
+        date_wrap = QHBoxLayout()
+        date_wrap.setContentsMargins(24, 0, 0, 4)
+        date_wrap.addWidget(self.date_input, 0)
+        date_wrap.addStretch(1)
+
+        self.month_select = MonthSelect(init_month, parent=self)
+        month_wrap = QHBoxLayout()
+        month_wrap.setContentsMargins(24, 0, 0, 4)
+        month_wrap.addWidget(self.month_select, 0)
+        month_wrap.addStretch(1)
+        month_hint = QLabel('已有具体上线日的需求会保留原“日”顺延到目标月份；未定具体日期的仅记录上线月份。', self)
+        month_hint.setObjectName('field-hint')
+        month_hint.setWordWrap(True)
+        month_hint.setContentsMargins(24, 0, 0, 2)
+
+        root.addWidget(self.date_radio)
+        root.addLayout(date_wrap)
+        root.addWidget(self.month_radio)
+        root.addLayout(month_wrap)
+        root.addWidget(month_hint)
+        root.addWidget(self.clear_radio)
+        root.addStretch(1)
+
+        for rb in (self.date_radio, self.month_radio, self.clear_radio):
+            rb.toggled.connect(self._sync_inputs)
+        self._sync_inputs()
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        from ui.dialog_buttons import localize_button_box
+        localize_button_box(buttons, 'zh', Ok='应用修改')
+        buttons.accepted.connect(self._accept_checked)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        play_dialog_enter(self)
+
+    def _sync_inputs(self):
+        self.date_input.setEnabled(self.date_radio.isChecked())
+        self.month_select.setEnabled(self.month_radio.isChecked())
+
+    def _normalized_date(self) -> str:
+        text = self.date_input.text()
+        if not text:
+            return ''
+        for fmt in ('yyyy-MM-dd', 'yyyy/MM/dd', 'yyyy.MM.dd', 'yyyyMMdd'):
+            d = QDate.fromString(text, fmt)
+            if d.isValid():
+                return d.toString('yyyy-MM-dd')
+        return ''
+
+    def _accept_checked(self):
+        if self.date_radio.isChecked():
+            if not self._normalized_date():
+                show_warning(self, '上线日期', '请输入有效的上线日期（如 2027-01-20），或点击「选日期」。')
+                self.date_input.edit.setFocus()
+                return
+        self.accept()
+
+    def values(self) -> dict:
+        if self.date_radio.isChecked():
+            date_text = self._normalized_date()
+            return {'mode': 'date', 'release_date': date_text, 'online_month': date_text[:7]}
+        if self.month_radio.isChecked():
+            return {'mode': 'month', 'release_date': '', 'online_month': self.month_select.month_text()}
+        return {'mode': 'clear', 'release_date': '', 'online_month': ''}
+
+
 class _SystemPickWidget(QWidget):
     """已配置系统的勾选列表。"""
 
@@ -1113,7 +1233,11 @@ class RequirementDialog(QDialog):
         standalone_dev_row.addLayout(self._standalone_dev_row, 1)
         standalone_layout.addLayout(standalone_dev_row)
         self.system_bindings_layout.addWidget(self._standalone_binding_host)
-        self.actual_date = DateInput(base.get('actual_release_date') or base.get('actual_online_date', ''))
+        actual_init = base.get('actual_release_date') or base.get('actual_online_date', '')
+        self.actual_date = DateInput(actual_init)
+        month_init = str(base.get('online_month') or (actual_init[:7] if actual_init else '')).strip()
+        self.online_month_input = DateInput(month_init, month_only=True)
+        self.actual_date.edit.textChanged.connect(self._sync_month_from_actual_date)
         for combo, value in (
             (self.kind_combo, inferred.get('record_kind') or base.get('record_kind', '需求')),
             (self.category_combo, inferred.get('category') or base.get('category', '功能需求')),
@@ -1136,6 +1260,9 @@ class RequirementDialog(QDialog):
         form.addWidget(QLabel('实际上线'), 7, 0); form.addWidget(self.actual_date, 7, 1)
         self.actual_date.setMaximumWidth(300)
         self.actual_date.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        form.addWidget(QLabel('上线月份'), 7, 2); form.addWidget(self.online_month_input, 7, 3)
+        self.online_month_input.setMaximumWidth(240)
+        self.online_month_input.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self._rebuild_system_bindings()
         layout.addLayout(form)
 
@@ -1704,6 +1831,11 @@ class RequirementDialog(QDialog):
                 return date.toString('yyyy-MM-dd')
         return text
 
+    def _sync_month_from_actual_date(self, text):
+        normalized = self._normalize_date_text(text)
+        if re.fullmatch(r'20\d{2}-\d{2}-\d{2}', normalized):
+            self.online_month_input.edit.setText(normalized[:7])
+
     def _accept_checked(self):
         if not self.title_edit.text().strip():
             show_warning(self, '需求工作台', '请填写需求标题。')
@@ -1750,6 +1882,9 @@ class RequirementDialog(QDialog):
         if not self.actual_date.is_valid():
             show_warning(self, '实际上线', '实际上线日期格式不正确，请按输入框提示手动录入，或点击“选日期”。')
             self.actual_date.edit.setFocus(); return
+        if not self.online_month_input.is_valid():
+            show_warning(self, '上线月份', '上线月份格式不正确，请输入如 2027-01，或点击“选月份”。')
+            self.online_month_input.edit.setFocus(); return
         pasted = self.sql_paste.toPlainText().strip()
         if pasted:
             self._sql_parts.append({'name': '直接粘贴.sql', 'content': pasted})
@@ -1758,7 +1893,8 @@ class RequirementDialog(QDialog):
 
     def values(self):
         actual_date = self._normalize_date_text(self.actual_date.text())
-        online_month = actual_date[:7] if actual_date else ''
+        month_text = self._normalize_month_text(self.online_month_input.text())
+        online_month = actual_date[:7] if actual_date else month_text
         local_path = self.local_path_edit.text().strip()
         names = self.selected_systems()
         bindings = self._current_binding_map()
@@ -1848,7 +1984,7 @@ class RequirementPanel(QWidget):
     def _sync_toolbar_more_menu(self):
         """同步更多菜单中的各项操作状态。"""
         has_active_worker = self._active_worker is not None
-        for name in ('_action_update_all', '_action_ticket', '_action_bug', '_action_scan', '_action_checkout', '_action_manual'):
+        for name in ('_action_update_all', '_action_ticket', '_action_bug', '_action_scan', '_action_checkout'):
             action = getattr(self, name, None)
             if action is not None:
                 action.setEnabled(not has_active_worker)
@@ -1878,6 +2014,7 @@ class RequirementPanel(QWidget):
 
         self.search_edit = QLineEdit()
         self.search_edit.setProperty('editableField', True)
+        self.search_edit.setProperty('compactField', True)
         self.search_edit.setPlaceholderText('搜编号、标题、系统（支持拼音/首字母）')
         size_line(self.search_edit, 'search')
         self.search_edit.setClearButtonEnabled(True)
@@ -1886,7 +2023,7 @@ class RequirementPanel(QWidget):
         self._req_search_timer.setInterval(150)
         self._req_search_timer.timeout.connect(self._refresh)
         self.search_edit.textChanged.connect(lambda *_: self._req_search_timer.start())
-        toolbar_layout.addWidget(self.search_edit, 1)
+        toolbar_layout.addWidget(self.search_edit, 1, Qt.AlignmentFlag.AlignVCenter)
 
         self.year_filter = QComboBox(); self.year_filter.setObjectName('req-year-filter')
         self.year_filter.setToolTip('按上线年份筛选')
@@ -1902,6 +2039,7 @@ class RequirementPanel(QWidget):
         size_combo(self.year_filter, 'sm'); size_combo(self.month_filter, 'sm'); size_combo(self.system_filter, 'md'); size_combo(self.kind_filter, 'sm'); size_combo(self.status_filter, 'sm')
         # 筛选只占必要宽度，并留足文本空间避免「全部年份 / 全部月份 / 全部系统 / 全部类型」被裁切
         for combo, width in ((self.year_filter, 112), (self.month_filter, 112), (self.system_filter, 156), (self.kind_filter, 120)):
+            combo.setProperty('compactField', True)
             size_pick_combo(combo, width)
         toolbar_layout.addWidget(self.year_filter, 0, Qt.AlignmentFlag.AlignVCenter)
         toolbar_layout.addWidget(self.month_filter, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -1923,7 +2061,6 @@ class RequirementPanel(QWidget):
         self._action_bug = self.toolbar_more_menu.addAction('登记缺陷（粘贴 BUG）', self._paste_bug)
         self._action_checkout = self.toolbar_more_menu.addAction('通过 SVN 路径导入…', self._checkout_svn)
         self._action_scan = self.toolbar_more_menu.addAction('通过需求目录导入…', self._scan_folder)
-        self._action_manual = self.toolbar_more_menu.addAction('手动登记导入…', self._add_requirement)
         self.toolbar_more_menu.addSeparator()
         self._action_syscfg = self.toolbar_more_menu.addAction('系统配置', self.open_system_config.emit)
         self.toolbar_more_menu.addAction('任务状态配置…', self._open_status_config)
@@ -1936,14 +2073,14 @@ class RequirementPanel(QWidget):
         for button in (self.update_all_btn, self.ticket_btn, self.add_btn, self.toolbar_more_btn):
             size_compact_button(button)
         self.toolbar_more_btn.setObjectName('btn-secondary')
-        self.toolbar_more_btn.setStyleSheet('QPushButton { padding-right: 22px; }')
+        self.toolbar_more_btn.setProperty('menuButton', True)
         # 顶栏仅保留高频主操作「新建需求」、「更多 ▾」与轻量「引导」，「拉取最新」「一键提签」收纳进「更多」且保留原按钮属性兼容
         from ui.guided_tour import make_guide_button
         self.guide_btn = make_guide_button(self._start_guided_tour, 'zh', toolbar_card)
         size_compact_button(self.guide_btn)
-        toolbar_layout.addWidget(self.add_btn)
-        toolbar_layout.addWidget(self.toolbar_more_btn)
-        toolbar_layout.addWidget(self.guide_btn)
+        toolbar_layout.addWidget(self.add_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        toolbar_layout.addWidget(self.toolbar_more_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        toolbar_layout.addWidget(self.guide_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         self.update_all_btn.hide()
         self.ticket_btn.hide()
         try:
@@ -1999,12 +2136,18 @@ class RequirementPanel(QWidget):
         self.selection_label = QLabel('')
         self.selection_label.setObjectName('small-label')
         selection_layout.addWidget(self.selection_label, 1)
+        from ui.design_system import apply_button
+        self.batch_release_date_btn = QPushButton('改上线日期')
+        apply_button(self.batch_release_date_btn, 'secondary', compact=True)
+        self.batch_release_date_btn.setEnabled(False)
+        self.batch_release_date_btn.setToolTip('批量修改选中需求/BUG 的上线日期或上线月份')
+        self.batch_release_date_btn.clicked.connect(lambda: self._batch_edit_release_date())
+        selection_layout.addWidget(self.batch_release_date_btn)
         self.batch_delete_btn = QPushButton('删除')
-        self.batch_delete_btn.setObjectName('ops-delete-custom')
+        apply_button(self.batch_delete_btn, 'danger', compact=True)
         self.batch_delete_btn.setEnabled(False)
         self.batch_delete_btn.setToolTip('删除选中的需求/BUG（也可按 Delete）')
         self.batch_delete_btn.clicked.connect(self._delete_requirement)
-        size_compact_button(self.batch_delete_btn)
         selection_layout.addWidget(self.batch_delete_btn)
         self.selection_bar.hide()
         left_layout.addWidget(self.selection_bar)
@@ -2068,6 +2211,7 @@ class RequirementPanel(QWidget):
         head.addWidget(self.detail_eyebrow, 1)
         self.status_combo = QComboBox()
         self.status_combo.setObjectName('req-status-combo')
+        self.status_combo.setProperty('compactField', True)
         self.status_combo.addItems(configured_statuses())
         self.status_combo.setToolTip('直接修改进度状态，立即保存')
         self.status_combo.currentTextChanged.connect(self._on_status_combo_changed)
@@ -2139,29 +2283,29 @@ class RequirementPanel(QWidget):
         self.quick_commit_btn.setParent(self.detail_card)
         self.quick_commit_btn.hide()
         self.detail_more_btn = QPushButton('更多')
+        self.detail_more_btn.setToolTip('修改上线日期、准备本次升级、修改标题或删除需求')
         size_compact_button(self.detail_more_btn)
-        self.detail_more_btn.setStyleSheet('QPushButton { padding-right: 22px; }')
+        self.detail_more_btn.setProperty('menuButton', True)
         self.detail_more_menu = QMenu(self.detail_more_btn)
-        self._action_quick_update = self.detail_more_menu.addAction('SVN 更新当前需求', self._update_current)
-        self._action_quick_commit = self.detail_more_menu.addAction('提交需求改动', self._commit_current_changes)
-        self.detail_more_menu.addSeparator()
-        self._action_open_folder = self.detail_more_menu.addAction('打开需求资料目录', self._open_folder)
-        self._action_open_dev = self.detail_more_menu.addAction('打开本地开发目录', lambda: self._open_dev_project_folder(self._current))
-        self._action_daily = self.detail_more_menu.addAction('写入日报', self._send_daily)
+        # 仅保留外层未直显的需求级次要操作，避免与顶栏「开发目录 / 写日报」及下方文件库「打开目录 / 更新 / 提交」重复
+        self._action_edit_release_date = self.detail_more_menu.addAction(
+            '修改上线日期…',
+            lambda: self._batch_edit_release_date([self._current] if self._current else []),
+        )
         self._action_release = self.detail_more_menu.addAction('准备本次升级', lambda: self.open_release_prep.emit(self._current or {}))
-        self.detail_more_menu.addSeparator()
         self._action_rename = self.detail_more_menu.addAction('修改标题', self._rename_requirement_title)
+        self.detail_more_menu.addSeparator()
         self._action_delete = self.detail_more_menu.addAction('删除需求', self._delete_requirement)
         self.detail_more_btn.setMenu(self.detail_more_menu)
         # 插入到 status_combo 之前：eyebrow | 开发目录 | 写日报 | 状态 | 编辑 | 更多 ▾
         status_idx = head.indexOf(self.status_combo)
         if status_idx >= 0:
-            head.insertWidget(status_idx, self.open_dev_btn)
-            head.insertWidget(status_idx + 1, self.daily_btn)
+            head.insertWidget(status_idx, self.open_dev_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+            head.insertWidget(status_idx + 1, self.daily_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         else:
-            head.addWidget(self.open_dev_btn)
-            head.addWidget(self.daily_btn)
-        head.addWidget(self.detail_more_btn)
+            head.addWidget(self.open_dev_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+            head.addWidget(self.daily_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        head.addWidget(self.detail_more_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         # 兼容旧引用
         self._detail_fields = {}
@@ -2357,7 +2501,8 @@ class RequirementPanel(QWidget):
         self.update_current_btn.clicked.connect(self._update_current)
         self.commit_btn = QPushButton('提交')
         self.commit_btn.setObjectName('primary-btn')
-        self.commit_btn.clicked.connect(self._commit_svn)
+        self.commit_btn.setToolTip('选中文件时提交选中项，未选中时提交当前需求目录的全部改动')
+        self.commit_btn.clicked.connect(self._commit_current_changes)
         try:
             from ui.icons import apply_icon
             apply_icon(self.open_folder_btn, 'folder-open', 16)
@@ -2379,7 +2524,7 @@ class RequirementPanel(QWidget):
             file_head.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
         self.file_more_btn = QPushButton('更多')
         size_compact_button(self.file_more_btn)
-        self.file_more_btn.setStyleSheet('QPushButton { padding-right: 22px; }')
+        self.file_more_btn.setProperty('menuButton', True)
         self.file_more_menu = QMenu(self.file_more_btn)
         self._action_import = self.file_more_menu.addAction('从单份文档登记需求…', self._import_requirement)
         self._action_add_file = self.file_more_menu.addAction('添加文件…', self._add_existing_files)
@@ -2393,6 +2538,7 @@ class RequirementPanel(QWidget):
         file_head.addWidget(self.file_more_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         self.file_search_edit = QLineEdit()
         self.file_search_edit.setProperty('editableField', True)
+        self.file_search_edit.setProperty('compactField', True)
         self.file_search_edit.setClearButtonEnabled(True)
         self.file_search_edit.setPlaceholderText('搜文件名、路径、类型（支持拼音）')
         size_line(self.file_search_edit, 'search')
@@ -3452,9 +3598,78 @@ class RequirementPanel(QWidget):
         count = len(self._selected_requirements())
         self.batch_delete_btn.setEnabled(count > 0)
         self.batch_delete_btn.setText('删除' if count <= 1 else f'删除({count})')
+        if hasattr(self, 'batch_release_date_btn'):
+            self.batch_release_date_btn.setEnabled(count > 0)
+            self.batch_release_date_btn.setText('改上线日期' if count <= 1 else f'改上线日期({count})')
         if hasattr(self, 'selection_bar'):
-            self.selection_label.setText(f'已选 {count} 项 · 可批量提签或批量删除')
+            self.selection_label.setText(f'已选 {count} 项')
             self.selection_bar.setVisible(count > 1)
+
+    def _select_group_children(self, group_item):
+        """选中某个分组标题下的全部需求，便于一键批量改上线日期或批量删除。"""
+        if not self._tree_item_alive(group_item):
+            return
+        group_item.setExpanded(True)
+        self.requirement_list.clearSelection()
+        first_child = None
+        for idx in range(group_item.childCount()):
+            child = group_item.child(idx)
+            if child is not None and isinstance(child.data(0, Qt.ItemDataRole.UserRole), dict):
+                child.setSelected(True)
+                if first_child is None:
+                    first_child = child
+        if first_child is not None:
+            from PyQt6.QtCore import QItemSelectionModel
+            self.requirement_list.setCurrentItem(first_child, 0, QItemSelectionModel.SelectionFlag.NoUpdate)
+        self._update_batch_delete_button()
+
+    def _batch_edit_release_date(self, target_requirements=None):
+        """批量修改所选需求的上线日期或上线月份。"""
+        targets = list(target_requirements) if target_requirements is not None else self._selected_requirements()
+        targets = [item for item in targets if isinstance(item, dict) and item.get('id')]
+        if not targets:
+            show_info(self, '批量修改上线日期', '请先在左侧列表选择至少一条需求（支持 Ctrl / Shift 多选）。')
+            return
+        dlg = BatchReleaseDateDialog(targets, parent=self)
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            vals = dlg.values()
+        finally:
+            dlg.deleteLater()
+
+        target_ids = [item.get('id') for item in targets]
+        try:
+            candidate, changed = batch_update_release_schedule(
+                copy.deepcopy(self._requirements),
+                target_ids,
+                mode=vals['mode'],
+                release_date=vals.get('release_date', ''),
+                online_month=vals.get('online_month', ''),
+            )
+        except ValueError as exc:
+            show_warning(self, '批量修改上线日期', str(exc))
+            return
+
+        if changed <= 0:
+            show_info(self, '批量修改上线日期', '所选需求的上线日期/月份已是目标值，无需更改。')
+            return
+
+        if not self._save_requirements_candidate(candidate, error_title='保存失败', error_message='无法保存上线日期修改'):
+            return
+        cur_id = self._current.get('id') if isinstance(self._current, dict) else None
+        if cur_id:
+            self._current = next((r for r in self._requirements if r.get('id') == cur_id), self._current)
+        self._refresh()
+        self.requirements_changed.emit()
+
+        if vals['mode'] == 'date':
+            desc = f"上线日期已更新为 {vals['release_date']}"
+        elif vals['mode'] == 'month':
+            desc = f"上线月份已更新为 {format_online_month_label(vals['online_month'])}"
+        else:
+            desc = '已清空上线日期与月份（归入未分月）'
+        show_success(self, '批量修改完成', f'已更新 {changed} 项需求：{desc}。')
 
     def _show_requirement_menu(self, point):
         item = self.requirement_list.itemAt(point)
@@ -3465,6 +3680,17 @@ class RequirementPanel(QWidget):
         if not isinstance(requirement, dict):
             toggle = menu.addAction('折叠分类' if item.isExpanded() else '展开分类')
             toggle.triggered.connect(lambda: item.setExpanded(not item.isExpanded()))
+            child_reqs = [
+                item.child(i).data(0, Qt.ItemDataRole.UserRole)
+                for i in range(item.childCount())
+                if isinstance(item.child(i).data(0, Qt.ItemDataRole.UserRole), dict)
+            ]
+            if child_reqs:
+                menu.addSeparator()
+                sel_all = menu.addAction(f'全选该分组下的 {len(child_reqs)} 项')
+                sel_all.triggered.connect(lambda _=False, g=item: self._select_group_children(g))
+                batch_grp = menu.addAction(f'批量修改该分组 {len(child_reqs)} 项上线日期…')
+                batch_grp.triggered.connect(lambda _=False, reqs=child_reqs: self._batch_edit_release_date(reqs))
             menu.exec(self.requirement_list.viewport().mapToGlobal(point)); return
         if not item.isSelected():
             self.requirement_list.clearSelection()
@@ -3478,6 +3704,15 @@ class RequirementPanel(QWidget):
         pin_action.triggered.connect(lambda _=False, req=requirement: self._toggle_requirement_pin(req))
         selected_reqs = self._selected_requirements()
         ticket_targets = list(selected_reqs) if selected_reqs else [requirement]
+        date_label = (
+            f'批量修改选中的 {len(ticket_targets)} 项上线日期…'
+            if len(ticket_targets) > 1
+            else '修改上线日期…'
+        )
+        date_action = menu.addAction(date_label)
+        date_action.triggered.connect(
+            lambda _=False, reqs=ticket_targets: self._batch_edit_release_date(reqs)
+        )
         ticket_label = (
             f'批量提签选中的 {len(ticket_targets)} 项…'
             if len(ticket_targets) > 1
@@ -3787,15 +4022,16 @@ class RequirementPanel(QWidget):
         for requirement in self._requirements:
             if requirement.get('id') in ids:
                 cur_date = str(requirement.get('actual_release_date') or requirement.get('actual_online_date') or '').strip()
-                if target_month:
-                    new_date = update_release_date_month(cur_date, target_month)
+                if cur_date:
+                    new_date = update_release_date_month(cur_date, target_month) if target_month else ''
                 else:
                     new_date = ''
+                new_month = new_date[:7] if new_date else target_month
                 old_month = cur_date[:7] if cur_date else str(requirement.get('online_month') or '').strip()
-                if new_date != cur_date or old_month != target_month:
+                if new_date != cur_date or old_month != new_month:
                     requirement['actual_release_date'] = new_date
                     requirement['actual_online_date'] = new_date
-                    requirement['online_month'] = new_date[:7] if new_date else ''
+                    requirement['online_month'] = new_month
                     requirement['updated_at'] = now
                     changed = True
         if changed:
@@ -3899,11 +4135,6 @@ class RequirementPanel(QWidget):
         self.refresh_svn_btn.setEnabled(has_path)
         for button in (self.update_current_btn, self.quick_update_btn, self.quick_commit_btn, self.add_file_btn, self.new_text_btn):
             button.setEnabled(is_svn)
-        for action_name in ('_action_quick_update', '_action_quick_commit'):
-            action = getattr(self, action_name, None)
-            if action is not None:
-                action.setEnabled(is_svn)
-        self._action_open_folder.setEnabled(has_path)
         self._update_vcs_action_state()
         if not self._current:
             self.detail_title.setMaximumHeight(96)
@@ -3981,7 +4212,6 @@ class RequirementPanel(QWidget):
         )
         self.open_dev_btn.setEnabled(bool(dev_path))
         self.open_dev_btn.setToolTip('打开本地开发工程目录' if dev_path else '还没有配置本地开发目录，可在「编辑」里设置')
-        self._action_open_dev.setEnabled(bool(dev_path))
 
         self._apply_flag_ui(requirement)
         self._apply_description_ui(requirement)
@@ -4659,9 +4889,11 @@ class RequirementPanel(QWidget):
             'record_kind': values['record_kind'], 'online_month': values['online_month'],
             'svn_status': svn_status(info['local_path'])['text'],
         })
-        item = requirement_from_working_copy(info)
+        item = requirement_from_working_copy(info, systems=self._systems)
         item['title'] = values['title']
         item['record_kind'] = values['record_kind']
+        if values.get('online_month'):
+            item['online_month'] = values['online_month']
         if values['record_kind'] == 'BUG': item['category'] = '缺陷优化'
         self._requirements.append(item); self._current = item
         save_requirements(self._requirements)
@@ -5075,7 +5307,7 @@ class RequirementPanel(QWidget):
             if hasattr(self, 'revert_btn'):
                 self.revert_btn.setEnabled(can_file_op)
             if hasattr(self, 'commit_btn'):
-                self.commit_btn.setEnabled(can_file_op)
+                self.commit_btn.setEnabled(is_svn)
         except (RuntimeError, ValueError, OSError):
             for name in ('lock_file_btn', 'unlock_file_btn', 'revert_btn', 'commit_btn'):
                 btn = getattr(self, name, None)

@@ -31,6 +31,7 @@ from tools.text_dev_helpers import (
 from ui.confirm_dialog import show_error, show_info, show_warning
 from ui.design_system import apply_button, apply_surface
 from ui.field_metrics import size_enum_combo
+from ui.format_workspaces import JsonMultiTabWorkspace, XmlMultiTabWorkspace
 from ui.json_viewer import JsonViewer
 from ui.page_chrome import make_page_header
 from ui.splitter_prefs import install_splitter_prefs
@@ -1216,7 +1217,7 @@ class _MediaBase64Tab(QWidget):
 
 
 class FormatToolsPanel(QWidget):
-    """JSON / XML / SQL / 文本与开发辅助 四 Tab 格式工具。"""
+    """JSON / XML / SQL / 文本与开发辅助 / 图片 PDF 转 Base64 五 Tab 格式工具。"""
 
     send_to_data_center = pyqtSignal(str)
 
@@ -1227,13 +1228,22 @@ class FormatToolsPanel(QWidget):
         self._setup_ui()
         self.set_language(language)
 
+    @property
+    def json_viewer(self) -> JsonViewer:
+        """兼容入口：返回当前活动的 JSON 查看标签。"""
+        return self.json_workspace.active_viewer()
+
+    @property
+    def xml_workspace(self) -> XmlWorkspace:
+        """兼容入口：返回当前活动的 XML 工作区标签。"""
+        return self.xml_multi_workspace.active_workspace()
+
     def apply_layout_mode(self, mode, low_height=False):
         self._layout_mode = mode
-        from ui.responsive import set_subtitle_visible, apply_splitter_orientation, editor_min_height
+        from ui.responsive import set_subtitle_visible, editor_min_height
         set_subtitle_visible(getattr(self, 'page_subtitle', None), low_height)
         min_h = editor_min_height()
-        # JSON 内部若有 splitter
-        for attr in ('json_viewer', 'xml_workspace', 'sql_tab', 'text_tab'):
+        for attr in ('json_workspace', 'xml_multi_workspace', 'sql_tab', 'text_tab'):
             w = getattr(self, attr, None)
             if w is None:
                 continue
@@ -1248,14 +1258,6 @@ class FormatToolsPanel(QWidget):
                 w.input.setMinimumHeight(min_h // 2 if mode in ('compact', 'narrow') else min_h)
             if hasattr(w, 'output') and w.output is not None:
                 w.output.setMinimumHeight(min_h // 2 if mode in ('compact', 'narrow') else min_h)
-        # XML 工作区 splitter
-        xml = getattr(self, 'xml_workspace', None)
-        if xml is not None and hasattr(xml, 'splitter'):
-            apply_splitter_orientation(xml.splitter, mode,
-                                       min_editor=120 if mode in ('compact', 'narrow') or low_height else min_h)
-        jv = getattr(self, 'json_viewer', None)
-        if jv is not None and hasattr(jv, 'text_edit') and jv.text_edit is not None:
-            jv.text_edit.setMinimumHeight(min_h)
 
     def _setup_ui(self):
         root = QVBoxLayout(self)
@@ -1275,22 +1277,22 @@ class FormatToolsPanel(QWidget):
         self.tabs.setObjectName('module-tabs')
         self.tabs.setDocumentMode(False)
 
-        # JSON：复用 JsonViewer，不改其 API
+        # JSON：支持多标签查看、拖拽/批量打开文件与双栏差异高亮对比
         json_page = QWidget()
         json_layout = QVBoxLayout(json_page)
         json_layout.setContentsMargins(6, 6, 6, 4)
-        json_layout.setSpacing(8)
-        self.json_viewer = JsonViewer(self.language)
-        json_layout.addWidget(self.json_viewer)
+        json_layout.setSpacing(6)
+        self.json_workspace = JsonMultiTabWorkspace(self.language)
+        json_layout.addWidget(self.json_workspace)
         self.tabs.addTab(json_page, 'JSON')
 
-        # XML：复用 XmlWorkspace，外层统一边距保证切换 Tab 顶栏不跳动
+        # XML：支持多标签查看、字段名/类型/值结构树、子节点表与双栏差异高亮对比
         xml_page = QWidget()
         xml_layout = QVBoxLayout(xml_page)
         xml_layout.setContentsMargins(6, 6, 6, 4)
-        xml_layout.setSpacing(8)
-        self.xml_workspace = XmlWorkspace(self.language)
-        xml_layout.addWidget(self.xml_workspace)
+        xml_layout.setSpacing(6)
+        self.xml_multi_workspace = XmlMultiTabWorkspace(self.language)
+        xml_layout.addWidget(self.xml_multi_workspace)
         self.tabs.addTab(xml_page, 'XML')
 
         self.sql_tab = _SqlFormatTab(self.language)
@@ -1319,9 +1321,9 @@ class FormatToolsPanel(QWidget):
             (
                 self.tabs.tabBar(),
                 '五大离线格式化与编码工具' if zh else 'Five offline format & encoding tools',
-                '顶部一键切换 JSON（2 万节点快搜）、XML、SQL、文本辅助与新增的「图片 / PDF 转 Base64」，全部离线不上传。'
+                '顶部一键切换 JSON 与 XML（均支持多标签、字段名/类型/值结构树及双栏差异高亮对比）、SQL、文本辅助与「图片 / PDF 转 Base64」，全部离线不上传。'
                 if zh else
-                'Switch between JSON, XML, SQL, Text helpers, and Image/PDF Base64 completely offline.',
+                'Switch between multi-tab JSON & XML (with structure trees and diff highlighting), SQL, Text helpers, and Image/PDF Base64 offline.',
             ),
             (
                 self.tabs,
@@ -1355,8 +1357,8 @@ class FormatToolsPanel(QWidget):
         self.tabs.setTabText(3, '文本与开发辅助' if zh else 'Text & Dev helpers')
         if self.tabs.count() >= 5:
             self.tabs.setTabText(4, '图片 / PDF 转 Base64' if zh else 'Image & PDF Base64')
-        self.json_viewer.set_language(language)
-        self.xml_workspace.set_language(language)
+        self.json_workspace.set_language(language)
+        self.xml_multi_workspace.set_language(language)
         self.sql_tab.set_language(language)
         self.text_tab.set_language(language)
         if hasattr(self, 'media_base64_tab'):
@@ -1367,15 +1369,23 @@ class FormatToolsPanel(QWidget):
         if file_path and hasattr(self, 'media_base64_tab'):
             self.media_base64_tab.load_file(file_path)
 
-    def open_json(self, text: str = ''):
+    def open_json(self, text: str = '', *, title: str = ''):
         self.tabs.setCurrentIndex(0)
         if text:
-            self.json_viewer.set_text(text, auto_format=True)
+            self.json_workspace.open_text(text, title=title, auto_format=True)
 
-    def open_xml(self, text: str = ''):
+    def open_json_diff(self, left_text: str = '', right_text: str = ''):
+        self.tabs.setCurrentIndex(0)
+        return self.json_workspace.open_diff_tab(left_text=left_text, right_text=right_text)
+
+    def open_xml(self, text: str = '', *, title: str = ''):
         self.tabs.setCurrentIndex(1)
         if text:
-            self.xml_workspace.set_input_text(text, auto_format=True)
+            self.xml_multi_workspace.open_text(text, title=title, auto_format=True)
+
+    def open_xml_diff(self, left_text: str = '', right_text: str = ''):
+        self.tabs.setCurrentIndex(1)
+        return self.xml_multi_workspace.open_diff_tab(left_text=left_text, right_text=right_text)
 
     def open_sql(self, text: str = ''):
         self.tabs.setCurrentIndex(2)

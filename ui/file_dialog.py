@@ -18,11 +18,15 @@ import os
 import re
 import sys
 
-from PyQt6.QtCore import QDir, QLibraryInfo, QStandardPaths, Qt, QTranslator, QUrl
+from PyQt6.QtCore import QDir, QEvent, QLibraryInfo, QObject, QStandardPaths, Qt, QTranslator, QUrl
+from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QApplication,
+    QComboBox,
     QDialogButtonBox,
     QFileDialog,
+    QGridLayout,
+    QHBoxLayout,
     QHeaderView,
     QLineEdit,
     QListView,
@@ -30,6 +34,7 @@ from PyQt6.QtWidgets import (
     QSplitter,
     QStyledItemDelegate,
     QToolButton,
+    QToolTip,
     QTreeView,
     QWidget,
 )
@@ -336,6 +341,186 @@ def _build_windows_sidebar_urls(*, zh: bool) -> tuple[list[QUrl], dict[str, str]
     return urls, path_labels
 
 
+def _normalize_typed_path(raw: str) -> str:
+    """规范化用户在地址栏输入/粘贴的路径（支持引号、file:// URL、~ 及环境变量）。"""
+    text = str(raw or '').strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
+        text = text[1:-1].strip()
+    if not text:
+        return ''
+    if text.lower().startswith('file://'):
+        local = QUrl(text).toLocalFile()
+        if local:
+            text = local
+    text = os.path.expandvars(os.path.expanduser(text))
+    if re.fullmatch(r'[A-Za-z]:', text):
+        return text + os.sep
+    return os.path.normpath(text)
+
+
+class _AddressBarController(QObject):
+    """为非原生 QFileDialog 提供可编辑的 Windows 资源管理器风格路径地址栏。"""
+
+    def __init__(
+        self,
+        dlg: QFileDialog,
+        path_edit: QLineEdit,
+        go_btn: QPushButton,
+        *,
+        zh: bool,
+        dir_only: bool,
+    ):
+        super().__init__(dlg)
+        self._dlg = dlg
+        self._edit = path_edit
+        self._go_btn = go_btn
+        self._zh = zh
+        self._dir_only = dir_only
+        self._edit.installEventFilter(self)
+        self._edit.textEdited.connect(self._clear_error)
+        self._edit.editingFinished.connect(self._auto_navigate_if_valid)
+        self._go_btn.clicked.connect(self.navigate)
+        self._dlg.directoryEntered.connect(self._sync_from_dir)
+        self._sync_from_dir(self._dlg.directory().absolutePath())
+
+        for seq in ('Ctrl+L', 'Alt+D'):
+            sc = QShortcut(QKeySequence(seq), dlg)
+            sc.activated.connect(self._focus_address)
+
+    def _focus_address(self) -> None:
+        self._edit.setFocus()
+        self._edit.selectAll()
+
+    def _set_error(self, message: str) -> None:
+        self._edit.setProperty('pathError', True)
+        self._edit.style().unpolish(self._edit)
+        self._edit.style().polish(self._edit)
+        self._edit.setToolTip(message)
+        try:
+            pos = self._edit.mapToGlobal(self._edit.rect().bottomLeft())
+            QToolTip.showText(pos, message, self._edit)
+        except Exception:
+            pass
+
+    def _clear_error(self, *_args) -> None:
+        if self._edit.property('pathError'):
+            self._edit.setProperty('pathError', False)
+            self._edit.style().unpolish(self._edit)
+            self._edit.style().polish(self._edit)
+            self._edit.setToolTip('')
+
+    def _sync_from_dir(self, directory: str) -> None:
+        self._clear_error()
+        text = os.path.normpath(str(directory or '')) if directory else ''
+        if text and self._edit.text() != text:
+            self._edit.setText(text)
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        if obj is self._edit and event.type() == QEvent.Type.KeyPress:
+            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self.navigate()
+                return True
+        return super().eventFilter(obj, event)
+
+    def _auto_navigate_if_valid(self) -> None:
+        target = _normalize_typed_path(self._edit.text())
+        if not target:
+            return
+        cur = os.path.normpath(self._dlg.directory().absolutePath())
+        if os.path.normcase(target) == os.path.normcase(cur):
+            return
+        if os.path.isdir(target):
+            self.navigate()
+        elif not self._dir_only and os.path.isfile(target):
+            self.navigate()
+        elif (
+            not self._dir_only
+            and self._dlg.acceptMode() == QFileDialog.AcceptMode.AcceptSave
+            and os.path.isdir(os.path.dirname(target))
+            and os.path.basename(target)
+        ):
+            self.navigate()
+
+    def navigate(self) -> bool:
+        target = _normalize_typed_path(self._edit.text())
+        if not target:
+            self._sync_from_dir(self._dlg.directory().absolutePath())
+            return False
+
+        if os.path.isdir(target):
+            self._clear_error()
+            self._dlg.setDirectory(target)
+            self._sync_from_dir(target)
+            return True
+
+        fn_edit = self._dlg.findChild(QLineEdit, 'fileNameEdit')
+        if not self._dir_only and os.path.isfile(target):
+            parent_dir = os.path.dirname(target)
+            fname = os.path.basename(target)
+            self._clear_error()
+            if parent_dir and os.path.isdir(parent_dir):
+                self._dlg.setDirectory(parent_dir)
+                self._sync_from_dir(parent_dir)
+            self._dlg.selectFile(fname)
+            if fn_edit is not None:
+                fn_edit.setText(fname)
+                fn_edit.setFocus()
+            return True
+
+        if not self._dir_only and self._dlg.acceptMode() == QFileDialog.AcceptMode.AcceptSave:
+            parent_dir = os.path.dirname(target)
+            fname = os.path.basename(target)
+            if parent_dir and os.path.isdir(parent_dir) and fname:
+                self._clear_error()
+                self._dlg.setDirectory(parent_dir)
+                self._sync_from_dir(parent_dir)
+                if fn_edit is not None:
+                    fn_edit.setText(fname)
+                    fn_edit.setFocus()
+                return True
+
+        self._set_error(
+            f'找不到路径：{target}' if self._zh else f'Path not found: {target}'
+        )
+        return False
+
+
+def _install_editable_address_bar(dlg: QFileDialog, *, zh: bool, dir_only: bool) -> None:
+    """用可输入/粘贴路径的地址栏替换只读的 lookInCombo（保留原控件避免破坏 Qt 内部信号）。"""
+    grid = dlg.layout()
+    if not isinstance(grid, QGridLayout):
+        return
+    row0_item = grid.itemAtPosition(0, 1)
+    hbox = row0_item.layout() if row0_item is not None else None
+    if not isinstance(hbox, QHBoxLayout):
+        return
+    look_in = dlg.findChild(QComboBox, 'lookInCombo')
+    if look_in is not None:
+        look_in.hide()
+
+    path_edit = QLineEdit(dlg)
+    path_edit.setObjectName('fileDialogPathEdit')
+    path_edit.setClearButtonEnabled(True)
+    path_edit.setPlaceholderText(
+        '输入或粘贴文件夹/文件路径（支持 file://），按回车跳转'
+        if zh else
+        'Type or paste a path (file:// supported) and press Enter'
+    )
+    go_btn = QPushButton('转到' if zh else 'Go', dlg)
+    go_btn.setObjectName('fileDialogGoBtn')
+    apply_button(go_btn, 'secondary', compact=True)
+    go_btn.setAutoDefault(False)
+    go_btn.setDefault(False)
+    go_btn.setFixedHeight(30)
+    go_btn.setMinimumWidth(52)
+
+    hbox.insertWidget(0, path_edit, 1)
+    hbox.insertWidget(1, go_btn, 0)
+    dlg._pengtools_address_ctrl = _AddressBarController(
+        dlg, path_edit, go_btn, zh=zh, dir_only=dir_only,
+    )
+
+
 def _apply_windows_explorer_polish(
     dlg: QFileDialog,
     *,
@@ -362,6 +547,8 @@ def _apply_windows_explorer_polish(
         dlg.setLabelText(QFileDialog.DialogLabel.Reject, '取消')
     else:
         dlg.setLabelText(QFileDialog.DialogLabel.Accept, accept_text)
+
+    _install_editable_address_bar(dlg, zh=zh, dir_only=dir_only)
 
     urls, path_labels = _build_windows_sidebar_urls(zh=zh)
     if urls:
@@ -439,6 +626,23 @@ def _apply_windows_explorer_polish(
 
     dlg.setStyleSheet(
         """
+        QFileDialog#pengtools-file-dialog QLineEdit#fileDialogPathEdit {
+            background: #FFFFFF;
+            color: #262438;
+            border: 1px solid #DCD6EC;
+            border-radius: 7px;
+            padding: 3px 10px;
+            min-height: 22px;
+            max-height: 22px;
+        }
+        QFileDialog#pengtools-file-dialog QLineEdit#fileDialogPathEdit:focus {
+            border: 2px solid #6C58D9;
+            padding: 2px 9px;
+        }
+        QFileDialog#pengtools-file-dialog QLineEdit#fileDialogPathEdit[pathError="true"] {
+            border: 1.5px solid #DC2626;
+            background: #FFF8F8;
+        }
         QFileDialog#pengtools-file-dialog QToolButton {
             min-width: 32px;
             max-width: 32px;

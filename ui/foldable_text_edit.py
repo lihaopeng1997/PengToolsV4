@@ -32,18 +32,27 @@ class _FoldMargin(QWidget):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            self._editor.toggle_fold_at_y(event.position().y())
+            if self._editor.is_fold_column_x(event.position().x()):
+                self._editor.toggle_fold_at_y(event.position().y())
         super().mousePressEvent(event)
 
 
 class FoldablePlainTextEdit(QPlainTextEdit):
-    """带折叠边栏 + 右侧缩略图的 QPlainTextEdit。"""
+    """带行号、折叠边栏、差异标记与右侧缩略图的 QPlainTextEdit。"""
 
     folds_changed = pyqtSignal()
 
-    def __init__(self, parent=None, *, fold_mode: str = 'auto', glance: bool = True):
+    def __init__(
+        self,
+        parent=None,
+        *,
+        fold_mode: str = 'auto',
+        glance: bool = True,
+        show_line_numbers: bool = True,
+    ):
         super().__init__(parent)
         self._fold_mode = fold_mode
+        self._show_line_numbers = bool(show_line_numbers)
         self._regions: list[tuple[int, int]] = []
         self._region_map: dict[int, int] = {}
         self._collapsed: set[int] = set()
@@ -54,6 +63,8 @@ class FoldablePlainTextEdit(QPlainTextEdit):
         self._updating_visibility = False
         self._glance_enabled = bool(glance)
         self._search_selections: list = []
+        self._diff_selections: list = []
+        self._gutter_markers: dict[int, QColor] = {}
         # 缩进参考线：每级缩进画一条淡竖线（0 表示关闭）
         self._indent_guide_step = 2
 
@@ -117,8 +128,56 @@ class FoldablePlainTextEdit(QPlainTextEdit):
             block = block.next()
         painter.end()
 
+    def _line_number_width(self) -> int:
+        if not self._show_line_numbers:
+            return 0
+        digits = max(2, len(str(max(1, self.blockCount()))))
+        char_w = max(7, self.fontMetrics().horizontalAdvance('9'))
+        return digits * char_w + 10
+
     def fold_margin_width(self) -> int:
-        return 18
+        return self._line_number_width() + 18
+
+    def is_fold_column_x(self, x: float) -> bool:
+        if not self._show_line_numbers:
+            return True
+        return x >= self._line_number_width() - 2
+
+    def set_line_numbers_visible(self, visible: bool):
+        self._show_line_numbers = bool(visible)
+        self._update_margin_width()
+        self._fold_margin.update()
+
+    def set_gutter_markers(self, line_colors: dict[int, QColor] | None):
+        """设置左侧差异色条（键为 0-based 行号）。"""
+        self._gutter_markers = dict(line_colors or {})
+        self._fold_margin.update()
+
+    def set_diff_selections(self, selections: list | None):
+        """差异高亮层（位于当前行底色之上、搜索命中之下）。"""
+        self._diff_selections = list(selections or [])
+        self._refresh_extra_selections()
+
+    def scroll_to_line(self, line_1based: int, *, center: bool = True) -> None:
+        """展开所在折叠块并将视口定位到指定 1-based 行。"""
+        block_no = max(0, min(self.blockCount() - 1, int(line_1based) - 1))
+        changed = False
+        for start, end in self._regions:
+            if start < block_no <= end and start in self._collapsed:
+                self._collapsed.discard(start)
+                changed = True
+        if changed:
+            self._apply_visibility()
+        block = self.document().findBlockByNumber(block_no)
+        if not block.isValid():
+            return
+        cursor = self.textCursor()
+        cursor.setPosition(block.position())
+        self.setTextCursor(cursor)
+        if center:
+            self.centerCursor()
+        else:
+            self.ensureCursorVisible()
 
     def glance_width(self) -> int:
         """仅当缩略条实际应显示时占用右边距。"""
@@ -329,23 +388,44 @@ class FoldablePlainTextEdit(QPlainTextEdit):
         top = self.blockBoundingGeometry(block).translated(offset).top()
         bottom = top + self.blockBoundingRect(block).height()
 
-        font = QFont(self.font())
-        font.setPointSize(max(8, font.pointSize() - 1))
-        font.setBold(True)
-        painter.setFont(font)
+        fold_w = 18
+        num_w = self._line_number_width()
+        total_w = self._fold_margin.width()
+        cur_line = self.textCursor().blockNumber()
+
+        num_font = QFont(self.font())
+        num_font.setPointSize(max(8, num_font.pointSize() - 1))
+        num_font.setBold(False)
+
+        mark_font = QFont(self.font())
+        mark_font.setPointSize(max(8, mark_font.pointSize() - 1))
+        mark_font.setBold(True)
 
         while block.isValid() and top <= event.rect().bottom():
             if block.isVisible() and bottom >= event.rect().top():
                 line = block.blockNumber()
+                marker = self._gutter_markers.get(line)
+                if marker is not None:
+                    painter.fillRect(QRect(0, int(top), 3, max(1, int(bottom - top))), marker)
+                if self._show_line_numbers and num_w > 0:
+                    painter.setFont(num_font)
+                    painter.setPen(icon if line == cur_line else icon_muted)
+                    painter.drawText(
+                        QRect(3, int(top), max(0, num_w - 7), max(1, int(bottom - top))),
+                        int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+                        str(line + 1),
+                    )
                 if line in self._region_map:
                     collapsed = line in self._collapsed
                     mark = '+' if collapsed else '−'
+                    box_x = max(0, total_w - fold_w) + (fold_w - 12) // 2
                     box = QRect(
-                        (self.fold_margin_width() - 12) // 2,
+                        box_x,
                         int(top + (bottom - top - 12) / 2),
                         12,
                         12,
                     )
+                    painter.setFont(mark_font)
                     painter.setPen(icon if collapsed else icon_muted)
                     painter.setBrush(Qt.BrushStyle.NoBrush)
                     painter.drawRect(box)
@@ -362,11 +442,12 @@ class FoldablePlainTextEdit(QPlainTextEdit):
 
     def _highlight_current_line(self):
         self._refresh_extra_selections()
+        self._fold_margin.update()
         if self._glance is not None:
             self._glance.update()
 
     def _refresh_extra_selections(self):
-        extras = list(self._search_selections or [])
+        extras: list = []
         if not self.isReadOnly():
             sel = QTextEdit.ExtraSelection()
             try:
@@ -381,6 +462,10 @@ class FoldablePlainTextEdit(QPlainTextEdit):
             sel.cursor = self.textCursor()
             sel.cursor.clearSelection()
             extras.append(sel)
+        if self._diff_selections:
+            extras.extend(self._diff_selections)
+        if self._search_selections:
+            extras.extend(self._search_selections)
         self.setExtraSelections(extras)
 
     # ── fold apply ──────────────────────────────────────

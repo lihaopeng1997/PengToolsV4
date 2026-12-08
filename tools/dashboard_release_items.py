@@ -57,7 +57,12 @@ def effective_release_date(item) -> str:
 
 def effective_release_month(item) -> str:
     date = effective_release_date(item)
-    return date[:7] if date else ''
+    if date:
+        return date[:7]
+    if not isinstance(item, dict):
+        return ''
+    from tools.requirements import valid_year_month
+    return valid_year_month(item.get('online_month'))
 
 
 def release_month_for(item, *, fallback_current: bool = True, today=None) -> str:

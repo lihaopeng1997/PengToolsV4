@@ -23,6 +23,20 @@ def valid_iso_date(value: object) -> str:
     return text
 
 
+def valid_year_month(value: object) -> str:
+    """检验并规范化年月字符串为 YYYY-MM；无效返回空串。"""
+    if not value:
+        return ''
+    text = str(value).strip()
+    m = re.fullmatch(r'(20\d{2})[-/.](0?[1-9]|1[0-2])(?:[-/.]\d{1,2})?', text)
+    if m:
+        return f'{int(m.group(1)):04d}-{int(m.group(2)):02d}'
+    m = re.fullmatch(r'(20\d{2})年(0?[1-9]|1[0-2])月?', text)
+    if m:
+        return f'{int(m.group(1)):04d}-{int(m.group(2)):02d}'
+    return ''
+
+
 def update_release_date_month(current_date: str, target_month: str) -> str:
     """更新日期的年份和月份为 target_month (格式 'YYYY-MM')，保持日不变。
     如果目标月份的天数少于原日期的日 (例如 2026-01-31 拖到 2026-02)，
@@ -50,6 +64,71 @@ def update_release_date_month(current_date: str, target_month: str) -> str:
     _, max_days = calendar.monthrange(year, month)
     day = max(1, min(orig_day, max_days))
     return f"{year:04d}-{month:02d}-{day:02d}"
+
+
+def batch_update_release_schedule(
+    requirements,
+    requirement_ids,
+    *,
+    mode: str,
+    release_date: str = '',
+    online_month: str = '',
+    now: str | None = None,
+) -> tuple[list[dict], int]:
+    """批量修改多条需求的上线日期或上线月份，返回 (新列表, 实际变更条数)。
+
+    mode:
+      - 'date' : 统一设置 actual_release_date / actual_online_date 为有效 YYYY-MM-DD，
+                 online_month 同步为 YYYY-MM。
+      - 'month': 统一调整到目标 YYYY-MM；已有具体上线日的需求保持原“日”顺延
+                 (update_release_date_month)，无具体日期的仅设置 online_month。
+      - 'clear': 清空上线日期与上线月份，归入未分月。
+    """
+    ids = {str(rid or '') for rid in (requirement_ids or ()) if str(rid or '')}
+    updated_list = [dict(item) if isinstance(item, dict) else item for item in (requirements or ())]
+    if not ids:
+        return updated_list, 0
+
+    clean_mode = str(mode or '').strip().lower()
+    if clean_mode == 'date':
+        target_date = valid_iso_date(release_date)
+        if not target_date:
+            raise ValueError('上线日期格式不正确，应为 YYYY-MM-DD')
+        target_month = target_date[:7]
+    elif clean_mode == 'month':
+        target_month = valid_year_month(online_month)
+        if not target_month:
+            raise ValueError('上线月份格式不正确，应为 YYYY-MM')
+        target_date = ''
+    elif clean_mode == 'clear':
+        target_date = ''
+        target_month = ''
+    else:
+        raise ValueError(f'不支持的批量修改模式：{mode}')
+
+    stamp = str(now or datetime.datetime.now().isoformat(timespec='seconds'))
+    changed = 0
+    for item in updated_list:
+        if not isinstance(item, dict) or str(item.get('id') or '') not in ids:
+            continue
+        cur_date = valid_iso_date(item.get('actual_release_date')) or valid_iso_date(item.get('actual_online_date'))
+        cur_month = cur_date[:7] if cur_date else valid_year_month(item.get('online_month'))
+        if clean_mode == 'date':
+            new_date = target_date
+            new_month = target_month
+        elif clean_mode == 'month':
+            new_date = update_release_date_month(cur_date, target_month) if cur_date else ''
+            new_month = new_date[:7] if new_date else target_month
+        else:
+            new_date = ''
+            new_month = ''
+        if new_date != cur_date or new_month != cur_month:
+            item['actual_release_date'] = new_date
+            item['actual_online_date'] = new_date
+            item['online_month'] = new_month
+            item['updated_at'] = stamp
+            changed += 1
+    return updated_list, changed
 
 
 CATEGORIES = ('功能需求', '缺陷优化', '接口联动', '数据变更', '配置调整', '其他')
@@ -440,7 +519,7 @@ def normalize_requirement(requirement):
         )
     item['actual_release_date'] = actual_date
     item['actual_online_date'] = actual_date
-    item['online_month'] = actual_date[:7] if actual_date else ''
+    item['online_month'] = actual_date[:7] if actual_date else valid_year_month(item.get('online_month'))
     # 彻底永久移除 is_monthly_release 与计划上线日期，不得写入正式数据
     item.pop('is_monthly_release', None)
     item.pop('planned_release_date', None)
@@ -704,11 +783,11 @@ def apply_auto_inference(requirement, systems=None, only_empty=True):
             item['systems'] = list(inferred)
             sync_system_fields(item)
 
-    # online_month 严格由 actual_release_date 派生；推断不得自动生成 actual_release_date 或 planned_*
+    # 有实际上线日期时以日期派生月份；未定具体日期时保留用户选定或目录识别的 online_month（绝不伪造 actual_release_date / planned_*）
     actual_date = valid_iso_date(item.get('actual_release_date')) or valid_iso_date(item.get('actual_online_date'))
     item['actual_release_date'] = actual_date
     item['actual_online_date'] = actual_date
-    item['online_month'] = actual_date[:7] if actual_date else ''
+    item['online_month'] = actual_date[:7] if actual_date else valid_year_month(item.get('online_month'))
 
     flag_keys = (
         'has_sql',
@@ -917,7 +996,7 @@ def requirement_from_working_copy(copy_info, systems=None):
         'title': title,
         'record_kind': copy_info.get('record_kind', '需求'),
         'category': '缺陷优化' if copy_info.get('record_kind') == 'BUG' else classify_requirement(title),
-        'online_month': '',
+        'online_month': valid_year_month(copy_info.get('online_month')),
         'actual_release_date': '',
         'actual_online_date': '',
         'svn_url': copy_info.get('svn_url', ''),
@@ -955,7 +1034,12 @@ def merge_working_copies(requirements, copies):
                 'file_count': copy_info.get('file_count', existing.get('file_count', 0)),
                 'source_modified_at': copy_info.get('source_modified_at', existing.get('source_modified_at', '')),
             })
-            existing['online_month'] = (existing.get('actual_release_date') or existing.get('actual_online_date') or '')[:7]
+            actual = valid_iso_date(existing.get('actual_release_date')) or valid_iso_date(existing.get('actual_online_date'))
+            existing['online_month'] = (
+                actual[:7]
+                if actual else
+                (valid_year_month(existing.get('online_month')) or valid_year_month(copy_info.get('online_month')))
+            )
             existing['updated_at'] = datetime.datetime.now().isoformat(timespec='seconds')
             updated += 1
             continue
