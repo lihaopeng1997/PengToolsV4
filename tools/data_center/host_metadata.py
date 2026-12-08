@@ -177,7 +177,7 @@ FROM (
     SELECT owner, object_name, object_type, subobject_name
     FROM all_objects
     WHERE owner = :1
-      AND object_name LIKE :2 ESCAPE '\\'
+      AND UPPER(object_name) LIKE :2 ESCAPE '\\'
       AND object_type IN (:3, :4)
       AND subobject_name IS NULL
     ORDER BY object_name, object_type
@@ -197,7 +197,7 @@ FROM (
       ON tc.owner = o.owner
      AND tc.table_name = o.object_name
     WHERE o.owner = :1
-      AND o.object_name LIKE :2 ESCAPE '\\'
+      AND UPPER(o.object_name || ' ' || NVL(SUBSTR(tc.comments, 1, 512), '')) LIKE :2 ESCAPE '\\'
       AND o.object_type IN (:3, :4)
       AND o.subobject_name IS NULL
     ORDER BY o.object_name, o.object_type
@@ -283,7 +283,7 @@ CATALOG_TEMPLATES: Mapping[str, CatalogTemplate] = MappingProxyType({
         """SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, TABLE_COMMENT
 FROM information_schema.TABLES
 WHERE TABLE_SCHEMA = %s
-  AND TABLE_NAME LIKE %s ESCAPE '\\'
+  AND LOWER(CONCAT(TABLE_NAME, ' ', IFNULL(LEFT(TABLE_COMMENT, 512), ''))) LIKE LOWER(%s) ESCAPE '\\'
   AND TABLE_TYPE IN (%s, %s)
 ORDER BY TABLE_NAME, TABLE_TYPE
 LIMIT %s OFFSET %s""",
@@ -303,7 +303,7 @@ LIMIT %s OFFSET %s""",
         """SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, TABLE_COMMENT
 FROM information_schema.TABLES
 WHERE TABLE_SCHEMA = %s
-  AND TABLE_NAME LIKE %s ESCAPE '\\'
+  AND LOWER(CONCAT(TABLE_NAME, ' ', IFNULL(LEFT(TABLE_COMMENT, 512), ''))) LIKE LOWER(%s) ESCAPE '\\'
   AND TABLE_TYPE IN (%s, %s)
 ORDER BY TABLE_NAME, TABLE_TYPE
 LIMIT %s OFFSET %s""",
@@ -589,12 +589,28 @@ def _safe_code(value: Any, *, ok: bool) -> str:
 
 
 def _failure(code: str, message: str, *, scope: Mapping[str, Any] | None = None, query_id: str | None = None) -> ToolResult:
+    safe_code = _safe_code(code, ok=False)
+    stage_map = {
+        "ARGUMENT_INVALID": "arguments",
+        "STALE_CURSOR": "arguments",
+        "SCOPE_DENIED": "sql_policy",
+        "METADATA_SCOPE_UNAVAILABLE": "connection",
+        "CONNECT_FAILED": "connection",
+        "PROFILE_UNAVAILABLE": "connection",
+        "PROFILE_MISMATCH": "connection",
+        "READONLY_INIT_FAILED": "connection",
+        "SESSION_NOT_FOUND": "connection",
+        "QUERY_FAILED": "driver",
+        "TIMEOUT": "driver",
+    }
+    limits = {"failure_stage": stage_map[safe_code]} if safe_code in stage_map else {}
     return ToolResult(
         ok=False,
-        code=_safe_code(code, ok=False),
+        code=safe_code,
         data={"message": str(message)},
         query_id=_safe_identifier(query_id),
         scope=dict(scope or {}),
+        limits=limits,
     )
 
 
@@ -703,6 +719,14 @@ def _rows(value: Any) -> list[Any]:
     return list(raw)[: MAX_METADATA_ROWS + 1]
 
 
+def _is_row_sequence(value: Any) -> bool:
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        return False
+    if isinstance(value, Sequence):
+        return True
+    return callable(getattr(value, "__getitem__", None)) and callable(getattr(value, "__len__", None))
+
+
 def _row_value(row: Any, index: int, name: str, default: Any = None) -> Any:
     if isinstance(row, Mapping):
         if name in row:
@@ -712,13 +736,37 @@ def _row_value(row: Any, index: int, name: str, default: Any = None) -> Any:
             if str(key).casefold() == folded:
                 return value
         return default
-    if isinstance(row, Sequence) and not isinstance(row, (str, bytes, bytearray)):
+    if _is_row_sequence(row):
         return row[index] if 0 <= index < len(row) else default
     return default
 
 
 def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+_RELATIONAL_KIND_ALIASES: Mapping[str, tuple[str, ...]] = MappingProxyType({
+    "table": ("table",),
+    "tables": ("table",),
+    "base table": ("table",),
+    "base_table": ("table",),
+    "base-table": ("table",),
+    "表": ("table",),
+    "数据表": ("table",),
+    "view": ("view",),
+    "views": ("view",),
+    "materialized view": ("view",),
+    "materialized_view": ("view",),
+    "mview": ("view",),
+    "视图": ("view",),
+    "物化视图": ("view",),
+    "all": ("table", "view"),
+    "*": ("table", "view"),
+    "any": ("table", "view"),
+    "object": ("table", "view"),
+    "objects": ("table", "view"),
+    "全部": ("table", "view"),
+})
 
 
 def _normal_kinds(provider: str, value: Any) -> tuple[str, ...]:
@@ -735,14 +783,25 @@ def _normal_kinds(provider: str, value: Any) -> tuple[str, ...]:
     normalized: list[str] = []
     for raw in value:
         text = str(raw or "").strip().casefold()
+        if not text:
+            continue
         if provider in _RELATIONAL_PROVIDERS:
-            if text not in _RELATIONAL_KINDS:
-                raise MetadataHostError("ARGUMENT_INVALID", "object kind is not supported")
-        elif text not in {"key", "redis_key", "collection", "mongo_collection"}:
+            mapped = _RELATIONAL_KIND_ALIASES.get(text)
+            if mapped is None:
+                raise MetadataHostError(
+                    "ARGUMENT_INVALID",
+                    "object kind is not supported (supported: table, view)",
+                )
+            for canonical in mapped:
+                if canonical not in normalized:
+                    normalized.append(canonical)
+        elif text in {"key", "redis_key", "collection", "mongo_collection"}:
+            if text not in normalized:
+                normalized.append(text)
+        else:
             raise MetadataHostError("ARGUMENT_INVALID", "object kind is not supported")
-        canonical = "table" if text == "base table" else text
-        if canonical not in normalized:
-            normalized.append(canonical)
+    if not normalized and provider in _RELATIONAL_PROVIDERS:
+        return tuple(sorted(_RELATIONAL_KINDS))
     return tuple(normalized)
 
 
@@ -1407,6 +1466,8 @@ class MetadataHost:
                 visible = rows[:room]
                 for row in visible:
                     name = _safe_text(_row_value(row, 1, "object_name", _row_value(row, 1, "TABLE_NAME")))
+                    if not name:
+                        continue
                     raw_type = _safe_text(_row_value(row, 2, "object_type", _row_value(row, 2, "TABLE_TYPE"))).upper()
                     kind = "view" if raw_type in {"VIEW"} else "table"
                     if kind not in kinds:
@@ -1417,6 +1478,7 @@ class MetadataHost:
                     item: dict[str, Any] = {
                         "object_id": object_id,
                         "name": name,
+                        "qualified_name": f"{schema}.{name}" if schema else name,
                         "kind": kind,
                         "schema": schema,
                         "inferred": False,
@@ -1637,6 +1699,7 @@ class MetadataHost:
             payload_data: dict[str, Any] = {
                 "object_id": self._find_object_token(ref),
                 "name": ref.name,
+                "qualified_name": f"{ref.schema}.{ref.name}" if ref.schema else ref.name,
                 "kind": ref.kind,
                 "schema": ref.schema,
                 "fields": fields_out,

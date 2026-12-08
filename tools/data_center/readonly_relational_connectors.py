@@ -399,7 +399,23 @@ def _translate_numeric_binds(sql: Any, params: Any) -> tuple[Any, Any]:
         return sql, params
     pattern = re.compile(r"('(?:''|[^'])*'|\"[^\"]*\")|:([1-9]\d*)\b")
     if isinstance(params, (list, tuple)):
-        return pattern.sub(lambda match: match.group(1) if match.group(1) else "?", sql_text), tuple(params)
+        seq_values: list[Any] = []
+        fallback_idx = 0
+
+        def replace_seq(match: re.Match[str]) -> str:
+            nonlocal fallback_idx
+            if match.group(1):
+                return match.group(1)
+            pos = int(match.group(2)) - 1
+            if 0 <= pos < len(params):
+                seq_values.append(params[pos])
+            elif fallback_idx < len(params):
+                seq_values.append(params[fallback_idx])
+            fallback_idx += 1
+            return "?"
+
+        translated = pattern.sub(replace_seq, sql_text)
+        return translated, tuple(seq_values) if seq_values else tuple(params)
     if isinstance(params, dict):
         values: list[Any] = []
 

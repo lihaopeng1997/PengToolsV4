@@ -1653,8 +1653,9 @@ class DataCenterAgentPanel(QWidget):
                     return f"返回 {len(preview['rows'])} 行" if zh else f"{len(preview['rows'])} rows"
                 if isinstance(preview.get("objects"), list):
                     return f"命中 {len(preview['objects'])} 个对象" if zh else f"{len(preview['objects'])} objects"
-                if isinstance(preview.get("columns"), list):
-                    return f"{len(preview['columns'])} 个字段" if zh else f"{len(preview['columns'])} columns"
+                field_list = preview.get("columns") if isinstance(preview.get("columns"), list) else preview.get("fields")
+                if isinstance(field_list, list):
+                    return f"{len(field_list)} 个字段" if zh else f"{len(field_list)} columns"
             return "成功" if zh else "ok"
         reason = ""
         if isinstance(preview, Mapping):

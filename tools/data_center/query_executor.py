@@ -862,7 +862,13 @@ def _rows(value: Any, columns: Sequence[Mapping[str, Any]]) -> tuple[tuple[Any, 
     for row in value:
         if isinstance(row, Mapping):
             rows.append(tuple(row.get(name) for name in names))
-        elif isinstance(row, Sequence) and not isinstance(row, (str, bytes, bytearray)):
+        elif (
+            not isinstance(row, (str, bytes, bytearray))
+            and (
+                isinstance(row, Sequence)
+                or (callable(getattr(row, "__getitem__", None)) and callable(getattr(row, "__len__", None)))
+            )
+        ):
             rows.append(tuple(row))
         else:
             rows.append((row,))

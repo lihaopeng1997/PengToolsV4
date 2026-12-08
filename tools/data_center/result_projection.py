@@ -483,7 +483,13 @@ def _tabular_data(data: Any) -> tuple[list[dict[str, Any]], list[tuple[Any, ...]
     for row in rows_list[:MAX_FETCH_ROWS]:
         if isinstance(row, Mapping):
             normalized_rows.append(tuple(row.get(name, _MISSING) for name in names))
-        elif isinstance(row, Sequence) and not isinstance(row, (str, bytes, bytearray)):
+        elif (
+            not isinstance(row, (str, bytes, bytearray))
+            and (
+                isinstance(row, Sequence)
+                or (callable(getattr(row, "__getitem__", None)) and callable(getattr(row, "__len__", None)))
+            )
+        ):
             values = list(row)
             if len(values) > len(names):
                 for index in range(len(names), min(len(values), DEFAULT_MAX_COLUMNS)):

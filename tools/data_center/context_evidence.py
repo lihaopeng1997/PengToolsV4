@@ -846,12 +846,12 @@ def _extract_schema_memory_digest(
             data = payload.get("data")
             if not isinstance(data, Mapping):
                 continue
-            obj_name = str(
-                data.get("qualified_name")
-                or data.get("object_id")
-                or data.get("name")
-                or ""
-            ).strip()
+            schema_part = str(data.get("schema") or "").strip()
+            name_part = str(data.get("name") or "").strip()
+            qualified = str(data.get("qualified_name") or "").strip()
+            if not qualified and name_part:
+                qualified = f"{schema_part}.{name_part}" if schema_part else name_part
+            obj_name = qualified or str(data.get("object_id") or "").strip()
             if not obj_name:
                 continue
             raw_fields = data.get("columns") or data.get("fields") or ()

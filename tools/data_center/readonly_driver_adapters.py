@@ -828,6 +828,23 @@ class DBAPIReadOnlyAdapter:
                     raise ReadOnlyTimeout(code="TIMEOUT")
         bounded = rows[:limit]
         truncated = len(rows) > limit
+        # pyodbc.Row 等 C 扩展行对象虽支持索引与 len()，但不是 collections.abc.Sequence，
+        # 统一在驱动边界转为原生 tuple，既与游标缓冲解耦，也防止下游 isinstance(row, Sequence) 误判。
+        normalized_rows: list[Any] = []
+        for row in bounded:
+            if isinstance(row, Mapping):
+                normalized_rows.append(row)
+            elif isinstance(row, Sequence) and not isinstance(row, (str, bytes, bytearray)):
+                normalized_rows.append(tuple(row))
+            elif (
+                not isinstance(row, (str, bytes, bytearray))
+                and callable(getattr(row, "__getitem__", None))
+                and callable(getattr(row, "__len__", None))
+            ):
+                normalized_rows.append(tuple(row))
+            else:
+                normalized_rows.append(row)
+        bounded = normalized_rows
         if "oracledb" in sys.modules:
             def _cancel_or_expired() -> bool:
                 return _is_cancelled(token) or (deadline is not None and _remaining(deadline) == 0)

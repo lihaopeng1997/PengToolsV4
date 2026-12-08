@@ -205,6 +205,37 @@ def parse_sql_plan(sql: str, dialect: str) -> ParsedSqlPlan:
     return plan
 
 
+_ORACLE_SYSTEM_CATALOG_TABLES = frozenset({
+    "all_tables", "user_tables", "dba_tables",
+    "all_objects", "user_objects", "dba_objects",
+    "all_tab_columns", "user_tab_columns", "dba_tab_columns",
+    "all_tab_comments", "user_tab_comments", "dba_tab_comments",
+    "all_col_comments", "user_col_comments", "dba_col_comments",
+    "all_views", "user_views", "dba_views",
+    "all_constraints", "user_constraints", "dba_constraints",
+    "all_cons_columns", "user_cons_columns", "dba_cons_columns",
+    "all_indexes", "user_indexes", "dba_indexes",
+    "all_ind_columns", "user_ind_columns", "dba_ind_columns",
+    "all_synonyms", "user_synonyms", "dba_synonyms",
+    "all_sequences", "user_sequences", "dba_sequences",
+    "all_source", "user_source", "dba_source",
+    "tab", "cat", "dict", "dictionary",
+})
+
+
+def is_system_catalog_table(name: str, schema: str = "", provider: str = "") -> bool:
+    """Detect Oracle/MySQL system dictionary tables that belong to metadata tools."""
+    t = str(name or "").strip().strip('"`[]').casefold()
+    s = str(schema or "").strip().strip('"`[]').casefold()
+    prov = str(provider or "").strip().casefold()
+    if s in {"information_schema", "performance_schema", "sys", "oceanbase"}:
+        return True
+    if prov in {"oracle", "oceanbase_oracle", "dameng"}:
+        if t in _ORACLE_SYSTEM_CATALOG_TABLES or t.startswith(("v$", "gv$", "dba_", "cdb_")):
+            return True
+    return False
+
+
 def qualify_bare_tables(
     sql: str,
     *,
@@ -214,9 +245,9 @@ def qualify_bare_tables(
 ) -> str:
     """Safely qualify bare physical tables when bound to a single target schema.
 
-    Skips CTE aliases, already-qualified tables, and Oracle's built-in ``DUAL``.
-    Returns the original SQL unchanged when no bare physical tables exist or if
-    parsing fails.
+    Skips CTE aliases, already-qualified tables, system catalog views, and
+    Oracle's built-in ``DUAL``.  Returns the original SQL unchanged when no
+    bare physical tables exist or if parsing fails.
     """
     schema_clean = str(default_schema or "").strip().strip('"`[]')
     if not schema_clean:
@@ -228,6 +259,7 @@ def qualify_bare_tables(
     needs_rewrite = any(
         not ref.schema
         and not (ref.name.casefold() == "dual" and prov in {"oracle", "oceanbase_oracle", "dameng"})
+        and not is_system_catalog_table(ref.name, "", prov)
         for ref in plan.physical_tables
     )
     if not needs_rewrite:
@@ -250,6 +282,8 @@ def qualify_bare_tables(
                 continue
             if tname.casefold() == "dual" and prov in {"oracle", "oceanbase_oracle", "dameng"}:
                 continue
+            if is_system_catalog_table(tname, "", prov):
+                continue
             source.set("db", exp.to_identifier(schema_clean))
             changed = True
     if not changed:
@@ -269,6 +303,7 @@ __all__ = [
     "ParsedSqlPlan",
     "TableReference",
     "clear_sql_plan_cache",
+    "is_system_catalog_table",
     "parse_sql_plan",
     "qualify_bare_tables",
 ]

@@ -43,7 +43,7 @@ from .host_model_adapter import AgentModelHostAdapter
 from .host_nosql import HostNoSQLRouter
 from .policy import MONGO_READ_OPERATIONS, REDIS_READ_OPERATIONS, DataCenterPolicy
 from .nosql_codec import encode_bounded, is_sensitive_name, utf8_size
-from .parsed_sql import parse_sql_plan, qualify_bare_tables
+from .parsed_sql import is_system_catalog_table, parse_sql_plan, qualify_bare_tables
 from .query_executor import QueryExecutor
 from .readonly_driver_adapters import canonical_provider
 from .result_projection import (
@@ -76,6 +76,7 @@ _IDENTITY_KEYS = {
     "query_id",
     "evidence_id",
     "name",
+    "qualified_name",
     "kind",
     "schema",
     "database",
@@ -247,6 +248,11 @@ def _policy_failure_message(decision: Any) -> str:
     """Short host-authored reason. Never includes SQL text or driver errors."""
 
     evidence = tuple(getattr(decision, "evidence", ()) or ())
+    if "scope_catalog_table_denied" in evidence:
+        return (
+            "query_readonly 不允许直接查询系统字典表（如 ALL_TABLES / USER_TABLES / DBA_TABLES）；"
+            "请改用 search_objects(keyword=...) 按表名或表注释查表，再用 describe_object 查列结构。"
+        )
     if "scope_default_schema_unbound" in evidence:
         return "表名没有写 schema。请写成已授权的 schema.表名。连通测试可以用 SELECT 1 FROM DUAL，或直接 SELECT 1。"
     safe_diag = SafeDbDiagnosticExtractor.from_sql_policy_evidence(evidence)
@@ -339,6 +345,16 @@ class TargetSQLPolicy:
             catalog_name = _scope_name(ref.catalog)
             if "@" in str(ref.name or ""):
                 return self._denied(decision, "scope_database_link_denied")
+            if is_system_catalog_table(table_name, schema_name, self.provider):
+                return SQLDecision(
+                    False,
+                    "POLICY_DENIED",
+                    "不允许直接查询系统字典表",
+                    dialect=decision.dialect,
+                    sql=decision.sql,
+                    tables=decision.tables,
+                    evidence=tuple(decision.evidence) + ("scope_catalog_table_denied",),
+                )
             if not schema_name:
                 # DUAL is Oracle's built-in one-row table, not a user object.
                 if table_name == "dual" and self.provider in {"oracle", "oceanbase_oracle", "dameng"}:
@@ -615,6 +631,7 @@ class ScopedResultProjector:
         allowed = {
             "policy_version", "projection", "result_bytes", "cumulative_bytes", "bytes_used",
             "row_limit", "row_count", "limit", "offset", "object_count", "field_count", "truncated",
+            "failure_stage",
         }
         output: dict[str, Any] = {}
         for raw_key, raw_value in value.items():
@@ -1323,7 +1340,8 @@ def build_data_center_system_prompt(
             "这条连接是关系库（OceanBase / Oracle / MySQL）。回答行数、字段或真实数据时必须调用只读工具，"
             "不能空回复或编造结果。\n"
             "【高效查表】若已知表名（用户提到、@引用或上下文已列出），可直接调用 describe_object(object_id='表名') 查列，"
-            "无需反复 search_objects。不确定表名时再调用 search_objects(keyword='关键词')。\n"
+            "无需反复 search_objects。不确定表名时再调用 search_objects(keyword='关键词')（同时支持按英文表名和中文表注释检索，kinds 仅支持 table/view，通常可省略）。\n"
+            "【表名与 object_id 区分】search_objects 返回的 object_id 仅用于传给 describe_object；写 SELECT SQL 时必须使用返回的 qualified_name（schema.name），严禁把 object_id 当表名，也不要直接查 ALL_TABLES/USER_TABLES/DBA_TABLES 等系统字典表。\n"
             "【执行只读查询】抽样或统计时直接调用 query_readonly(sql='一条纯SELECT，不加Markdown代码块')；"
             "OceanBase Oracle / Oracle 模式用 WHERE ROWNUM <= 100 抽样，当天可用 TRUNC(日期列) = TRUNC(SYSDATE)。\n"
             "查表行数用单列 COUNT(*)，以结果单元格的值回答（包括 0），结果集返回一行不代表表只有一行。\n"
