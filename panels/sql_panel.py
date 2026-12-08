@@ -1806,7 +1806,22 @@ class SqlToolPanel(QWidget):
                 )
             rule_ref = generate_reverse_sql(prompt).strip()
             if rule_ref:
-                ctx_parts.append(f'本地规则初稿（仅供参考，请修正和优化）：\n{rule_ref[:3000]}')
+                blocks = [b.strip() for b in rule_ref.split('\n\n') if b.strip()]
+                clipped_blocks: list[str] = []
+                total_len = 0
+                for blk in blocks:
+                    add_len = len(blk) + (2 if clipped_blocks else 0)
+                    if clipped_blocks and total_len + add_len > 3000:
+                        break
+                    clipped_blocks.append(blk)
+                    total_len += add_len
+                clipped_ref = '\n\n'.join(clipped_blocks)
+                if len(clipped_blocks) < len(blocks):
+                    clipped_ref += (
+                        f'\n\n-- （以上仅展示前 {len(clipped_blocks)}/{len(blocks)} 段本地规则初稿作为格式参考，'
+                        '请针对上方全部升级 SQL 输出完整回滚语句，不要省略）'
+                    )
+                ctx_parts.append(f'本地规则初稿（仅供参考，请修正和优化）：\n{clipped_ref}')
             context = '\n\n'.join(ctx_parts)
         for name in ('draft_btn', 'optimize_btn', 'ai_rollback_btn'):
             btn = getattr(self, name, None)

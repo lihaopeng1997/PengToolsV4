@@ -75,6 +75,9 @@ DDL_VERBS = frozenset({
 DML_VERBS = frozenset({
     'insert', 'update', 'delete', 'merge', 'replace', 'call', 'begin', 'declare',
 })
+TCL_VERBS = frozenset({
+    'commit', 'rollback', 'savepoint',
+})
 
 
 def redact_error(message: str) -> str:
@@ -254,6 +257,9 @@ def classify_statement(sql: str, dialect: str = 'oracle') -> dict:
         return result
     if verb in DDL_VERBS:
         result.update(category='ddl', needs_confirm=True, label=f'DDL {verb.upper()}')
+        return result
+    if verb in TCL_VERBS:
+        result.update(category='tcl', needs_confirm=True, label=f'TCL {verb.upper()}')
         return result
     result.update(category='unknown', needs_confirm=True, label=verb.upper() or '未知')
     return result
