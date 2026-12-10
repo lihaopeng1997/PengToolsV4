@@ -14,17 +14,25 @@
 
 from __future__ import annotations
 
+import ctypes
+import json
 import os
 import re
+import subprocess
 import sys
+import threading
 
-from PyQt6.QtCore import QDir, QEvent, QLibraryInfo, QObject, QStandardPaths, Qt, QTranslator, QUrl
-from PyQt6.QtGui import QKeySequence, QShortcut
+from PyQt6.QtCore import (
+    QAbstractProxyModel, QDir, QEvent, QEventLoop, QFileInfo, QLibraryInfo,
+    QObject, QStandardPaths, QTimer, Qt, QTranslator, QUrl,
+)
+from PyQt6.QtGui import QFileSystemModel, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
     QDialogButtonBox,
     QFileDialog,
+    QFileIconProvider,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
@@ -39,8 +47,10 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from ui import _win_native_dialog  # noqa: F401  (ensures PyInstaller bundles the helper)
 from ui.design_system import apply_button
 from ui.dialog_buttons import clamp_dialog_geometry
+from ui.file_icons import file_type_icon, file_type_label
 
 # 兜底中文翻译表：即使打包环境未携带 qtbase_zh_CN.qm，也保证对话框零英文
 _ZH_EXACT: dict[tuple[str, str], str] = {
@@ -358,14 +368,75 @@ def _normalize_typed_path(raw: str) -> str:
     return os.path.normpath(text)
 
 
+class _FastSafeFileIconProvider(QFileIconProvider):
+    """Zero-COM icon & type provider: replaces slow Shell/MIME lookups in QFileSystemModel."""
+
+    def __init__(self, *, zh: bool = True):
+        super().__init__()
+        self._zh = zh
+        try:
+            self.setOptions(QFileIconProvider.Option.DontUseCustomDirectoryIcons)
+        except Exception:
+            pass
+
+    def icon(self, arg):  # noqa: N802
+        if isinstance(arg, QFileInfo):
+            if arg.isRoot():
+                return super().icon(QFileIconProvider.IconType.Drive)
+            return file_type_icon(arg.fileName(), is_dir=arg.isDir())
+        if arg == QFileIconProvider.IconType.Folder:
+            return file_type_icon('', is_dir=True)
+        if arg == QFileIconProvider.IconType.File:
+            return file_type_icon('', is_dir=False)
+        return super().icon(arg)
+
+    def type(self, info: QFileInfo) -> str:  # noqa: N802
+        if info.isRoot():
+            return '本地磁盘' if self._zh else 'Local Disk'
+        return file_type_label(info.fileName(), is_dir=info.isDir(), zh=self._zh)
+
+
+def _find_fs_model(dlg: QFileDialog) -> QFileSystemModel | None:
+    tree = dlg.findChild(QTreeView, 'treeView')
+    if tree is None:
+        return None
+    model = tree.model()
+    while isinstance(model, QAbstractProxyModel):
+        model = model.sourceModel()
+    return model if isinstance(model, QFileSystemModel) else None
+
+
+def _force_refresh_dialog(dlg: QFileDialog) -> None:
+    """Force QFileSystemModel to re-read the current directory from disk."""
+    cur_dir = dlg.directory().absolutePath()
+    fs_model = _find_fs_model(dlg)
+    if fs_model is not None:
+        try:
+            fs_model.setRootPath('')
+            if cur_dir:
+                fs_model.setRootPath(cur_dir)
+        except Exception:
+            pass
+    # Toggling filter & re-entering directory nudges QFileDialog's proxy & view immediately
+    try:
+        flt = dlg.filter()
+        dlg.setFilter(flt | QDir.Filter.NoDotAndDotDot)
+        dlg.setFilter(flt)
+    except Exception:
+        pass
+    if cur_dir and os.path.isdir(cur_dir):
+        dlg.setDirectory(cur_dir)
+
+
 class _AddressBarController(QObject):
-    """为非原生 QFileDialog 提供可编辑的 Windows 资源管理器风格路径地址栏。"""
+    """为非原生 QFileDialog 提供可编辑的 Windows 资源管理器风格路径地址栏与强制刷新。"""
 
     def __init__(
         self,
         dlg: QFileDialog,
         path_edit: QLineEdit,
         go_btn: QPushButton,
+        refresh_btn: QPushButton,
         *,
         zh: bool,
         dir_only: bool,
@@ -374,18 +445,27 @@ class _AddressBarController(QObject):
         self._dlg = dlg
         self._edit = path_edit
         self._go_btn = go_btn
+        self._refresh_btn = refresh_btn
         self._zh = zh
         self._dir_only = dir_only
         self._edit.installEventFilter(self)
         self._edit.textEdited.connect(self._clear_error)
         self._edit.editingFinished.connect(self._auto_navigate_if_valid)
         self._go_btn.clicked.connect(self.navigate)
+        self._refresh_btn.clicked.connect(self.refresh)
         self._dlg.directoryEntered.connect(self._sync_from_dir)
         self._sync_from_dir(self._dlg.directory().absolutePath())
 
         for seq in ('Ctrl+L', 'Alt+D'):
             sc = QShortcut(QKeySequence(seq), dlg)
             sc.activated.connect(self._focus_address)
+        sc_refresh = QShortcut(QKeySequence('F5'), dlg)
+        sc_refresh.activated.connect(self.refresh)
+
+    def refresh(self) -> None:
+        self._clear_error()
+        _force_refresh_dialog(self._dlg)
+        self._sync_from_dir(self._dlg.directory().absolutePath())
 
     def _focus_address(self) -> None:
         self._edit.setFocus()
@@ -511,13 +591,23 @@ def _install_editable_address_bar(dlg: QFileDialog, *, zh: bool, dir_only: bool)
     apply_button(go_btn, 'secondary', compact=True)
     go_btn.setAutoDefault(False)
     go_btn.setDefault(False)
-    go_btn.setFixedHeight(30)
-    go_btn.setMinimumWidth(52)
+    go_btn.setFixedHeight(28)
+    go_btn.setMinimumWidth(48)
+
+    refresh_btn = QPushButton('刷新' if zh else 'Refresh', dlg)
+    refresh_btn.setObjectName('fileDialogRefreshBtn')
+    apply_button(refresh_btn, 'secondary', compact=True)
+    refresh_btn.setAutoDefault(False)
+    refresh_btn.setDefault(False)
+    refresh_btn.setFixedHeight(28)
+    refresh_btn.setMinimumWidth(48)
+    refresh_btn.setToolTip('重新扫描当前目录 (F5)' if zh else 'Rescan current directory (F5)')
 
     hbox.insertWidget(0, path_edit, 1)
     hbox.insertWidget(1, go_btn, 0)
+    hbox.insertWidget(2, refresh_btn, 0)
     dlg._pengtools_address_ctrl = _AddressBarController(
-        dlg, path_edit, go_btn, zh=zh, dir_only=dir_only,
+        dlg, path_edit, go_btn, refresh_btn, zh=zh, dir_only=dir_only,
     )
 
 
@@ -533,6 +623,16 @@ def _apply_windows_explorer_polish(
     dlg.setOption(QFileDialog.Option.DontUseCustomDirectoryIcons, True)
     if dir_only:
         dlg.setOption(QFileDialog.Option.ShowDirsOnly, True)
+    if not hasattr(dlg, '_pengtools_icon_provider'):
+        icon_provider = _FastSafeFileIconProvider(zh=zh)
+        dlg._pengtools_icon_provider = icon_provider
+        dlg.setIconProvider(icon_provider)
+    fs_model = _find_fs_model(dlg)
+    if fs_model is not None:
+        try:
+            fs_model.setOption(QFileSystemModel.Option.DontResolveSymlinks, True)
+        except Exception:
+            pass
     dlg.setViewMode(QFileDialog.ViewMode.Detail)
     clamp_dialog_geometry(dlg, 860, 560, min_width=700, min_height=460)
 
@@ -631,13 +731,13 @@ def _apply_windows_explorer_polish(
             color: #262438;
             border: 1px solid #DCD6EC;
             border-radius: 7px;
-            padding: 3px 10px;
-            min-height: 22px;
-            max-height: 22px;
+            padding: 0px 8px;
+            min-height: 28px;
+            max-height: 28px;
         }
         QFileDialog#pengtools-file-dialog QLineEdit#fileDialogPathEdit:focus {
             border: 2px solid #6C58D9;
-            padding: 2px 9px;
+            padding: 0px 7px;
         }
         QFileDialog#pengtools-file-dialog QLineEdit#fileDialogPathEdit[pathError="true"] {
             border: 1.5px solid #DC2626;
@@ -701,22 +801,169 @@ def _new_safe_file_dialog(
     caption: str,
     start_dir: str,
     localized_filter: str = '',
+    *,
+    zh: bool = True,
 ) -> QFileDialog:
     """Create a QFileDialog with non-native and safe-icon flags set BEFORE directory init.
 
-    Setting DontUseNativeDialog + DontUseCustomDirectoryIcons immediately prevents
-    Windows COM IFileDialog / Shell extension probing inside Chromium/QtWebEngine
-    processes.
+    Setting DontUseNativeDialog + DontUseCustomDirectoryIcons + zero-COM icon provider
+    immediately prevents Windows COM IFileDialog / Shell extension / MIME probing inside
+    Chromium/QtWebEngine processes.
     """
     dlg = QFileDialog(parent)
     dlg.setOption(QFileDialog.Option.DontUseNativeDialog, True)
     dlg.setOption(QFileDialog.Option.DontUseCustomDirectoryIcons, True)
+    icon_provider = _FastSafeFileIconProvider(zh=zh)
+    dlg._pengtools_icon_provider = icon_provider
+    dlg.setIconProvider(icon_provider)
+    fs_model = _find_fs_model(dlg)
+    if fs_model is not None:
+        try:
+            fs_model.setOption(QFileSystemModel.Option.DontResolveSymlinks, True)
+        except Exception:
+            pass
     dlg.setWindowTitle(caption)
     if localized_filter:
         dlg.setNameFilter(localized_filter)
     if start_dir and os.path.isdir(start_dir):
         dlg.setDirectory(start_dir)
     return dlg
+
+
+def _should_use_native_win_subprocess() -> bool:
+    """Use isolated Win32 IFileDialog helper on Windows desktop; keep Qt dialog in offscreen tests."""
+    if sys.platform != 'win32':
+        return False
+    if os.environ.get('PENGTOOLS_DISABLE_NATIVE_DIALOG') == '1':
+        return False
+    if os.environ.get('QT_QPA_PLATFORM', '').strip().lower() == 'offscreen':
+        return False
+    return True
+
+
+def _native_helper_command() -> tuple[list[str], str | None]:
+    if getattr(sys, 'frozen', False):
+        return [sys.executable, '--win-file-dialog'], None
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return [sys.executable, '-m', 'ui._win_native_dialog'], project_root
+
+
+def _resolve_owner_hwnd(parent: QWidget | None) -> int:
+    try:
+        win = parent.window() if parent is not None else QApplication.activeWindow()
+        if win is not None and win.isVisible():
+            return int(win.winId())
+    except Exception:
+        pass
+    return 0
+
+
+def _run_win_native_dialog(
+    parent: QWidget | None,
+    *,
+    mode: str,
+    title: str,
+    start_dir: str,
+    preselect: str = '',
+    file_filter: str = '',
+    confirm_overwrite: bool = True,
+) -> dict | None:
+    """Launch pure-Win32 native Explorer dialog in a clean child process without blocking Qt painting.
+
+    Returns parsed response dict on success, or None if the helper could not run
+    (caller then falls back transparently to non-native QFileDialog).
+    """
+    if not _should_use_native_win_subprocess():
+        return None
+
+    cmd, helper_cwd = _native_helper_command()
+    owner_hwnd = _resolve_owner_hwnd(parent)
+    payload = json.dumps(
+        {
+            'mode': mode,
+            'title': title,
+            'start_dir': start_dir,
+            'preselect': preselect,
+            'file_filter': file_filter,
+            'confirm_overwrite': bool(confirm_overwrite),
+            'owner_hwnd': owner_hwnd,
+        },
+        ensure_ascii=False,
+    ).encode('utf-8')
+
+    creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=helper_cwd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=creationflags,
+        )
+    except Exception:
+        return None
+
+    try:
+        ctypes.windll.user32.AllowSetForegroundWindow(int(proc.pid))
+    except Exception:
+        pass
+
+    holder: dict[str, object] = {'done': False, 'stdout': b'', 'error': None}
+
+    def _communicate() -> None:
+        try:
+            out, _err = proc.communicate(payload)
+            holder['stdout'] = out or b''
+        except Exception as exc:
+            holder['error'] = exc
+        finally:
+            holder['done'] = True
+
+    waiter = threading.Thread(target=_communicate, name='win-file-dialog-waiter', daemon=True)
+    waiter.start()
+
+    loop = QEventLoop()
+    poller = QTimer()
+    poller.setInterval(20)
+
+    def _poll() -> None:
+        if holder['done']:
+            poller.stop()
+            loop.quit()
+
+    poller.timeout.connect(_poll)
+    poller.start()
+    try:
+        loop.exec()
+    finally:
+        poller.stop()
+        # Defensive re-enable in case the child exited abnormally while owner_hwnd was disabled
+        if owner_hwnd:
+            try:
+                ctypes.windll.user32.EnableWindow(ctypes.c_void_p(owner_hwnd), True)
+            except Exception:
+                pass
+        try:
+            win = parent.window() if parent is not None else QApplication.activeWindow()
+            if win is not None and win.isVisible():
+                win.raise_()
+                win.activateWindow()
+        except Exception:
+            pass
+
+    if holder['error'] is not None or proc.returncode not in (0, None):
+        return None
+    raw_out = holder['stdout']
+    if not isinstance(raw_out, (bytes, bytearray)) or not raw_out.strip():
+        return None
+    try:
+        result = json.loads(raw_out.decode('utf-8'))
+    except Exception:
+        return None
+    if not isinstance(result, dict) or not result.get('ok'):
+        return None
+    return result
 
 
 def get_existing_directory(
@@ -726,12 +973,20 @@ def get_existing_directory(
     *,
     language: str = 'zh',
 ) -> str:
-    """选择已有文件夹（Windows 资源管理器布局 + 全中文 + 规避 COM 死锁）。"""
+    """选择已有文件夹（优先独立进程 Windows 原生资源管理器对话框，失败时自动回退 Qt 弹窗）。"""
     zh = str(language or 'zh').lower() == 'zh'
+    start_dir, _ = _resolve_initial_location(directory, is_dir_only=True)
+    title = caption or ('选择文件夹' if zh else 'Select folder')
+    native = _run_win_native_dialog(
+        parent, mode='dir', title=title, start_dir=start_dir,
+    )
+    if native is not None:
+        paths = native.get('paths') or []
+        return str(paths[0]) if (native.get('accepted') and paths) else ''
+
     if zh:
         _ensure_zh_translators()
-    start_dir, _ = _resolve_initial_location(directory, is_dir_only=True)
-    dlg = _new_safe_file_dialog(parent, caption or ('选择文件夹' if zh else 'Select folder'), start_dir)
+    dlg = _new_safe_file_dialog(parent, title, start_dir, zh=zh)
     dlg.setFileMode(QFileDialog.FileMode.Directory)
     dlg.setAcceptMode(QFileDialog.AcceptMode.AcceptOpen)
     _apply_windows_explorer_polish(
@@ -754,17 +1009,29 @@ def get_open_file_name(
     *,
     language: str = 'zh',
 ) -> tuple[str, str]:
-    """选择单个文件打开（Windows 资源管理器布局 + 全中文 + 规避 COM 死锁）。"""
+    """选择单个文件打开（优先独立进程 Windows 原生资源管理器对话框，失败时自动回退 Qt 弹窗）。"""
     zh = str(language or 'zh').lower() == 'zh'
-    if zh:
-        _ensure_zh_translators()
     start_dir, preselect = _resolve_initial_location(directory, is_dir_only=False)
     localized_filter = _localize_filter(file_filter, zh=zh)
-    dlg = _new_safe_file_dialog(
+    title = caption or ('打开文件' if zh else 'Open file')
+    native = _run_win_native_dialog(
         parent,
-        caption or ('打开文件' if zh else 'Open file'),
-        start_dir,
-        localized_filter,
+        mode='open',
+        title=title,
+        start_dir=start_dir,
+        preselect=preselect,
+        file_filter=localized_filter,
+    )
+    if native is not None:
+        paths = native.get('paths') or []
+        if native.get('accepted') and paths:
+            return str(paths[0]), str(native.get('selected_filter') or '')
+        return '', ''
+
+    if zh:
+        _ensure_zh_translators()
+    dlg = _new_safe_file_dialog(
+        parent, title, start_dir, localized_filter, zh=zh,
     )
     dlg.setFileMode(QFileDialog.FileMode.ExistingFile)
     dlg.setAcceptMode(QFileDialog.AcceptMode.AcceptOpen)
@@ -790,17 +1057,29 @@ def get_open_file_names(
     *,
     language: str = 'zh',
 ) -> tuple[list[str], str]:
-    """选择多个文件打开（Windows 资源管理器布局 + 全中文 + 规避 COM 死锁）。"""
+    """选择多个文件打开（优先独立进程 Windows 原生资源管理器对话框，失败时自动回退 Qt 弹窗）。"""
     zh = str(language or 'zh').lower() == 'zh'
-    if zh:
-        _ensure_zh_translators()
     start_dir, preselect = _resolve_initial_location(directory, is_dir_only=False)
     localized_filter = _localize_filter(file_filter, zh=zh)
-    dlg = _new_safe_file_dialog(
+    title = caption or ('选择文件' if zh else 'Select files')
+    native = _run_win_native_dialog(
         parent,
-        caption or ('选择文件' if zh else 'Select files'),
-        start_dir,
-        localized_filter,
+        mode='open_multi',
+        title=title,
+        start_dir=start_dir,
+        preselect=preselect,
+        file_filter=localized_filter,
+    )
+    if native is not None:
+        paths = [str(p) for p in (native.get('paths') or []) if p]
+        if native.get('accepted') and paths:
+            return paths, str(native.get('selected_filter') or '')
+        return [], ''
+
+    if zh:
+        _ensure_zh_translators()
+    dlg = _new_safe_file_dialog(
+        parent, title, start_dir, localized_filter, zh=zh,
     )
     dlg.setFileMode(QFileDialog.FileMode.ExistingFiles)
     dlg.setAcceptMode(QFileDialog.AcceptMode.AcceptOpen)
@@ -826,17 +1105,30 @@ def get_save_file_name(
     language: str = 'zh',
     confirm_overwrite: bool = True,
 ) -> tuple[str, str]:
-    """选择保存文件路径（Windows 资源管理器布局 + 全中文 + 规避 COM 死锁）。"""
+    """选择保存文件路径（优先独立进程 Windows 原生资源管理器对话框，失败时自动回退 Qt 弹窗）。"""
     zh = str(language or 'zh').lower() == 'zh'
-    if zh:
-        _ensure_zh_translators()
     start_dir, preselect = _resolve_initial_location(directory, is_dir_only=False)
     localized_filter = _localize_filter(file_filter, zh=zh)
-    dlg = _new_safe_file_dialog(
+    title = caption or ('保存文件' if zh else 'Save file')
+    native = _run_win_native_dialog(
         parent,
-        caption or ('保存文件' if zh else 'Save file'),
-        start_dir,
-        localized_filter,
+        mode='save',
+        title=title,
+        start_dir=start_dir,
+        preselect=preselect,
+        file_filter=localized_filter,
+        confirm_overwrite=confirm_overwrite,
+    )
+    if native is not None:
+        paths = native.get('paths') or []
+        if native.get('accepted') and paths:
+            return str(paths[0]), str(native.get('selected_filter') or '')
+        return '', ''
+
+    if zh:
+        _ensure_zh_translators()
+    dlg = _new_safe_file_dialog(
+        parent, title, start_dir, localized_filter, zh=zh,
     )
     dlg.setFileMode(QFileDialog.FileMode.AnyFile)
     dlg.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)

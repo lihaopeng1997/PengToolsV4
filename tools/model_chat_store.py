@@ -82,6 +82,36 @@ def _session_path(session_id: str) -> str:
     return os.path.join(chat_dir(), f'{safe}.json')
 
 
+def _clean_attachments(raw) -> list[dict]:
+    """Keep lightweight attachment metadata (never persist base64 data URIs)."""
+    if not isinstance(raw, list):
+        return []
+    cleaned: list[dict] = []
+    for item in raw[:16]:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get('kind') or 'file').strip().lower()
+        if kind not in ('image', 'file'):
+            kind = 'file'
+        name = str(item.get('name') or '').strip()
+        path = str(item.get('path') or '').strip()
+        if not name and path:
+            name = os.path.basename(path)
+        if not name:
+            continue
+        entry: dict = {'kind': kind, 'name': name[:260]}
+        if path:
+            entry['path'] = path[:1024]
+        if item.get('badge'):
+            entry['badge'] = str(item['badge']).strip()[:48]
+        for int_key in ('size', 'est_tokens'):
+            val = item.get(int_key)
+            if isinstance(val, int) and val > 0:
+                entry[int_key] = val
+        cleaned.append(entry)
+    return cleaned
+
+
 def _clean_message(raw) -> dict | None:
     if not isinstance(raw, dict):
         return None
@@ -100,6 +130,12 @@ def _clean_message(raw) -> dict | None:
     }
     if role == 'user' and raw.get('has_images') is True:
         message['has_images'] = True
+    if role == 'user':
+        atts = _clean_attachments(raw.get('attachments'))
+        if atts:
+            message['attachments'] = atts
+        if 'display_content' in raw and raw.get('display_content') is not None:
+            message['display_content'] = str(raw.get('display_content') or '')
     if role == 'assistant' and raw.get('reply_to_id'):
         message['reply_to_id'] = str(raw['reply_to_id'])
     if role == 'assistant' and raw.get('perf_stats'):
@@ -253,6 +289,8 @@ def append_message(session_id: str, role: str, content: str, **extra) -> dict | 
         'config_name': extra.get('config_name') or '',
         'status': extra.get('status') or 'complete',
         'has_images': extra.get('has_images'),
+        'attachments': extra.get('attachments'),
+        'display_content': extra.get('display_content') if 'display_content' in extra else None,
         'reply_to_id': extra.get('reply_to_id'),
         'perf_stats': extra.get('perf_stats'),
     })
@@ -270,7 +308,8 @@ def append_message(session_id: str, role: str, content: str, **extra) -> dict | 
     else:
         messages.append(message)
     if role == 'user' and not session.get('title_locked'):
-        title = str(content or '').strip().replace('\n', ' ')
+        title_src = extra.get('display_content') if 'display_content' in extra and str(extra.get('display_content') or '').strip() else content
+        title = str(title_src or '').strip().replace('\n', ' ')
         if title:
             session['title'] = title[:20]
     if extra.get('model_config_id'):

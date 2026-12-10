@@ -48,11 +48,13 @@ class LlmStatusBanner(QFrame):
         self.dot_label = QLabel('●', self)
         self.dot_label.setFixedWidth(14)
         self.title_label = QLabel('', self)
+        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
         self.title_label.setWordWrap(True)
         self.title_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 
         self.close_btn = QPushButton('×', self)
         apply_button(self.close_btn, 'ghost', compact=True)
+        self.close_btn.setProperty('iconSquare', True)
         self.close_btn.setFixedSize(24, 24)
         self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.close_btn.clicked.connect(self.hide)
@@ -63,11 +65,13 @@ class LlmStatusBanner(QFrame):
         root.addLayout(top_row)
 
         self.body_label = QLabel('', self)
+        self.body_label.setTextFormat(Qt.TextFormat.PlainText)
         self.body_label.setWordWrap(True)
         self.body_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         root.addWidget(self.body_label)
 
         self.detail_label = QLabel('', self)
+        self.detail_label.setTextFormat(Qt.TextFormat.PlainText)
         self.detail_label.setWordWrap(True)
         self.detail_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.detail_label.hide()

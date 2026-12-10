@@ -4,13 +4,135 @@
 from __future__ import annotations
 
 import math
+import os
 
 from PyQt6.QtCore import QEvent, QObject, QPoint, QTimer, Qt, pyqtSignal
-from PyQt6.QtGui import QKeyEvent, QTextOption
+from PyQt6.QtGui import QImage, QKeyEvent, QPixmap, QTextOption
 from PyQt6.QtWidgets import (
     QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QMenu, QPlainTextEdit,
     QPushButton, QSizePolicy, QToolButton, QVBoxLayout,
 )
+
+
+def _extract_local_file_paths(mime_data) -> list[str]:
+    if mime_data is None or not mime_data.hasUrls():
+        return []
+    paths: list[str] = []
+    seen: set[str] = set()
+    for url in mime_data.urls():
+        if not url.isLocalFile():
+            continue
+        local = os.path.normpath(url.toLocalFile() or '')
+        if not local or not os.path.isfile(local):
+            continue
+        key = os.path.normcase(os.path.realpath(local))
+        if key in seen:
+            continue
+        seen.add(key)
+        paths.append(local)
+    return paths
+
+
+class _ComposerDropFilter(QObject):
+    """允许将本地文件/图片直接拖拽到整个输入框卡片任意位置。"""
+
+    def __init__(self, target, on_files_dropped):
+        super().__init__(target)
+        self._target = target
+        self._on_files_dropped = on_files_dropped
+        target.setAcceptDrops(True)
+        target.installEventFilter(self)
+
+    def eventFilter(self, watched, event):  # noqa: N802
+        if watched is self._target:
+            ev_type = event.type()
+            if ev_type in (QEvent.Type.DragEnter, QEvent.Type.DragMove):
+                if _extract_local_file_paths(event.mimeData()):
+                    event.acceptProposedAction()
+                    return True
+            elif ev_type == QEvent.Type.Drop:
+                paths = _extract_local_file_paths(event.mimeData())
+                if paths:
+                    self._on_files_dropped(paths)
+                    event.acceptProposedAction()
+                    return True
+        return super().eventFilter(watched, event)
+
+
+def install_composer_drop_target(widget, on_files_dropped) -> _ComposerDropFilter:
+    flt = _ComposerDropFilter(widget, on_files_dropped)
+    widget._composer_drop_filter = flt
+    return flt
+
+
+class ChatComposerInput(QPlainTextEdit):
+    """支持 Ctrl+V 粘贴截图、粘贴本地文件链接及拖拽文件的聊天输入框。
+
+    注意：若剪贴板同时包含非空文本与图片（例如从 Excel/WPS 复制表格单元格），
+    保留纯文本粘贴语义，避免误把表格粘贴成模糊位图。
+    """
+
+    images_pasted = pyqtSignal(list)
+    files_dropped = pyqtSignal(list)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+
+    @staticmethod
+    def _extract_clipboard_image(source) -> QImage | None:
+        if source is None or not source.hasImage():
+            return None
+        if source.hasText() and str(source.text() or '').strip():
+            return None
+        raw = source.imageData()
+        if isinstance(raw, QPixmap):
+            raw = raw.toImage()
+        if isinstance(raw, QImage) and not raw.isNull():
+            return raw
+        return None
+
+    def canInsertFromMimeData(self, source) -> bool:  # noqa: N802
+        if source is None:
+            return False
+        if _extract_local_file_paths(source):
+            return True
+        if self._extract_clipboard_image(source) is not None:
+            return True
+        return super().canInsertFromMimeData(source)
+
+    def insertFromMimeData(self, source) -> None:  # noqa: N802
+        if source is None:
+            return
+        local_files = _extract_local_file_paths(source)
+        if local_files:
+            self.files_dropped.emit(local_files)
+            return
+        img = self._extract_clipboard_image(source)
+        if img is not None:
+            self.images_pasted.emit([img])
+            return
+        super().insertFromMimeData(source)
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if _extract_local_file_paths(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        if _extract_local_file_paths(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        paths = _extract_local_file_paths(event.mimeData())
+        if paths:
+            self.files_dropped.emit(paths)
+            event.acceptProposedAction()
+            return
+        super().dropEvent(event)
 
 
 class _AutoGrowFilter(QObject):
@@ -251,6 +373,9 @@ class Composer(QFrame):
     send_requested = pyqtSignal()
     stop_requested = pyqtSignal()
     regenerate_requested = pyqtSignal()
+    attachment_remove_requested = pyqtSignal(str, int)
+    images_pasted = pyqtSignal(list)
+    files_dropped = pyqtSignal(list)
 
     def __init__(self, parent=None, *, compact=False):
         super().__init__(parent)
@@ -269,15 +394,22 @@ class Composer(QFrame):
         else:
             layout.setContentsMargins(12, 10, 12, 10)
             layout.setSpacing(6)
+        from ui.chat_kit.attachments import ComposerAttachmentStrip
+        self.attachment_strip = ComposerAttachmentStrip(self)
+        self.attachment_strip.remove_requested.connect(self.attachment_remove_requested.emit)
+        layout.addWidget(self.attachment_strip)
         self.attachment_bar = QLabel()
         self.attachment_bar.setObjectName('field-hint')
         self.attachment_bar.setWordWrap(True)
         self.attachment_bar.hide()
         layout.addWidget(self.attachment_bar)
-        self.input = QPlainTextEdit()
+        self.input = ChatComposerInput()
         self.input.setObjectName('chat-composer-input')
         self.input.setFrameShape(QFrame.Shape.NoFrame)
         self.input.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.input.images_pasted.connect(self.images_pasted.emit)
+        self.input.files_dropped.connect(self.files_dropped.emit)
+        install_composer_drop_target(self, self.files_dropped.emit)
         install_autogrow_plain_edit(
             self.input,
             min_height=40 if self._compact else 46,
@@ -393,17 +525,19 @@ class Composer(QFrame):
             )
         else:
             self.input.setPlaceholderText(
-                '输入消息…（Enter 发送，Alt+Enter 换行）' if zh else 'Type message… (Enter to send, Alt+Enter for newline)'
+                '输入消息…（Enter 发送，Alt+Enter 换行，支持 Ctrl+V 粘贴截图）' if zh
+                else 'Type message… (Enter to send, Alt+Enter for newline, Ctrl+V paste screenshot)'
             )
             self.send_hint.setText(
-                'Enter 发送 · Alt+Enter 换行 · 内网模型响应仅供参考' if zh
-                else 'Enter: send · Alt+Enter: newline · Model output is for reference only'
+                'Enter 发送 · Alt+Enter 换行 · 支持粘贴/拖拽图片 · 内网模型响应仅供参考' if zh
+                else 'Enter: send · Alt+Enter: newline · Paste/drop images · Model output is for reference only'
             )
         self.retry_btn.setText('重新生成' if zh else 'Regenerate')
         self.add_file_action.setText('添加文本文件' if zh else 'Add text file')
-        self.add_img_action.setText('添加图片' if zh else 'Add image')
+        self.add_img_action.setText('添加图片（最多 4 张，≤3MB）' if zh else 'Add image (max 4, ≤3MB)')
         self.clear_attach_action.setText('清空附件' if zh else 'Clear attachments')
         self._update_send_text()
+        self._lock_send_width()
 
     def _update_send_text(self) -> None:
         zh = self._language == 'zh'
@@ -413,6 +547,17 @@ class Composer(QFrame):
             self.send_btn.setText('停止' if zh else 'Stop')
         else:
             self.send_btn.setText('发送' if zh else 'Send')
+        self._sync_send_min_width()
+
+    def _sync_send_min_width(self) -> None:
+        self.send_btn.setMinimumWidth(0)
+        self.send_btn.setMaximumWidth(16777215)
+        self.send_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        floor = 68 if self._compact else 72
+        self.send_btn.ensurePolished()
+        needed = self.send_btn.sizeHint().width()
+        if 0 < needed < floor:
+            self.send_btn.setMinimumWidth(floor)
 
     def _on_send_clicked(self) -> None:
         if self.send_btn.property('running'):
@@ -429,13 +574,18 @@ class Composer(QFrame):
         self.send_btn.update()
 
     def _lock_send_width(self) -> None:
-        if self._compact:
-            self.send_btn.setFixedWidth(68)
-            return
+        self.send_btn.setMinimumWidth(0)
+        self.send_btn.setMaximumWidth(16777215)
+        self.send_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.send_btn.ensurePolished()
+        labels = ('发送', '停止', '停止中…') if self._language == 'zh' else ('Send', 'Stop', 'Stopping…')
         current = self.send_btn.text()
         widths = []
-        for label in ('发送', '停止', '停止中…', 'Send', 'Stop', 'Stopping…'):
+        for label in labels:
             self.send_btn.setText(label)
             widths.append(self.send_btn.sizeHint().width())
         self.send_btn.setText(current)
-        self.send_btn.setFixedWidth(max(widths) if widths else 72)
+        floor = 68 if self._compact else 72
+        needed = max([floor, *widths]) if widths else floor
+        if needed > self.send_btn.sizeHint().width():
+            self.send_btn.setMinimumWidth(needed)

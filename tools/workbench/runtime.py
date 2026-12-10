@@ -39,6 +39,8 @@ from .sandbox import (
     MAX_TOOL_ROUNDS,
     MAX_VISION_ATTACHMENTS_PER_TURN,
     MAX_VISION_ATTACHMENT_BYTES,
+    MAX_VISION_TOTAL_BYTES,
+    MAX_VISION_WIRE_RAW_BYTES,
     UNKNOWN_TOOL,
     _BUDGET_NEXT_STEP,
     _BUDGET_REASON_TEXT,
@@ -69,6 +71,7 @@ from .tools_media import (
     _read_image_impl,
     encode_image_data_url,
     inspect_image_metadata,
+    resolve_vision_image_path,
 )
 from .verifiers import _check_html_delivery, _html_delivery_request
 
@@ -1312,6 +1315,7 @@ def run_agent_loop(
     context_memory=None,
     memory_cb=None,
     image_attachments: list[str] | None = None,
+    image_data_urls: list[str] | None = None,
     skill_snapshot=None,
     raw_user_prompt: str | None = None,
     approval_policy=None,
@@ -1439,6 +1443,7 @@ def run_agent_loop(
             context_memory=context_memory,
             memory_cb=memory_cb,
             image_attachments=image_attachments,
+            image_data_urls=image_data_urls,
             skill_snapshot=skill_snapshot,
             raw_user_prompt=raw_user_prompt,
             approval_policy=approval_policy,
@@ -1478,6 +1483,7 @@ def _run_workbench_turn_body(
     context_memory,
     memory_cb,
     image_attachments,
+    image_data_urls,
     skill_snapshot,
     raw_user_prompt,
     approval_policy,
@@ -1555,15 +1561,45 @@ def _run_workbench_turn_body(
         )
     if not explicit_text_only and not strict_json:
         model_adapter = _TextToolCallRecovery(model_adapter, plan_confirm=plan_confirm and tools_enabled)
-    if image_attachments:
-        encoded_urls: list[str] = []
-        for rel_img in list(image_attachments)[:MAX_VISION_ATTACHMENTS_PER_TURN]:
-            ok_img, resolved_img, _err_img = validate_path(str(rel_img or ''), workspace_dir)
+    if image_data_urls:
+        verified_urls = [
+            str(url) for url in list(image_data_urls)[:MAX_VISION_ATTACHMENTS_PER_TURN]
+            if isinstance(url, str) and url.startswith('data:image/')
+        ]
+        if verified_urls:
+            model_adapter = _MultimodalImageAdapter(
+                model_adapter,
+                user_text=str(user_message or ''),
+                image_data_urls=verified_urls,
+            )
+    elif image_attachments:
+        resolved_batch: list[tuple[str, int]] = []
+        total_vision_bytes = 0
+        for raw_img in list(image_attachments)[:MAX_VISION_ATTACHMENTS_PER_TURN]:
+            ok_img, resolved_img, _inside_ws, _err_img = resolve_vision_image_path(str(raw_img or ''), workspace_dir)
             if not ok_img:
                 continue
-            enc = encode_image_data_url(resolved_img, max_bytes=MAX_VISION_ATTACHMENT_BYTES)
-            if enc.get('ok') and enc.get('data_url'):
-                encoded_urls.append(str(enc['data_url']))
+            try:
+                sz = os.path.getsize(resolved_img)
+            except OSError:
+                continue
+            if sz <= 0 or sz > MAX_VISION_ATTACHMENT_BYTES:
+                continue
+            if total_vision_bytes + sz > MAX_VISION_TOTAL_BYTES:
+                continue
+            total_vision_bytes += sz
+            resolved_batch.append((resolved_img, sz))
+        encoded_urls: list[str] = []
+        if resolved_batch:
+            per_img_wire = max(64 * 1024, MAX_VISION_WIRE_RAW_BYTES // len(resolved_batch))
+            for resolved_img, _sz in resolved_batch:
+                enc = encode_image_data_url(
+                    resolved_img,
+                    max_bytes=MAX_VISION_ATTACHMENT_BYTES,
+                    max_wire_raw_bytes=per_img_wire,
+                )
+                if enc.get('ok') and enc.get('data_url'):
+                    encoded_urls.append(str(enc['data_url']))
         if encoded_urls:
             model_adapter = _MultimodalImageAdapter(
                 model_adapter,

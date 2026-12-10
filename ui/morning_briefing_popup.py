@@ -685,7 +685,7 @@ class MorningBriefingPopup(QWidget):
         close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         close_btn.setToolTip('今日已阅并收起')
         close_btn.setStyleSheet(
-            'QPushButton { border: none; border-radius: 6px; color: #615D73; font-size: 16px; background: transparent; }'
+            'QPushButton { border: none; border-radius: 6px; padding: 0px; min-width: 0px; min-height: 0px; color: #615D73; font-size: 16px; background: transparent; }'
             'QPushButton:hover { background: #F2EEFB; color: #262438; }'
         )
         close_btn.clicked.connect(lambda: self._handle_action('done'))

@@ -28,7 +28,7 @@ WEB_SHELL_AVAILABLE = _web_shell.WEB_SHELL_AVAILABLE
 from ui.layout_metrics import STATUS_H
 from ui.module_tabs import ModuleTabs
 from ui.prism_title_bar import PrismTitleBar
-from ui.prism_window_frame import PrismWindowFrame
+from ui.prism_window_frame import PrismWindowFrame, set_window_topmost_no_flicker
 from ui.web_diagnostics import log_web_event
 from ui.responsive import LayoutModeController, NAV_ICON, content_margin_for_mode, is_icon_nav, nav_width_for_mode
 from config import (
@@ -487,11 +487,15 @@ class MainWindow(QMainWindow):
         if wanted == self._window_pinned:
             self._prism_title_bar.set_pinned(wanted)
             return
+        self._window_pinned = wanted
+        self._prism_title_bar.set_pinned(wanted)
+        # Windows 优先走 Win32 SetWindowPos 原地切换 HWND_TOPMOST/HWND_NOTOPMOST，
+        # 避免 Qt setWindowFlag 重建原生窗口句柄导致整窗闪一下。
+        if set_window_topmost_no_flicker(self, wanted):
+            return
         was_visible = self.isVisible()
         state = self.windowState()
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, wanted)
-        self._window_pinned = wanted
-        self._prism_title_bar.set_pinned(wanted)
         # Qt may hide/recreate the native handle while changing window flags;
         # restore only the state that was already visible to the user.
         if was_visible:
@@ -1830,12 +1834,16 @@ class MainWindow(QMainWindow):
         veil = getattr(self, '_startup_veil', None)
         if veil is not None and veil.is_active:
             veil.sync_to_host()
+        if getattr(self, '_window_pinned', False):
+            set_window_topmost_no_flicker(self, True)
 
     def changeEvent(self, event):  # noqa: N802
         super().changeEvent(event)
         if event.type() == QEvent.Type.WindowStateChange and hasattr(self, '_prism_title_bar'):
             self._prism_title_bar.set_maximized(self.isMaximized())
             self._refresh_shell_window_action_text()
+            if getattr(self, '_window_pinned', False) and not self.isMinimized():
+                set_window_topmost_no_flicker(self, True)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

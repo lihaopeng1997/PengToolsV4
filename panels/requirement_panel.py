@@ -7,7 +7,7 @@ import re
 from PyQt6.QtCore import QDate, QEvent, QFileInfo, QItemSelectionModel, QRect, QSignalBlocker, QSize, QThread, QTimer, QUrl, Qt, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QDesktopServices, QFont, QFontMetrics, QKeySequence, QTextOption
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QApplication, QButtonGroup, QCalendarWidget, QCheckBox, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFileIconProvider, QFormLayout,
+    QAbstractItemView, QApplication, QButtonGroup, QCalendarWidget, QCheckBox, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFormLayout,
     QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMenu, QPlainTextEdit, QPushButton, QRadioButton, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
     QHeaderView, QScrollArea, QSizePolicy, QSplitter, QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit,
@@ -175,23 +175,12 @@ from ui.file_dialog import (
     get_open_file_names,
     get_save_file_name,
 )
+from ui.file_icons import file_type_icon
 
-_FILE_ICON_PROVIDER = None
 
-
-def _safe_file_icon(*, is_dir: bool = False):
-    """Return a standard folder/file icon without per-file Windows Shell COM probing."""
-    global _FILE_ICON_PROVIDER
-    if _FILE_ICON_PROVIDER is None:
-        provider = QFileIconProvider()
-        try:
-            provider.setOptions(QFileIconProvider.Option.DontUseCustomDirectoryIcons)
-        except Exception:
-            pass
-        _FILE_ICON_PROVIDER = provider
-    return _FILE_ICON_PROVIDER.icon(
-        QFileIconProvider.IconType.Folder if is_dir else QFileIconProvider.IconType.File
-    )
+def _safe_file_icon(name_or_path: str = '', *, is_dir: bool = False):
+    """Return a crisp vector folder/file icon without per-file Windows Shell COM probing."""
+    return file_type_icon(name_or_path, is_dir=is_dir)
 
 from config import (
     REQUIREMENTS_FILE, SVN_WORKSPACE_DIR, SYSTEMS_FILE,
@@ -2824,6 +2813,35 @@ class RequirementPanel(QWidget):
         counts = {key: 0 for key in STATUS_GROUP_ORDER}
         for item in rows:
             counts[status_group(item.get('status'))] += 1
+        entries = [('', f'全部 {len(rows)}')]
+        entries.extend(
+            (key, f'{STATUS_GROUP_LABELS[key]} {counts[key]}')
+            for key in STATUS_GROUP_ORDER
+            if counts[key] or key == self._status_group_filter
+        )
+        new_keys = [key for key, _text in entries]
+        if list(self._status_chips.keys()) == new_keys:
+            for key, text in entries:
+                chip = self._status_chips[key]
+                if chip.text() != text:
+                    chip.setText(text)
+                checked = key == self._status_group_filter
+                if chip.isChecked() != checked:
+                    chip.setChecked(checked)
+            return
+
+        focused_key = None
+        for old_key, old_chip in self._status_chips.items():
+            if old_chip.hasFocus():
+                focused_key = old_key
+                break
+        if focused_key is not None:
+            # 销毁前先交还焦点，防止 Qt hide() 触发 TabFocusReason 回落到窗口标题栏
+            if hasattr(self, 'tree') and self.tree is not None:
+                self.tree.setFocus(Qt.FocusReason.OtherFocusReason)
+            else:
+                self._status_chips[focused_key].clearFocus()
+
         layout = self.status_strip_layout
         while layout.count():
             child = layout.takeAt(0)
@@ -2832,8 +2850,6 @@ class RequirementPanel(QWidget):
                 widget.hide()  # 先隐藏：deleteLater 前不再以默认尺寸闪现
                 widget.deleteLater()
         self._status_chips = {}
-        entries = [('', f'全部 {len(rows)}')]
-        entries.extend((key, f'{STATUS_GROUP_LABELS[key]} {counts[key]}') for key in STATUS_GROUP_ORDER if counts[key] or key == self._status_group_filter)
         for key, text in entries:
             chip = QPushButton(text)
             chip.setObjectName('req-stat-chip')
@@ -2845,6 +2861,8 @@ class RequirementPanel(QWidget):
             chip.clicked.connect(lambda _checked=False, value=key: self._on_status_chip_clicked(value))
             layout.addWidget(chip)
             self._status_chips[key] = chip
+        if focused_key is not None and focused_key in self._status_chips:
+            self._status_chips[focused_key].setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _open_workflow_config(self):
         from ui.requirement_workflow_editor import open_workflow_editor
@@ -5109,9 +5127,9 @@ class RequirementPanel(QWidget):
             ))
             for col in range(5):
                 item.setTextAlignment(col, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
-            # 仅名称列带系统图标；类型/时间/大小/路径不设图标
+            # 仅名称列带分类图标；类型/时间/大小/路径不设图标
             from PyQt6.QtGui import QIcon
-            item.setIcon(0, _safe_file_icon(is_dir=bool(entry.get('is_dir'))))
+            item.setIcon(0, _safe_file_icon(name, is_dir=bool(entry.get('is_dir'))))
             blank = QIcon()
             for col in range(1, 5):
                 item.setIcon(col, blank)

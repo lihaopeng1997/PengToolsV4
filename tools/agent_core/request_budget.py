@@ -59,7 +59,7 @@ def encode_model_request(body: Mapping[str, Any]) -> bytes:
     raise RequestEncodingError()
 
 
-_MAX_VISION_WIRE_BYTES = 24 * 1024 * 1024  # 最多容纳 4 张 4MB 图片的 Base64 Data URL 载荷
+_MAX_VISION_WIRE_BYTES = 24 * 1024 * 1024  # 最多容纳单轮 4 张（单张 ≤ 3MB，总计 ≤ 10MB）图片的 Base64 Data URL 及富余载荷
 _VERIFIED_IMAGE_DATA_URL_PREFIXES = (
     'data:image/png;base64,',
     'data:image/jpeg;base64,',

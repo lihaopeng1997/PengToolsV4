@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """全应用统一的表单字段尺寸，保证下拉/录入/日期视觉整齐舒适。"""
 
-from PyQt6.QtCore import QEvent, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, Qt, pyqtSignal
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy, QWidget
 
 # 统一控件高度：与「检出代码」等紧凑按钮对齐
@@ -197,12 +197,69 @@ def wrap_path_field(edit: QLineEdit, *buttons: QWidget) -> QWidget:
     return row
 
 
+class _ButtonMinWidthGuard(QObject):
+    """在保证短按钮视觉下限（如 72px）的同时，绝不覆写长文案按钮的自然 minimumSizeHint。"""
+
+    def __init__(self, button: QWidget, floor: int) -> None:
+        super().__init__(button)
+        self._button = button
+        self._floor = max(0, int(floor))
+        self._syncing = False
+        button.installEventFilter(self)
+
+    def set_floor(self, floor: int) -> None:
+        self._floor = max(0, int(floor))
+        self.sync()
+
+    def sync(self) -> None:
+        btn = self._button
+        if self._syncing or btn is None:
+            return
+        if btn.property('iconSquare') or btn.maximumWidth() < 16777215:
+            return
+        self._syncing = True
+        try:
+            btn.setMinimumWidth(0)
+            needed = btn.sizeHint().width()
+            if self._floor > 0 and 0 < needed < self._floor:
+                btn.setMinimumWidth(self._floor)
+        finally:
+            self._syncing = False
+
+    def eventFilter(self, watched, event):  # noqa: N802
+        if watched is self._button and event.type() in (
+            QEvent.Type.Show,
+            QEvent.Type.Polish,
+            QEvent.Type.FontChange,
+            QEvent.Type.StyleChange,
+        ):
+            self.sync()
+        return super().eventFilter(watched, event)
+
+
+def fit_button_min_width(button: QWidget, floor: int = 0) -> None:
+    """保持按钮至少为 ``floor`` 宽，同时确保长文案绝不被压扁裁切。"""
+    if button is None:
+        return
+    guard = getattr(button, '_min_width_guard', None)
+    if floor <= 0:
+        if isinstance(guard, _ButtonMinWidthGuard):
+            guard.set_floor(0)
+        elif not button.property('iconSquare') and button.maximumWidth() >= 16777215:
+            button.setMinimumWidth(0)
+        return
+    if not isinstance(guard, _ButtonMinWidthGuard):
+        guard = _ButtonMinWidthGuard(button, floor)
+        button._min_width_guard = guard
+    guard.set_floor(floor)
+
+
 def size_compact_button(button) -> None:
-    """设置行内操作的紧凑规格，避免工具条挤压列表展示空间。"""
+    """设置行内操作的紧凑规格：按文案自然定宽，既不拉满整行也不压扁裁切文字。"""
     button.setProperty('compactAction', True)
-    button.setMinimumWidth(BTN_COMPACT_MIN_W)
+    button.setMinimumWidth(0)
     size_field_height(button, BTN_COMPACT_H)
-    button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+    button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
 
 def apply_button_role(button, role: str = 'secondary', *, compact: bool = False) -> None:

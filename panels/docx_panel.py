@@ -7,7 +7,7 @@ import tempfile
 from PyQt6.QtCore import QDate, QEvent, QThread, QUrl, Qt, pyqtSignal
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QCalendarWidget, QDateEdit, QFileIconProvider,
+    QAbstractItemView, QCalendarWidget, QDateEdit,
     QFormLayout, QFrame, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMenu, QPlainTextEdit, QPushButton,
     QSplitter, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget, QSizePolicy,
@@ -27,25 +27,14 @@ from ui.confirm_dialog import confirm_action, show_error, show_info, show_succes
 from ui.design_system import apply_button
 from ui.field_metrics import CAPTION_W, apply_caption, apply_form, size_compact_button, size_date, size_field_height, size_line
 from ui.file_dialog import get_existing_directory, get_open_file_name, get_open_file_names
+from ui.file_icons import file_type_icon
 from ui.date_picker import UnifiedDateEdit
 from ui.page_chrome import make_page_header
 
-_FILE_ICON_PROVIDER = None
 
-
-def _safe_file_icon(*, is_dir: bool = False):
-    """Return a standard folder/file icon without per-file Windows Shell COM probing."""
-    global _FILE_ICON_PROVIDER
-    if _FILE_ICON_PROVIDER is None:
-        provider = QFileIconProvider()
-        try:
-            provider.setOptions(QFileIconProvider.Option.DontUseCustomDirectoryIcons)
-        except Exception:
-            pass
-        _FILE_ICON_PROVIDER = provider
-    return _FILE_ICON_PROVIDER.icon(
-        QFileIconProvider.IconType.Folder if is_dir else QFileIconProvider.IconType.File
-    )
+def _safe_file_icon(name_or_path: str = '', *, is_dir: bool = False):
+    """Return a crisp vector folder/file icon without per-file Windows Shell COM probing."""
+    return file_type_icon(name_or_path, is_dir=is_dir)
 
 
 class DocxUpdateWorker(QThread):
@@ -721,7 +710,7 @@ class DocxUpdatePanel(QWidget):
         self.doc_list.clear()
         self._folder_docs = self._list_docx_files(folder)
         for path in self._folder_docs:
-            item = QListWidgetItem(_safe_file_icon(is_dir=False), os.path.basename(path))
+            item = QListWidgetItem(_safe_file_icon(path, is_dir=False), os.path.basename(path))
             item.setData(Qt.ItemDataRole.UserRole, path)
             item.setToolTip(path)
             self.doc_list.addItem(item)
@@ -808,7 +797,7 @@ class DocxUpdatePanel(QWidget):
                 except OSError:
                     size = '--'
                 item = QTreeWidgetItem(parent, (name, kind, size))
-                item.setIcon(0, _safe_file_icon(is_dir=False))
+                item.setIcon(0, _safe_file_icon(name, is_dir=False))
                 item.setData(0, Qt.ItemDataRole.UserRole, path)
                 item.setData(0, Qt.ItemDataRole.UserRole + 1, False)
                 item.setTextAlignment(0, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))

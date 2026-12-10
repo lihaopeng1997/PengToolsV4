@@ -40,9 +40,20 @@ from ui.chat_kit import ChatController, ChatView, Composer, format_chat_clock
 from ui.skill_manager_dialog import SkillManagerDialog
 from ui.splitter_prefs import install_splitter_prefs
 
+from tools.workbench.sandbox import (
+    IMAGE_EXTENSIONS,
+    MAX_VISION_ATTACHMENT_BYTES,
+    MAX_VISION_ATTACHMENTS_PER_TURN,
+    MAX_VISION_TOTAL_BYTES,
+    MAX_VISION_WIRE_RAW_BYTES,
+)
+from tools.workbench.tools_media import _detect_image_mime, has_valid_image_signature
+
 MAX_TEXT_FILE_SIZE = 256 * 1024  # 256 KB
 # MAX_TEXT_ATTACHMENT_CHARS imported from tools.model_chat_store (single source of truth)
-MAX_IMAGE_FILE_SIZE = 4 * 1024 * 1024  # 4 MB
+MAX_IMAGE_FILE_SIZE = MAX_VISION_ATTACHMENT_BYTES        # 3 MB（推荐：均衡最稳）
+MAX_IMAGE_ATTACHMENTS = MAX_VISION_ATTACHMENTS_PER_TURN  # 单轮最多 4 张
+MAX_IMAGE_TOTAL_BYTES = MAX_VISION_TOTAL_BYTES           # 单轮图片合计 ≤ 10 MB
 MAX_ATTACHMENTS = 5
 CHAT_BUBBLE_RATIO = 0.72
 CHAT_BUBBLE_RATIO_CAP = 0.78
@@ -464,10 +475,13 @@ class ModelChatPanel(QWidget):
         right_l.addWidget(self.llm_banner, 0)
 
         from ui.chat_kit.composer import ModelPillButton
+        from ui.chat_kit.context_meter import ContextWindowPillButton
         self.composer = Composer()
         self.composer_card = self.composer
         self.input = self.composer.input
         self.attachment_bar = self.composer.attachment_bar
+        self.attachment_strip = self.composer.attachment_strip
+        self.composer.attachment_remove_requested.connect(self._remove_attachment)
         self.send_hint = self.composer.send_hint
         self.add_attachment_btn = self.composer.add_attachment_btn
         self.add_file_action = self.composer.add_file_action
@@ -487,10 +501,14 @@ class ModelChatPanel(QWidget):
             extra_menu_builder=self._populate_model_popup_extras,
         )
         self.composer.insert_footer_widget(1, self.model_pill, 0)
+        self.context_meter_btn = ContextWindowPillButton(self.composer, language=self.language)
+        self.composer.insert_footer_widget(3, self.context_meter_btn, 0)
         self.composer.send_requested.connect(self._on_action_clicked)
         self.composer.stop_requested.connect(self._stop)
         self.composer.regenerate_requested.connect(self._regenerate)
-        self.input.textChanged.connect(self._sync_send_enabled)
+        self.composer.images_pasted.connect(self._on_images_pasted)
+        self.composer.files_dropped.connect(self._on_files_dropped)
+        self.input.textChanged.connect(self._on_draft_changed)
         right_l.addWidget(self.composer, 0)
         self.chat_vsplit = None
         split.addWidget(right)
@@ -617,6 +635,9 @@ class ModelChatPanel(QWidget):
         self.empty.findChild(QLabel).setText('还没有对话' if zh else 'No conversation yet')
         if hasattr(self, 'llm_banner'):
             self.llm_banner.set_language(language)
+        if hasattr(self, 'context_meter_btn'):
+            self.context_meter_btn.set_language(language)
+            self._refresh_context_meter()
         self._sync_trim_hint()
         self._sync_running_state()
 
@@ -648,7 +669,6 @@ class ModelChatPanel(QWidget):
     def _pick_text_file(self):
         zh = self.language == 'zh'
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
-        from tools.document_reader import MAX_DOCUMENT_FILE_SIZE, is_document_file, read_document_file
         from ui.file_dialog import get_open_file_names
         start = get_dialog_start_dir('model_chat_attachment')
         paths, _ = get_open_file_names(
@@ -665,9 +685,15 @@ class ModelChatPanel(QWidget):
         if not paths:
             return
         remember_dialog_path('model_chat_attachment', paths[0])
+        self._add_text_file_paths(paths)
+
+    def _add_text_file_paths(self, paths: list[str]) -> bool:
+        zh = self.language == 'zh'
+        from tools.document_reader import MAX_DOCUMENT_FILE_SIZE, is_document_file, read_document_file
+        added = False
         for p in paths:
-            if len(self._text_attachments) + len(self._image_attachments) >= MAX_ATTACHMENTS:
-                show_warning(self, '附件数量超限', f'最多添加 {MAX_ATTACHMENTS} 个附件。')
+            if len(self._text_attachments) >= MAX_ATTACHMENTS:
+                show_warning(self, '附件数量超限', f'最多添加 {MAX_ATTACHMENTS} 个文档/文本附件。')
                 break
             try:
                 fname = os.path.basename(p)
@@ -680,7 +706,14 @@ class ModelChatPanel(QWidget):
                             str(doc.get('error') or f'无法读取文档「{fname}」'),
                         )
                         continue
-                    self._text_attachments.append({'name': fname, 'content': str(doc.get('content') or '')})
+                    doc_content = str(doc.get('content') or '')
+                    self._text_attachments.append({
+                        'name': fname,
+                        'path': p,
+                        'size': os.path.getsize(p),
+                        'content': doc_content,
+                    })
+                    added = True
                     continue
                 sz = os.path.getsize(p)
                 if sz > MAX_TEXT_FILE_SIZE:
@@ -701,10 +734,158 @@ class ModelChatPanel(QWidget):
                 content_text, _clipped = format_truncated_text_attachment(
                     fname, str(res.get('text', '') or ''), max_chars=MAX_TEXT_ATTACHMENT_CHARS,
                 )
-                self._text_attachments.append({'name': fname, 'content': content_text})
+                self._text_attachments.append({
+                    'name': fname,
+                    'path': p,
+                    'size': sz,
+                    'content': content_text,
+                })
+                added = True
             except Exception as exc:
                 show_warning(self, '读取失败' if zh else 'Read failed', str(exc))
-        self._refresh_attachment_bar()
+        if added:
+            self._refresh_attachment_bar()
+        return added
+
+    def _add_image_paths(self, paths: list[str]) -> bool:
+        zh = self.language == 'zh'
+        model = self._current_model()
+        if not model or not bool(model.get('supports_vision', False)):
+            show_warning(
+                self,
+                '当前模型未开启视觉能力' if zh else 'Vision not supported',
+                '当前选中的内网模型未配置或不支持图片识别能力。' if zh else 'The selected model does not support image input.',
+            )
+            return False
+        max_mb = MAX_IMAGE_FILE_SIZE // (1024 * 1024)
+        max_total_mb = MAX_IMAGE_TOTAL_BYTES // (1024 * 1024)
+        existing_keys = {
+            os.path.normcase(os.path.realpath(str(item.get('path') or '')))
+            for item in self._image_attachments
+            if item.get('path')
+        }
+        total_bytes = sum(int(item.get('size') or 0) for item in self._image_attachments)
+        added = False
+        for p in paths:
+            if len(self._image_attachments) >= MAX_IMAGE_ATTACHMENTS:
+                show_warning(
+                    self,
+                    '图片数量已达上限' if zh else 'Image limit reached',
+                    f'单轮最多附带 {MAX_IMAGE_ATTACHMENTS} 张图片。' if zh else f'Up to {MAX_IMAGE_ATTACHMENTS} images per turn.',
+                )
+                break
+            try:
+                resolved = os.path.realpath(p)
+                key = os.path.normcase(resolved)
+                if key in existing_keys:
+                    continue
+                fname = os.path.basename(resolved)
+                ext = os.path.splitext(resolved)[1].lower()
+                if ext not in IMAGE_EXTENSIONS:
+                    show_warning(
+                        self,
+                        '不支持的图片格式' if zh else 'Unsupported image format',
+                        f'文件「{fname}」不是受支持的图片格式（PNG/JPG/WebP/GIF/BMP）。'
+                        if zh else f'File "{fname}" is not a supported image format.',
+                    )
+                    continue
+                sz = os.path.getsize(resolved)
+                if sz <= 0 or sz > MAX_IMAGE_FILE_SIZE:
+                    show_warning(
+                        self,
+                        '图片体积超限' if zh else 'Image too large',
+                        f'图片「{fname}」超过单张 {max_mb} MB 上限，已跳过。'
+                        if zh else f'Image "{fname}" exceeds the {max_mb} MB limit.',
+                    )
+                    continue
+                if total_bytes + sz > MAX_IMAGE_TOTAL_BYTES:
+                    show_warning(
+                        self,
+                        '单轮图片总大小超限' if zh else 'Total image size limit',
+                        f'单轮图片总大小不能超过 {max_total_mb} MB，已跳过「{fname}」。'
+                        if zh else f'Total images per turn cannot exceed {max_total_mb} MB; skipped "{fname}".',
+                    )
+                    continue
+                with open(resolved, 'rb') as f:
+                    raw = f.read(MAX_IMAGE_FILE_SIZE + 1)
+                if len(raw) > MAX_IMAGE_FILE_SIZE:
+                    show_warning(self, '图片体积超限', f'图片「{fname}」超过单张 {max_mb} MB 上限，已跳过。')
+                    continue
+                if not has_valid_image_signature(raw):
+                    show_warning(
+                        self,
+                        '图片格式无效' if zh else 'Invalid image file',
+                        f'文件「{fname}」不是有效的 PNG/JPG/WebP/GIF/BMP 图片，已跳过。'
+                        if zh else f'File "{fname}" is not a valid PNG/JPG/WebP/GIF/BMP image.',
+                    )
+                    continue
+                mime = _detect_image_mime(ext, raw)
+                if mime == 'application/octet-stream':
+                    mime = mimetypes.guess_type(resolved)[0] or 'image/png'
+                b64 = base64.b64encode(raw).decode('ascii')
+                data_uri = f'data:{mime};base64,{b64}'
+                self._image_attachments.append({
+                    'name': fname,
+                    'path': resolved,
+                    'size': len(raw),
+                    'data_uri': data_uri,
+                    'mime': mime,
+                    'est_tokens': 512,
+                })
+                existing_keys.add(key)
+                total_bytes += len(raw)
+                added = True
+            except Exception as exc:
+                show_warning(self, '读取失败' if zh else 'Read failed', str(exc))
+        if added:
+            self._refresh_attachment_bar()
+        return added
+
+    def _on_images_pasted(self, images: list):
+        if self._worker is not None and self._worker.isRunning():
+            return
+        zh = self.language == 'zh'
+        model = self._current_model()
+        if not model or not bool(model.get('supports_vision', False)):
+            show_warning(
+                self,
+                '当前模型未开启视觉能力' if zh else 'Vision not supported',
+                '当前选中的内网模型未配置或不支持图片识别能力。' if zh else 'The selected model does not support image input.',
+            )
+            return
+        if len(self._image_attachments) >= MAX_IMAGE_ATTACHMENTS:
+            show_warning(
+                self,
+                '图片数量已达上限' if zh else 'Image limit reached',
+                f'单轮最多附带 {MAX_IMAGE_ATTACHMENTS} 张图片。' if zh else f'Up to {MAX_IMAGE_ATTACHMENTS} images per turn.',
+            )
+            return
+        import config
+        from ui.chat_kit.attachments import save_pasted_image
+        paste_dir = os.path.join(config.MODEL_CHAT_DIR, 'pasted_images')
+        for img in images:
+            if len(self._image_attachments) >= MAX_IMAGE_ATTACHMENTS:
+                break
+            saved = save_pasted_image(img, paste_dir, max_bytes=MAX_IMAGE_FILE_SIZE)
+            if not saved.get('ok'):
+                show_warning(self, '粘贴截图失败' if zh else 'Paste screenshot failed', str(saved.get('error') or ''))
+                continue
+            saved_path = str(saved.get('path') or '')
+            if saved_path and not self._add_image_paths([saved_path]):
+                try:
+                    os.remove(saved_path)
+                except OSError:
+                    pass
+
+    def _on_files_dropped(self, paths: list):
+        if self._worker is not None and self._worker.isRunning():
+            return
+        img_paths = [p for p in paths if os.path.splitext(p)[1].lower() in IMAGE_EXTENSIONS]
+        other_paths = [p for p in paths if os.path.splitext(p)[1].lower() not in IMAGE_EXTENSIONS]
+        if img_paths:
+            self._add_image_paths(img_paths)
+        if other_paths:
+            self._add_text_file_paths(other_paths)
 
     def _pick_image_file(self):
         zh = self.language == 'zh'
@@ -721,31 +902,21 @@ class ModelChatPanel(QWidget):
         start = get_dialog_start_dir('model_chat_image')
         paths, _ = get_open_file_names(
             self,
-            '选择图片' if zh else 'Pick images',
+            '选择图片（最多 4 张 · 单张 ≤3MB）' if zh else 'Pick images (max 4, ≤3MB each)',
             start,
-            '图片文件 (*.png *.jpg *.jpeg *.webp *.gif)' if zh else 'Image Files (*.png *.jpg *.jpeg *.webp *.gif)',
+            '图片文件 (*.png *.jpg *.jpeg *.webp *.gif *.bmp)' if zh else 'Image Files (*.png *.jpg *.jpeg *.webp *.gif *.bmp)',
             language=self.language,
         )
         if not paths:
             return
         remember_dialog_path('model_chat_image', paths[0])
-        for p in paths:
-            if len(self._text_attachments) + len(self._image_attachments) >= MAX_ATTACHMENTS:
-                show_warning(self, '附件数量超限', f'最多添加 {MAX_ATTACHMENTS} 个附件。')
-                break
-            try:
-                sz = os.path.getsize(p)
-                if sz > MAX_IMAGE_FILE_SIZE:
-                    show_warning(self, '图片过大', f'图片「{os.path.basename(p)}」超过 {MAX_IMAGE_FILE_SIZE // (1024*1024)} MB 限制。')
-                    continue
-                mime, _ = mimetypes.guess_type(p)
-                mime = mime or 'image/png'
-                with open(p, 'rb') as f:
-                    b64 = base64.b64encode(f.read()).decode('ascii')
-                data_uri = f'data:{mime};base64,{b64}'
-                self._image_attachments.append({'name': os.path.basename(p), 'data_uri': data_uri, 'mime': mime})
-            except Exception as exc:
-                show_warning(self, '读取失败', str(exc))
+        self._add_image_paths(paths)
+
+    def _remove_attachment(self, kind: str, index: int):
+        if kind == 'image' and 0 <= index < len(self._image_attachments):
+            self._image_attachments.pop(index)
+        elif kind == 'file' and 0 <= index < len(self._text_attachments):
+            self._text_attachments.pop(index)
         self._refresh_attachment_bar()
 
     def _clear_attachments(self):
@@ -753,19 +924,88 @@ class ModelChatPanel(QWidget):
         self._image_attachments.clear()
         self._refresh_attachment_bar()
 
-    def _refresh_attachment_bar(self):
-        items = []
-        for f in self._text_attachments:
-            items.append(f'📄 {f["name"]}')
-        for img in self._image_attachments:
-            items.append(f'🖼️ {img["name"]}')
-        if items:
-            self.attachment_bar.setText('已附加：' + ' · '.join(items))
-            self.attachment_bar.show()
-        else:
-            self.attachment_bar.setText('')
-            self.attachment_bar.hide()
+    def _on_draft_changed(self):
         self._sync_send_enabled()
+        self._refresh_context_meter()
+
+    def _refresh_context_meter(self):
+        meter = getattr(self, 'context_meter_btn', None)
+        if meter is None:
+            return
+        try:
+            from tools.agent_core.token_estimator import (
+                WeightedCharTokenEstimator,
+                infer_context_window_tokens,
+            )
+            from tools.model_chat_store import SYSTEM_PROMPT
+            from ui.chat_kit.context_meter import ContextUsageSnapshot
+
+            cfg = self._current_model() or {}
+            win, explicit = infer_context_window_tokens(
+                str(cfg.get('model') or ''),
+                cfg.get('context_window_tokens', cfg.get('max_context_tokens', 0)),
+            )
+            est = WeightedCharTokenEstimator()
+            instr_tokens = est.estimate_text(SYSTEM_PROMPT)
+            msgs = list((self._session or {}).get('messages') or [])
+            conv_tokens = sum(
+                est.estimate_message(m)
+                for m in msgs
+                if isinstance(m, dict) and str(m.get('status') or '') not in ('pending', 'failed')
+            )
+            draft = self.input.toPlainText().strip() if hasattr(self, 'input') else ''
+            if draft:
+                conv_tokens += est.estimate_text(draft)
+            for att in self._text_attachments:
+                conv_tokens += est.estimate_text(str(att.get('content') or ''))
+            if self._image_attachments:
+                conv_tokens += 512 * len(self._image_attachments)
+
+            meter.set_usage(ContextUsageSnapshot(
+                instructions_tokens=instr_tokens,
+                conversation_tokens=conv_tokens,
+                context_window_tokens=win,
+                calibrated=False,
+                compacted=bool(getattr(self, 'trim_hint', None) and self.trim_hint.isVisible()),
+                messages_dropped=0,
+                window_explicit=explicit,
+                status='ready',
+            ))
+        except Exception:
+            pass
+
+    def _refresh_attachment_bar(self):
+        from tools.agent_core.token_estimator import WeightedCharTokenEstimator, format_token_count
+        est = WeightedCharTokenEstimator()
+        file_cards = []
+        for f in self._text_attachments:
+            tok = est.estimate_text(str(f.get('content') or ''))
+            f['est_tokens'] = tok
+            file_cards.append({
+                'kind': 'file',
+                'name': f['name'],
+                'path': f.get('path', ''),
+                'size': f.get('size', 0),
+                'est_tokens': tok,
+                'badge': f'~{format_token_count(tok)} tok',
+            })
+        img_cards = []
+        for img in self._image_attachments:
+            img_cards.append({
+                'kind': 'image',
+                'name': img['name'],
+                'path': img.get('path', ''),
+                'data_uri': img.get('data_uri', ''),
+                'size': img.get('size', 0),
+                'est_tokens': int(img.get('est_tokens') or 512),
+            })
+        if hasattr(self, 'attachment_strip'):
+            self.attachment_strip.set_attachments(file_cards, img_cards)
+        items = [f'📄 {f["name"]}' for f in self._text_attachments] + [f'🖼️ {img["name"]}' for img in self._image_attachments]
+        self.attachment_bar.setText(('已附加：' + ' · '.join(items)) if items else '')
+        self.attachment_bar.hide()
+        self._sync_send_enabled()
+        self._refresh_context_meter()
 
     def _reload_models(self):
         self.model_combo.blockSignals(True)
@@ -786,6 +1026,7 @@ class ModelChatPanel(QWidget):
             self.model_pill.sync()
         self.refresh_llm_health_banner()
         self._sync_send_enabled()
+        self._refresh_context_meter()
 
     def _current_model(self) -> dict | None:
         data = self.model_combo.currentData()
@@ -799,6 +1040,7 @@ class ModelChatPanel(QWidget):
             save_settings(settings)
         self.refresh_llm_health_banner()
         self._sync_send_enabled()
+        self._refresh_context_meter()
 
     def _sync_send_enabled(self):
         has_model = self._current_model() is not None
@@ -976,6 +1218,7 @@ class ModelChatPanel(QWidget):
     def _render_messages(self, *, trimmed: bool | None = None):
         """Rebuild the open session after a switch or an insertion in its history."""
         self._sync_trim_hint(trimmed)
+        self._refresh_context_meter()
         self.controller.detach()
         messages = list((self._session or {}).get('messages') or [])
         if not self._session or not messages:
@@ -1052,12 +1295,45 @@ class ModelChatPanel(QWidget):
 
         self.input.clear()
         img_refs = list(self._image_attachments)
+        file_refs = list(self._text_attachments)
+        attachments_meta = []
+        live_attachments = []
+        from tools.agent_core.token_estimator import WeightedCharTokenEstimator, format_token_count
+        _est = WeightedCharTokenEstimator()
+        for img in img_refs:
+            meta = {
+                'kind': 'image',
+                'name': img['name'],
+                'path': str(img.get('path') or ''),
+                'size': int(img.get('size') or 0),
+                'est_tokens': int(img.get('est_tokens') or 512),
+            }
+            attachments_meta.append(meta)
+            live_attachments.append({**meta, 'data_uri': img.get('data_uri', '')})
+        for f in file_refs:
+            tok = int(f.get('est_tokens') or _est.estimate_text(str(f.get('content') or '')))
+            meta = {
+                'kind': 'file',
+                'name': f['name'],
+                'path': str(f.get('path') or ''),
+                'size': int(f.get('size') or 0),
+                'est_tokens': tok,
+                'badge': f'~{format_token_count(tok)} tok',
+            }
+            attachments_meta.append(meta)
+            live_attachments.append(meta)
         self._clear_attachments()
 
-        self._session = append_message(
-            self._session.get('id'), 'user', stored_text,
+        append_kwargs = dict(
             model_config_id=model.get('id'), model=model.get('model'), config_name=model.get('name'),
             has_images=has_images,
+        )
+        if attachments_meta:
+            append_kwargs['attachments'] = attachments_meta
+            append_kwargs['display_content'] = text
+        self._session = append_message(
+            self._session.get('id'), 'user', stored_text,
+            **append_kwargs,
         )
         user_id = self._session['messages'][-1]['id']
         pending = append_message(
@@ -1067,19 +1343,39 @@ class ModelChatPanel(QWidget):
         )
         self._session = pending
         self._pending_id = str((pending.get('messages') or [{}])[-1].get('id') or '')
-        # 若带图片，只在当前向 LLM 发送的请求 payload 内存中组装 multi-modal blocks
+        # 若带图片，只在当前向 LLM 发送的请求 payload 内存中组装 multi-modal blocks，
+        # 并按网关 1 MB 安全预算自动优化图片载荷（不修改用户本地原图与灯箱高清预览）。
         if has_images:
-            payload[-1]['content'] = _vision_content(full_text, img_refs)
-            self._retry_image_input = (user_id, full_text, img_refs)
+            from ui.chat_kit.attachments import prepare_vision_data_uris
+            import json as _json
+            try:
+                text_payload_bytes = len(_json.dumps(payload, ensure_ascii=False).encode('utf-8'))
+            except Exception:
+                text_payload_bytes = 0
+            prepared = prepare_vision_data_uris(
+                img_refs,
+                max_total_raw_bytes=MAX_VISION_WIRE_RAW_BYTES,
+                payload_text_bytes=text_payload_bytes,
+            )
+            wire_img_refs = [
+                {**img_refs[idx], 'data_uri': prepared[idx]['data_uri'], 'mime': prepared[idx]['mime']}
+                for idx in range(min(len(img_refs), len(prepared)))
+            ] or img_refs
+            payload[-1]['content'] = _vision_content(full_text, wire_img_refs)
+            self._retry_image_input = (user_id, full_text, wire_img_refs)
 
         self._show_chat()
         rows = list(self._session.get('messages') or [])
         if len(rows) >= 2:
-            self._bind_bubble(self.chat.append_message(rows[-2]))
+            user_row = dict(rows[-2])
+            if live_attachments:
+                user_row['attachments'] = live_attachments
+            self._bind_bubble(self.chat.append_message(user_row))
         pending_bubble = self.chat.append_message(rows[-1])
         self._bind_bubble(pending_bubble)
         self.controller.attach(pending_bubble)
         self._reload_sessions()
+        self._refresh_context_meter()
         self._start_worker(payload, model)
 
     def _start_worker(self, messages, model):
@@ -1191,6 +1487,7 @@ class ModelChatPanel(QWidget):
                     bubble.set_perf_stats(perf_stats, zh=(self.language == 'zh'), live=False)
         if hasattr(self, 'llm_banner'):
             self.llm_banner.clear_banner()
+        self._refresh_context_meter()
 
     def _on_chat_fail(self, message: str, *, diagnostic=None):
         if self._stop_requested:
@@ -1198,7 +1495,7 @@ class ModelChatPanel(QWidget):
         from tools.llm_health import classify_llm_error
         reason = redact_error(message)
         diag = diagnostic or classify_llm_error(message=reason)
-        display_text = diag.format_message(self.language) if diag.is_outage else reason
+        display_text = diag.format_message(self.language) if (diag.is_outage or diag.status_code == 413) else reason
         if self._session and self._pending_id:
             updated = update_message(
                 self._session.get('id'), self._pending_id,
@@ -1292,16 +1589,52 @@ class ModelChatPanel(QWidget):
         if had_images:
             zh = self.language == 'zh'
             cached = self._retry_image_input
-            if cached is None or cached[0] != user_id:
-                show_warning(self, '请重新附加原图片' if zh else 'Attach the original images again',
-                             '原图片当前不可用。请重新添加图片并发送原问题。' if zh else
-                             'The original images are unavailable. Attach them and send the question again.')
-                return
+            if cached is not None and cached[0] == user_id:
+                _, prompt, images = cached
+            else:
+                att_imgs = [
+                    a for a in (user.get('attachments') or [])
+                    if isinstance(a, dict) and a.get('kind') == 'image'
+                    and str(a.get('path') or '').strip() and os.path.isfile(str(a.get('path') or '').strip())
+                ]
+                if not att_imgs:
+                    show_warning(self, '请重新附加原图片' if zh else 'Attach the original images again',
+                                 '原图片当前不可用。请重新添加图片并发送原问题。' if zh else
+                                 'The original images are unavailable. Attach them and send the question again.')
+                    return
+                if not model.get('supports_vision'):
+                    show_warning(self, '请选择支持视觉的模型' if zh else 'Select a vision model',
+                                 '重试原问题需要识别图片。' if zh else 'Retrying this question requires image input.')
+                    return
+                from ui.chat_kit.attachments import prepare_vision_data_uris
+                prepared = prepare_vision_data_uris(
+                    [str(a['path']) for a in att_imgs],
+                    max_total_raw_bytes=MAX_VISION_WIRE_RAW_BYTES,
+                )
+                if len(prepared) != len(att_imgs):
+                    show_warning(self, '请重新附加原图片' if zh else 'Attach the original images again',
+                                 '原图片读取失败。请重新添加图片并发送原问题。' if zh else
+                                 'Failed to read the original images. Attach them and send again.')
+                    return
+                images = [
+                    {
+                        'name': str(att_imgs[i].get('name') or os.path.basename(str(att_imgs[i]['path']))),
+                        'path': str(att_imgs[i]['path']),
+                        'size': int(att_imgs[i].get('size') or 0),
+                        'data_uri': prepared[i]['data_uri'],
+                        'mime': prepared[i]['mime'],
+                    }
+                    for i in range(len(att_imgs))
+                ]
+                clean_disp = str(user.get('display_content') or '').strip()
+                if clean_disp:
+                    prompt = clean_disp
+                elif footer.startswith('(已附加图片: [') and footer.endswith('])'):
+                    prompt = prompt[:len(prompt) - len(footer)].rstrip()
             if not model.get('supports_vision'):
                 show_warning(self, '请选择支持视觉的模型' if zh else 'Select a vision model',
                              '重试原问题需要识别图片。' if zh else 'Retrying this question requires image input.')
                 return
-            _, prompt, images = cached
         if not prompt and not images:
             return
         request = self._prepare_chat_request([*messages[:user_index], {**user, 'content': prompt}], regenerate=True)

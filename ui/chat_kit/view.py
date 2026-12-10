@@ -32,6 +32,7 @@ class ChatView(QScrollArea):
     artifact_open_requested = pyqtSignal(str)
     artifact_reveal_requested = pyqtSignal(str)
     artifact_preview_requested = pyqtSignal(str)
+    artifact_diff_requested = pyqtSignal(str)
 
     def __init__(self, parent=None, *, sql_actions: bool = False):
         super().__init__(parent)
@@ -123,6 +124,7 @@ class ChatView(QScrollArea):
         bubble.artifact_open_requested.connect(self.artifact_open_requested.emit)
         bubble.artifact_reveal_requested.connect(self.artifact_reveal_requested.emit)
         bubble.artifact_preview_requested.connect(self.artifact_preview_requested.emit)
+        bubble.artifact_diff_requested.connect(self.artifact_diff_requested.emit)
         if self._sql_actions:
             mid = bubble.message_id
             bubble.apply_sql_requested.connect(self.apply_sql_requested.emit)

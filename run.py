@@ -1,6 +1,16 @@
 # -*- coding: utf-8 -*-
 import sys
 import os
+
+# 独立子进程 Windows 原生文件选择框入口：必须在导入 PyQt6 / QtWebEngine 之前直接分流，
+# 避免加载 Chromium 导致同进程 COM 0x8001010e 冲突，并跳过单实例守卫与主窗口初始化。
+if len(sys.argv) >= 2 and sys.argv[1] == '--win-file-dialog':
+    _early_dir = os.path.dirname(os.path.abspath(__file__))
+    if _early_dir not in sys.path:
+        sys.path.insert(0, _early_dir)
+    from ui._win_native_dialog import main as _win_file_dialog_main
+    sys.exit(_win_file_dialog_main())
+
 import ctypes
 from PyQt6.QtWidgets import QApplication
 from PyQt6.QtGui import QFont, QIcon

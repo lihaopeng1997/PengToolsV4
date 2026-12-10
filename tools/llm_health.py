@@ -150,6 +150,9 @@ _INLINE_TOKEN_RE = re.compile(
 )
 
 
+_HTML_TAG_RE = re.compile(r'<[^>]+>')
+
+
 def _redact_detail(text: str, *, max_chars: int = 240) -> str:
     raw = str(text or '').strip()
     if not raw:
@@ -160,6 +163,10 @@ def _redact_detail(text: str, *, max_chars: int = 240) -> str:
     except Exception:
         pass
     raw = _INLINE_TOKEN_RE.sub('[***]', raw)
+    # Strip raw HTML gateway pages (e.g. Nginx 413/502/504 HTML) into readable plain text
+    if '<html' in raw.lower() or '<body' in raw.lower() or '<title' in raw.lower():
+        raw = re.sub(r'<head\b[^>]*>.*?</head>', ' ', raw, flags=re.I | re.S)
+        raw = _HTML_TAG_RE.sub(' ', raw)
     raw = re.sub(r'\s+', ' ', raw).strip()
     if len(raw) > max_chars:
         raw = raw[:max_chars - 1].rstrip() + '…'
@@ -317,10 +324,26 @@ def classify_llm_error(
             retryable=False,
         )
 
-    # 6. 上下文超限 (400 / 413 / 422)
+    # 6. 请求体 / 上下文超限 (400 / 413 / 422)
     if _is_context_overflow(code, combined):
         suffix = f'（HTTP {code}）' if code else ''
         suffix_en = f' (HTTP {code})' if code else ''
+        is_gateway_body_limit = (
+            code == 413
+            and any(k in low for k in ('request entity too large', 'payload too large', 'nginx', 'client_max_body_size'))
+        )
+        if is_gateway_body_limit:
+            return LlmDiagnostic(
+                kind=ERR_CONTEXT_OVERFLOW,
+                title_zh=f'单次请求体积超出内网网关限制{suffix}',
+                title_en=f'Request body too large for gateway{suffix_en}',
+                guidance_zh='常见原因为图片载荷或超长历史触发网关体积上限（如 Nginx 默认 1 MB）。请减少单轮图片数量、新建对话，或联系运维调大网关 client_max_body_size。',
+                guidance_en='The gateway rejected the payload size (e.g. Nginx default 1 MB limit). Attach fewer images, start a new chat, or ask ops to raise client_max_body_size.',
+                status_code=code,
+                detail=detail,
+                is_outage=False,
+                retryable=False,
+            )
         return LlmDiagnostic(
             kind=ERR_CONTEXT_OVERFLOW,
             title_zh=f'对话上下文超出模型上限{suffix}',

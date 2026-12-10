@@ -114,15 +114,21 @@ def size_dialog_button(
     height: int = DIALOG_BUTTON_H,
     min_w: int = DIALOG_BUTTON_MIN_W,
 ) -> None:
-    """设置弹窗操作按钮的标准紧凑尺寸与角色主题。"""
+    """设置弹窗操作按钮的标准紧凑尺寸与角色主题：短文案保底 72px，长文案完整展示绝不裁切。"""
     if button is None:
         return
     from ui.design_system import apply_button
+    from ui.field_metrics import fit_button_min_width
     apply_button(button, role, compact=True)
+    button.setProperty('dialogAction', True)
     button.setFixedHeight(height)
-    button.setMinimumWidth(min_w)
     button.setMaximumWidth(16777215)
-    button.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+    button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+    style = button.style()
+    if style is not None:
+        style.unpolish(button)
+        style.polish(button)
+    fit_button_min_width(button, min_w)
 
 
 def localize_button_box(box: QDialogButtonBox, language: str = 'zh', **overrides) -> QDialogButtonBox:

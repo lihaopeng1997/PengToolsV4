@@ -297,6 +297,7 @@ class MessageBubble(QWidget):
     artifact_open_requested = pyqtSignal(str)
     artifact_reveal_requested = pyqtSignal(str)
     artifact_preview_requested = pyqtSignal(str)
+    artifact_diff_requested = pyqtSignal(str)
     rollback_requested = pyqtSignal(str)
 
     def __init__(self, message: dict, parent=None, *, sql_actions: bool = False):
@@ -383,12 +384,34 @@ class MessageBubble(QWidget):
         self.rollback_btn.clicked.connect(self._emit_rollback)
         self.rollback_btn.hide()
         if user:
-            self.user_text = QLabel(str(self.message.get('content') or ''))
+            raw_attachments = self.message.get('attachments')
+            self.attachment_strip = None
+            has_attachments = isinstance(raw_attachments, list) and len(raw_attachments) > 0
+            if has_attachments:
+                from ui.chat_kit.attachments import MessageAttachmentStrip
+                self.attachment_strip = MessageAttachmentStrip(
+                    raw_attachments,
+                    workspace_dir=str(self.message.get('workspace_dir') or ''),
+                    on_dark_bubble=True,
+                    parent=self.card,
+                )
+                box.addWidget(self.attachment_strip)
+            if 'display_content' in self.message and self.message.get('display_content') is not None:
+                visible_user_text = str(self.message.get('display_content') or '')
+            else:
+                visible_user_text = str(self.message.get('content') or '')
+                if has_attachments and visible_user_text:
+                    lines = visible_user_text.splitlines()
+                    if lines and lines[-1].startswith('(已附加图片: [') and lines[-1].endswith('])'):
+                        visible_user_text = '\n'.join(lines[:-1]).rstrip()
+            self.user_text = QLabel(visible_user_text)
             self.user_text.setTextFormat(Qt.TextFormat.PlainText)
             self.user_text.setObjectName('chat-user-text')
             self.user_text.setWordWrap(True)
             self.user_text.setMinimumWidth(0)
             self.user_text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            if has_attachments and not visible_user_text.strip():
+                self.user_text.hide()
             box.addWidget(self.user_text)
             self.thinking.hide()
             self.copy_btn.hide()
@@ -462,16 +485,19 @@ class MessageBubble(QWidget):
         raw = self.user_text.text() or ''
         fm = self.user_text.fontMetrics()
         longest = max((fm.horizontalAdvance(line) for line in raw.splitlines()), default=0) + 8
-        if longest <= max_text_w and '\n' not in raw:
+        strip = getattr(self, 'attachment_strip', None)
+        att_w = strip.preferred_content_width() if strip is not None else 0
+        needed_inner = max(longest, att_w)
+        if needed_inner <= max_text_w and '\n' not in raw and att_w == 0:
             self.user_text.setWordWrap(False)
             self.user_text.setMinimumWidth(0)
             self.user_text.setMaximumWidth(max_text_w)
             self.card.setMinimumWidth(0)
             self.card.setMaximumWidth(max_card)
-        elif longest <= max_text_w:
+        elif needed_inner <= max_text_w:
             self.user_text.setWordWrap(False)
-            self.user_text.setFixedWidth(longest)
-            self.card.setFixedWidth(longest + 24)
+            self.user_text.setFixedWidth(max(1, needed_inner))
+            self.card.setFixedWidth(needed_inner + 24)
         else:
             self.user_text.setWordWrap(True)
             self.user_text.setFixedWidth(max_text_w)
@@ -543,39 +569,76 @@ class MessageBubble(QWidget):
             self._artifacts_host.hide()
             self._sync_assistant_width()
             return
-        header = QLabel('生成 / 修改的文件' if zh else 'Generated / modified files')
+        from PyQt6.QtCore import QSize
+        from ui.file_icons import file_type_icon
+
+        total_add = sum(int(a.get('added') or 0) for a in items)
+        total_del = sum(int(a.get('removed') or 0) for a in items)
+        head_row = QHBoxLayout()
+        head_row.setContentsMargins(0, 0, 0, 2)
+        head_row.setSpacing(6)
+        header = QLabel(
+            f'本轮文件变更 · {len(items)} 个文件' if zh else f'Turn file changes · {len(items)}'
+        )
         header.setObjectName('field-hint')
-        self._artifacts_layout.addWidget(header)
+        head_row.addWidget(header, 0)
+        if total_add > 0:
+            add_sum = QLabel(f'+{total_add}')
+            add_sum.setStyleSheet('QLabel { color: #15803D; font-size: 11px; font-weight: 700; background: transparent; }')
+            head_row.addWidget(add_sum, 0)
+        if total_del > 0:
+            del_sum = QLabel(f'-{total_del}')
+            del_sum.setStyleSheet('QLabel { color: #BE123C; font-size: 11px; font-weight: 700; background: transparent; }')
+            head_row.addWidget(del_sum, 0)
+        head_row.addStretch(1)
+        head_wrap = QWidget(self._artifacts_host)
+        head_wrap.setLayout(head_row)
+        self._artifacts_layout.addWidget(head_wrap)
+
         for art in items[:12]:
             rel_path = str(art.get('path') or '').strip()
             action = str(art.get('action') or '').strip()
+            status_code = str(art.get('status') or '').strip().upper()
+            added_n = int(art.get('added') or 0)
+            removed_n = int(art.get('removed') or 0)
             exists = bool(art.get('exists', True))
-            ext = rel_path.rsplit('.', 1)[-1].lower() if '.' in rel_path else ''
-            icon = {
-                'html': '🌐', 'htm': '🌐',
-                'xlsx': '📊', 'xlsm': '📊', 'xls': '📊', 'csv': '📊',
-                'docx': '📝', 'doc': '📝', 'md': '📝', 'txt': '📝',
-                'sql': '🗄',
-                'pptx': '📽', 'ppt': '📽',
-                'pdf': '📕',
-                'png': '🖼', 'jpg': '🖼', 'jpeg': '🖼', 'svg': '🖼',
-            }.get(ext, '📄')
+
             row_frame = QFrame(self._artifacts_host)
             row_frame.setObjectName('chat-artifact-row')
             row_frame.setStyleSheet(
-                'QFrame#chat-artifact-row { background: #F7F5FD; border: 1px solid #E4DDF7; border-radius: 7px; }'
+                'QFrame#chat-artifact-row { background: #F7F5FD; border: 1px solid #E4DDF7; border-radius: 8px; }'
             )
             row_l = QHBoxLayout(row_frame)
             row_l.setContentsMargins(8, 4, 6, 4)
             row_l.setSpacing(6)
 
-            open_btn = QPushButton(f'{icon} {rel_path}')
+            ico_lbl = QLabel(row_frame)
+            ico_lbl.setPixmap(file_type_icon(rel_path, is_dir=False).pixmap(QSize(15, 15)))
+            ico_lbl.setFixedSize(16, 16)
+            ico_lbl.setStyleSheet('background: transparent; border: none;')
+            row_l.addWidget(ico_lbl, 0)
+
+            if status_code in ('A', 'M', 'D'):
+                st_fg, st_bg = (
+                    ('#15803D', '#E6F9EC') if status_code == 'A'
+                    else (('#BE123C', '#FFE8EC') if status_code == 'D' else ('#B45309', '#FEF3C7'))
+                )
+                st_lbl = QLabel(status_code, row_frame)
+                st_lbl.setFixedSize(17, 17)
+                st_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                st_lbl.setStyleSheet(
+                    f'QLabel {{ background: {st_bg}; color: {st_fg}; border-radius: 4px; '
+                    f'font-size: 10px; font-weight: 700; }}'
+                )
+                row_l.addWidget(st_lbl, 0)
+
+            open_btn = QPushButton(rel_path)
             open_btn.setObjectName('chat-artifact-link')
             open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             open_btn.setFlat(True)
             open_btn.setStyleSheet(
                 'QPushButton#chat-artifact-link { text-align: left; border: none; background: transparent; '
-                'color: #4D3BBD; font-weight: 600; padding: 2px 4px; }'
+                'color: #4D3BBD; font-weight: 600; padding: 2px 2px; }'
                 'QPushButton#chat-artifact-link:hover { text-decoration: underline; color: #37279A; }'
             )
             open_btn.setToolTip(
@@ -587,11 +650,34 @@ class MessageBubble(QWidget):
             open_btn.clicked.connect(lambda _checked=False, p=rel_path: self.artifact_open_requested.emit(p))
             row_l.addWidget(open_btn, 1)
 
-            if action:
+            if added_n > 0:
+                a_lbl = QLabel(f'+{added_n}')
+                a_lbl.setStyleSheet('QLabel { color: #15803D; font-size: 11px; font-weight: 700; background: transparent; }')
+                row_l.addWidget(a_lbl, 0)
+            if removed_n > 0:
+                d_lbl = QLabel(f'-{removed_n}')
+                d_lbl.setStyleSheet('QLabel { color: #BE123C; font-size: 11px; font-weight: 700; background: transparent; }')
+                row_l.addWidget(d_lbl, 0)
+            if action and not (added_n or removed_n):
                 badge = QLabel(action)
                 badge.setObjectName('field-hint')
                 badge.setStyleSheet('QLabel { color: #6E6885; font-size: 11px; padding: 0 4px; }')
                 row_l.addWidget(badge, 0)
+
+            diff_btn = QPushButton('查看差异' if zh else 'Diff')
+            diff_btn.setObjectName('chat-artifact-diff-btn')
+            diff_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            diff_btn.setStyleSheet(
+                'QPushButton#chat-artifact-diff-btn {'
+                '  background: #EEE9FF; color: #503DBE; border: 1px solid #D4C8FA;'
+                '  border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 600;'
+                '}'
+                'QPushButton#chat-artifact-diff-btn:hover {'
+                '  background: #6C58D9; color: #FFFFFF; border-color: #6C58D9;'
+                '}'
+            )
+            diff_btn.clicked.connect(lambda _checked=False, p=rel_path: self.artifact_diff_requested.emit(p))
+            row_l.addWidget(diff_btn, 0)
 
             preview_btn = QPushButton('预览' if zh else 'Preview')
             preview_btn.setObjectName('chat-copy-btn')

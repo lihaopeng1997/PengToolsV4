@@ -1131,7 +1131,7 @@ class SqlToolPanel(QWidget):
         self.delete_sys_btn.clicked.connect(self._delete_system)
         buttons.addWidget(self.delete_sys_btn)
         for _btn in (self.add_sys_btn, self.save_sys_btn, self.delete_sys_btn):
-            _btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+            _btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         buttons.addStretch()
         layout.addLayout(buttons)
         layout.addStretch()

@@ -209,6 +209,39 @@ def _clean_native_tool_calls(raw_calls) -> list[dict] | None:
     return cleaned
 
 
+def _clean_user_attachments(raw) -> list[dict]:
+    """Keep lightweight workspace attachment metadata on user turns (no base64 blobs)."""
+    if not isinstance(raw, list):
+        return []
+    cleaned: list[dict] = []
+    for item in raw[:16]:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get('kind') or 'file').strip().lower()
+        if kind not in ('image', 'file'):
+            kind = 'file'
+        name = str(item.get('name') or '').strip()
+        rel = str(item.get('rel') or '').strip()
+        path = str(item.get('path') or '').strip()
+        if not name:
+            name = os.path.basename(rel or path)
+        if not name:
+            continue
+        entry: dict = {'kind': kind, 'name': name[:260]}
+        if rel:
+            entry['rel'] = rel[:1024]
+        if path:
+            entry['path'] = path[:1024]
+        if item.get('badge'):
+            entry['badge'] = str(item['badge']).strip()[:48]
+        for int_key in ('size', 'est_tokens'):
+            val = item.get(int_key)
+            if isinstance(val, int) and val > 0:
+                entry[int_key] = val
+        cleaned.append(entry)
+    return cleaned
+
+
 def _clean_message(raw) -> dict | None:
     """Keep public conversation fields and validated native tool-call data."""
     if not isinstance(raw, dict):
@@ -228,6 +261,11 @@ def _clean_message(raw) -> dict | None:
             value = raw.get(key)
             if isinstance(value, str) and value.strip():
                 cleaned[key] = value.strip()
+        atts = _clean_user_attachments(raw.get('attachments'))
+        if atts:
+            cleaned['attachments'] = atts
+        if 'display_content' in raw and raw.get('display_content') is not None:
+            cleaned['display_content'] = str(raw.get('display_content') or '')
     if role == 'assistant':
         cp_run_id = raw.get('checkpoint_run_id')
         if isinstance(cp_run_id, str) and cp_run_id.strip():

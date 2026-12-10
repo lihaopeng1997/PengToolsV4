@@ -805,7 +805,7 @@ class QuickJotPopup(QWidget):
 
         self.close_btn = QPushButton()
         self.close_btn.setObjectName('floating-icon-btn')
-        self.close_btn.setFixedSize(26, 26)
+        self.close_btn.setFixedSize(28, 28)
         self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         apply_icon(self.close_btn, 'close', size=15)

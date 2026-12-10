@@ -327,6 +327,8 @@ class PrismTitleBar(QFrame):
         """Reflect host pin state without emitting a new request."""
 
         value = bool(pinned)
+        if self.pin_button.isChecked() == value:
+            return
         blocked = self.pin_button.blockSignals(True)
         self.pin_button.setChecked(value)
         self.pin_button.blockSignals(blocked)
@@ -393,7 +395,7 @@ class PrismTitleBar(QFrame):
             button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
             button.setMenu(menu)
             button.setProperty("class", "prism-menu")
-            button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.setAccessibleName(key)
             button.setToolTip(key)
@@ -475,7 +477,7 @@ class PrismTitleBar(QFrame):
         button.setFixedSize(WINDOW_BUTTON_SIZE)
         button.setText(text)
         button.setAutoRaise(True)
-        button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         button.setProperty("keyboardFocus", False)
         button.setCursor(Qt.CursorShape.PointingHandCursor)
         button.setToolTip(tooltip)

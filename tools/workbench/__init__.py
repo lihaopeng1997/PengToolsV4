@@ -49,6 +49,8 @@ from .sandbox import (
     MAX_TOOL_ROUNDS,
     MAX_VISION_ATTACHMENTS_PER_TURN,
     MAX_VISION_ATTACHMENT_BYTES,
+    MAX_VISION_TOTAL_BYTES,
+    MAX_VISION_WIRE_RAW_BYTES,
     SENSITIVE_FILE_PATTERNS,
     TOOL_ID_PREFIX,
     UNKNOWN_TOOL,
@@ -56,7 +58,12 @@ from .sandbox import (
     space_or_root,
     validate_path,
 )
-from .tools_media import encode_image_data_url, inspect_image_metadata
+from .tools_media import (
+    encode_image_data_url,
+    has_valid_image_signature,
+    inspect_image_metadata,
+    resolve_vision_image_path,
+)
 
 __all__ = [
     'DOCUMENT_EXTENSIONS',
@@ -79,6 +86,8 @@ __all__ = [
     'MAX_TOOL_ROUNDS',
     'MAX_VISION_ATTACHMENTS_PER_TURN',
     'MAX_VISION_ATTACHMENT_BYTES',
+    'MAX_VISION_TOTAL_BYTES',
+    'MAX_VISION_WIRE_RAW_BYTES',
     'MultiEditAttemptResult',
     'PathGrantMap',
     'ProgrammingToolRegistry',
@@ -97,10 +106,12 @@ __all__ = [
     'build_workspace_snapshot_context',
     'encode_image_data_url',
     'execute_tool',
+    'has_valid_image_signature',
     'inspect_image_metadata',
     'normalize_tool_call',
     'parse_tool_calls',
     'recover_text_tool_calls',
+    'resolve_vision_image_path',
     'run_agent_loop',
     'space_or_root',
     'validate_path',

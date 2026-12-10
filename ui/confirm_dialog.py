@@ -39,8 +39,24 @@ def _is_delete_confirmation(confirm_text, title) -> bool:
     return any(hint in combined for hint in _DELETE_CONFIRM_HINTS)
 
 
-def _add_scrollable_message(root, message, *, max_width=336, max_scroll_height=240):
-    """Keep long notices readable without blowing up short 1-line notices."""
+def _measure_wrapped_text_height(label: QLabel, text: str, max_width: int) -> int:
+    """Estimate wrapped QLabel height robustly across Windows DirectWrite & DPI scales."""
+    label.ensurePolished()
+    safe_w = max(140, int(max_width))
+    fm = label.fontMetrics()
+    line_h = max(22, fm.lineSpacing() + 2, fm.height() + 4)
+    hfw = label.heightForWidth(safe_w)
+    flags = int(Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+    rect_h = fm.boundingRect(0, 0, safe_w, 10000, flags, str(text or '')).height()
+    # DirectWrite/CJK font ascent+descent on Windows often renders slightly taller than
+    # single-pass heightForWidth; add a small vertical cushion so short notices never clip.
+    base_h = max(line_h, hfw, rect_h)
+    cushion = 12 if base_h > line_h else 8
+    return base_h + cushion
+
+
+def _add_scrollable_message(root, message, *, max_width=336, max_scroll_height=260):
+    """Keep long notices readable without clipping or spawning scrollbars on short notices."""
     label = QLabel(message)
     label.setTextFormat(Qt.TextFormat.PlainText)
     label.setObjectName('confirm-message')
@@ -48,17 +64,21 @@ def _add_scrollable_message(root, message, *, max_width=336, max_scroll_height=2
     label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
     label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
     scroll = QScrollArea()
+    scroll.setObjectName('confirm-message-scroll')
     scroll.setWidgetResizable(True)
     scroll.setFrameShape(QFrame.Shape.NoFrame)
     scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
     scroll.setWidget(label)
-    scroll.setStyleSheet('QScrollArea { background: transparent; border: none; }')
+    scroll.setStyleSheet('QScrollArea#confirm-message-scroll { background: transparent; border: none; }')
+    if scroll.viewport() is not None:
+        scroll.viewport().setObjectName('confirm-message-viewport')
+        scroll.viewport().setAutoFillBackground(False)
+        scroll.viewport().setStyleSheet('QWidget#confirm-message-viewport { background: transparent; }')
     root.addWidget(scroll, 1)
-    label.ensurePolished()
-    line_h = max(20, label.fontMetrics().height() + 2)
-    text_height = max(line_h, label.heightForWidth(max_width) + 2)
+    text_height = _measure_wrapped_text_height(label, message, max_width)
     label.setMinimumHeight(text_height)
-    visible_h = min(max_scroll_height, text_height + 2)
+    visible_h = min(max_scroll_height, text_height + 4)
     scroll.setMinimumHeight(visible_h)
     scroll.setMaximumHeight(max_scroll_height)
     return scroll, visible_h
@@ -71,6 +91,23 @@ def _dialog_is_zh(parent):
             return language == 'zh'
         parent = parent.parentWidget()
     return True
+
+
+def _dialog_footer_min_width(footer_buttons, spacing: int = 8, *, chrome_margin: int = 76) -> int:
+    """按底部所有按钮的实际未裁切宽度计算弹窗所需的最小总宽。"""
+    if not footer_buttons:
+        return 0
+    total = 0
+    for btn in footer_buttons:
+        if btn is None:
+            continue
+        btn.ensurePolished()
+        guard = getattr(btn, '_min_width_guard', None)
+        if guard is not None:
+            guard.sync()
+        needed = max(btn.sizeHint().width(), btn.minimumWidth())
+        total += needed
+    return total + max(0, len(footer_buttons) - 1) * max(0, int(spacing)) + int(chrome_margin)
 
 
 class _GlassPrismDialog(QDialog):
@@ -131,7 +168,8 @@ class _GlassPrismDialog(QDialog):
         self._glass_titlebar = titlebar
 
         body = QFrame(shell)
-        body.setStyleSheet('QFrame { background: transparent; border: none; }')
+        body.setObjectName('glass-dialog-body')
+        body.setStyleSheet('QFrame#glass-dialog-body { background: transparent; border: none; }')
         body_layout = QVBoxLayout(body)
         body_layout.setContentsMargins(*margins)
         body_layout.setSpacing(spacing)
@@ -245,10 +283,19 @@ class ConfirmActionDialog(_GlassPrismDialog):
             message_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             card_layout.addWidget(message_label)
             self.message_scroll = QScrollArea()
+            self.message_scroll.setObjectName('confirm-message-scroll')
             self.message_scroll.setWidgetResizable(True)
             self.message_scroll.setFrameShape(QFrame.Shape.NoFrame)
             self.message_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            self.message_scroll.setStyleSheet('QScrollArea { background: transparent; border: none; }')
+            self.message_scroll.setStyleSheet(
+                'QScrollArea#confirm-message-scroll { background: transparent; border: none; }'
+            )
+            if self.message_scroll.viewport() is not None:
+                self.message_scroll.viewport().setObjectName('confirm-message-viewport')
+                self.message_scroll.viewport().setAutoFillBackground(False)
+                self.message_scroll.viewport().setStyleSheet(
+                    'QWidget#confirm-message-viewport { background: transparent; }'
+                )
             self.message_scroll.setWidget(card)
             root.addWidget(self.message_scroll, 1)
 
@@ -300,16 +347,7 @@ class ConfirmActionDialog(_GlassPrismDialog):
         root.addWidget(footer)
         self.cancel_button.setFocus()
         self.ensurePolished()
-        for btn in footer_buttons:
-            btn.ensurePolished()
-            hint_w = btn.sizeHint().width() + 12
-            if hint_w > btn.minimumWidth():
-                btn.setMinimumWidth(hint_w)
-        footer_needed = (
-            sum(btn.minimumWidth() for btn in footer_buttons)
-            + buttons.spacing() * max(0, len(footer_buttons) - 1)
-            + 72
-        )
+        footer_needed = _dialog_footer_min_width(footer_buttons, buttons.spacing(), chrome_margin=76)
         base_w = 560 if is_long_preview else (420 if len(msg_text) > 90 else 390)
         target_w = max(base_w, footer_needed)
         if is_long_preview:
@@ -319,16 +357,19 @@ class ConfirmActionDialog(_GlassPrismDialog):
             self.message_scroll.setMaximumHeight(280)
             natural_height = 88 + max(40, header_band.sizeHint().height()) + preview_h + 24 + 44
         else:
-            text_width = max(120, target_w - 36 - 26)
-            text_height = max(message_label.fontMetrics().height() + 2, message_label.heightForWidth(text_width) + 2)
+            text_width = max(160, target_w - 24 - 2 - 36 - 26 - 8)
+            text_height = _measure_wrapped_text_height(message_label, msg_text, text_width)
             message_label.setMinimumHeight(text_height)
-            card_h = text_height + 22
+            card_h = text_height + 24
             card.setMinimumHeight(card_h)
             visible_scroll = min(240, card_h)
             self.message_scroll.setMinimumHeight(visible_scroll)
             self.message_scroll.setMaximumHeight(260)
-            natural_height = 68 + max(34, header_band.sizeHint().height()) + 10 + visible_scroll + 10 + 44
-        clamp_dialog_geometry(self, target_w, natural_height, min_width=min(target_w, 360), min_height=160)
+            natural_height = 104 + max(34, header_band.sizeHint().height()) + 10 + visible_scroll + 10 + 44
+        if self.layout() is not None:
+            self.layout().activate()
+            natural_height = max(natural_height, self.layout().totalHeightForWidth(target_w))
+        clamp_dialog_geometry(self, target_w, natural_height, min_width=min(target_w, max(384, footer_needed)), min_height=188)
 
     def _accept_scope_all(self):
         self.scope_all = True
@@ -512,36 +553,43 @@ class CloseActionDialog(QDialog):
 
 
 class AppNoticeDialog(_GlassPrismDialog):
-    """统一成功 / 提示 / 警告弹窗：紧凑对齐，短提示小巧利落、长错误自动滚动。"""
+    """统一成功 / 提示 / 警告弹窗：紧凑对齐，短提示清晰完整、长错误自动滚动。"""
 
     def __init__(self, title, message, kind='info', parent=None, button_text=None):
         super().__init__(parent)
         msg_str = str(message or '').strip()
         is_long = len(msg_str) > 85 or '\n' in msg_str
-        target_w = 444 if is_long else 380
-        clamp_dialog_geometry(self, target_w, min_width=344, min_height=168)
-        root = self._init_glass_shell(title, margins=(16, 14, 16, 14), spacing=10)
+        target_w = 480 if is_long else 436
+        clamp_dialog_geometry(self, target_w, min_width=396, min_height=196)
+        root = self._init_glass_shell(title, margins=(18, 16, 18, 16), spacing=12)
 
         body_row = QHBoxLayout()
         body_row.setContentsMargins(0, 0, 0, 0)
-        body_row.setSpacing(10)
-        badge = make_badge_label(kind if kind in ('info', 'success', 'warning', 'error') else 'info', size=30, icon_size=16)
+        body_row.setSpacing(12)
+        badge = make_badge_label(
+            kind if kind in ('info', 'success', 'warning', 'error') else 'info',
+            size=32,
+            icon_size=17,
+        )
         body_row.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
 
         content_col = QVBoxLayout()
         content_col.setContentsMargins(0, 1, 0, 0)
-        content_col.setSpacing(4)
+        content_col.setSpacing(6)
         title_label = QLabel(title)
         title_label.setObjectName('confirm-title')
         title_label.setWordWrap(True)
         content_col.addWidget(title_label)
         text_height = 0
+        # 扣除：外层阴影边距(24) + 壳边框(2) + 内边距(36) + 图标(32) + 间距(12) + 富余(10)
+        msg_max_w = max(180, target_w - 116)
         if msg_str:
+            self.ensurePolished()
             self.message_scroll, text_height = _add_scrollable_message(
                 content_col,
                 msg_str,
-                max_width=target_w - 32 - 42,
-                max_scroll_height=240,
+                max_width=msg_max_w,
+                max_scroll_height=260,
             )
         body_row.addLayout(content_col, 1)
         root.addLayout(body_row, 1)
@@ -549,7 +597,7 @@ class AppNoticeDialog(_GlassPrismDialog):
         footer = QFrame(self)
         footer.setObjectName('dialog-footer')
         buttons = QHBoxLayout(footer)
-        buttons.setContentsMargins(0, 2, 0, 0)
+        buttons.setContentsMargins(0, 4, 0, 0)
         buttons.setSpacing(8)
         buttons.addStretch()
         self.ok_button = QPushButton(button_text if button_text is not None else ('知道了' if _dialog_is_zh(parent) else 'OK'))
@@ -561,10 +609,17 @@ class AppNoticeDialog(_GlassPrismDialog):
         root.addWidget(footer)
         self.ok_button.setFocus()
         self.ensurePolished()
-        title_h = max(22, title_label.sizeHint().height())
-        content_h = max(32, title_h + (4 + text_height if msg_str else 0))
-        natural_h = 88 + content_h + 10 + 38
-        clamp_dialog_geometry(self, target_w, natural_h, min_width=344, min_height=168)
+        footer_needed = _dialog_footer_min_width([self.ok_button], buttons.spacing(), chrome_margin=76)
+        target_w = max(target_w, footer_needed)
+        title_h = max(24, title_label.heightForWidth(msg_max_w), title_label.sizeHint().height())
+        content_h = max(36, title_h + (6 + text_height if msg_str else 0))
+        footer_h = max(36, footer.sizeHint().height())
+        # 外层边距(26) + 边框(2) + 标题栏(36) + body 上下边距(32) + spacing(12) + 富余(10) = 118
+        natural_h = 118 + content_h + footer_h
+        if self.layout() is not None:
+            self.layout().activate()
+            natural_h = max(natural_h, self.layout().totalHeightForWidth(target_w))
+        clamp_dialog_geometry(self, target_w, natural_h, min_width=max(396, footer_needed), min_height=196)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -752,9 +807,16 @@ class UnexpectedErrorDialog(_GlassPrismDialog):
 
         self.ok_button.setFocus()
         self.ensurePolished()
-        root.activate()
-        natural_h = max(168, root.totalHeightForWidth(target_w))
-        clamp_dialog_geometry(self, target_w, natural_h, min_width=380, min_height=168)
+        footer_btns = [b for b in (self.open_log_button, self.copy_button, self.ok_button) if b is not None]
+        footer_needed = _dialog_footer_min_width(footer_btns, buttons.spacing(), chrome_margin=88)
+        target_w = max(target_w, footer_needed)
+        if self.layout() is not None:
+            self.layout().activate()
+            natural_h = max(228, self.layout().totalHeightForWidth(target_w))
+        else:
+            root.activate()
+            natural_h = max(228, root.totalHeightForWidth(target_w) + 68)
+        clamp_dialog_geometry(self, target_w, natural_h, min_width=max(404, footer_needed), min_height=228)
 
     def _open_log_dir(self):
         if self._log_dir and os.path.isdir(self._log_dir):
@@ -817,7 +879,10 @@ class NextStepDialog(_GlassPrismDialog):
 
         text_height = 0
         if message:
-            self.message_scroll, text_height = _add_scrollable_message(root, message, max_width=target_w - 38)
+            self.ensurePolished()
+            self.message_scroll, text_height = _add_scrollable_message(
+                root, message, max_width=max(180, target_w - 72),
+            )
 
         footer = QFrame(self)
         footer.setObjectName('dialog-footer')
@@ -833,28 +898,45 @@ class NextStepDialog(_GlassPrismDialog):
         button_row.addWidget(later)
 
         self._action_buttons = []
+        has_recommended = recommended is not None and any(aid == recommended for aid, _lbl, _p in actions)
+        primary_chosen = False
         for action_id, label, is_primary in actions:
             button = QPushButton(label)
-            role = 'primary' if (is_primary or action_id == recommended) else 'secondary'
+            use_primary = (action_id == recommended) if has_recommended else bool(is_primary and not primary_chosen)
+            role = 'primary' if use_primary else 'secondary'
             size_dialog_button(button, role)
             if role == 'primary':
                 button.setObjectName('primary-btn')
+                primary_chosen = True
             else:
                 button.setObjectName('btn-secondary')
             button.setAutoDefault(False)
             button.clicked.connect(lambda _checked=False, value=action_id: self._choose(value))
             button_row.addWidget(button)
             self._action_buttons.append(button)
-            if action_id == recommended or is_primary:
+            if use_primary:
                 button.setDefault(True)
                 button.setFocus()
         root.addWidget(footer)
-        if not any(action_id == recommended or is_primary for action_id, _label, is_primary in actions):
+        if not primary_chosen:
             later.setDefault(True)
             later.setFocus()
         self.ensurePolished()
-        natural_h = 92 + max(24, header_band.sizeHint().height()) + (8 + text_height if message else 0) + 8 + 38
-        clamp_dialog_geometry(self, target_w, natural_h, min_width=384, min_height=188)
+        footer_buttons = [later, *self._action_buttons]
+        footer_needed = _dialog_footer_min_width(footer_buttons, button_row.spacing(), chrome_margin=76)
+        target_w = max(target_w, footer_needed)
+        if message and hasattr(self, 'message_scroll') and self.message_scroll is not None:
+            msg_lbl = self.message_scroll.widget()
+            if isinstance(msg_lbl, QLabel):
+                text_height = _measure_wrapped_text_height(msg_lbl, message, max(180, target_w - 72))
+                msg_lbl.setMinimumHeight(text_height)
+                visible_h = min(220, text_height + 4)
+                self.message_scroll.setMinimumHeight(visible_h)
+        natural_h = 114 + max(24, header_band.sizeHint().height()) + (8 + text_height if message else 0) + 8 + 40
+        if self.layout() is not None:
+            self.layout().activate()
+            natural_h = max(natural_h, self.layout().totalHeightForWidth(target_w))
+        clamp_dialog_geometry(self, target_w, natural_h, min_width=max(396, footer_needed), min_height=196)
 
     def showEvent(self, event):
         super().showEvent(event)

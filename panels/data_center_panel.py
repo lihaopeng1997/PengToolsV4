@@ -803,6 +803,7 @@ class DataCenterPanel(QWidget):
         for button in (self.new_btn, self.connection_menu_btn):
             button.setParent(self.catalog_pane)
             apply_button(button, "ghost", compact=True)
+            button.setProperty("iconSquare", True)
             button.setFixedWidth(28)
             button.setFixedHeight(28)
             catalog_head.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -2407,7 +2408,7 @@ class DataCenterPanel(QWidget):
         dialog.setObjectName("workspace-manual-disposition-dialog")
         dialog.setWindowTitle("关闭工作区" if zh else "Close workspace")
         dialog.setMinimumWidth(400)
-        dialog.setMaximumWidth(460)
+        dialog.setMaximumWidth(720)
         dialog.selected_action = None
 
         layout = QVBoxLayout(dialog)

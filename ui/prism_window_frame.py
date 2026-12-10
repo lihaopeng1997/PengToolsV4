@@ -624,6 +624,49 @@ def restore_window_preserving_state(window: QWidget | None) -> None:
     window.activateWindow()
 
 
+def set_window_topmost_no_flicker(window: QWidget, pinned: bool) -> bool:
+    """Toggle Win32 WS_EX_TOPMOST in-place via SetWindowPos without hiding/recreating HWND.
+
+    Returns True when the native Win32 Z-order update succeeded in-place (zero window flash).
+    Returns False on non-Windows, offscreen platforms, or hidden/uncreated windows so the
+    caller can fall back to Qt's ``setWindowFlag(WindowStaysOnTopHint, ...)``.
+    """
+    if not IS_WINDOWS or window is None:
+        return False
+    if not window.isVisible():
+        return False
+    try:
+        hwnd_int = int(window.winId() or 0)
+    except Exception:
+        return False
+    if not hwnd_int:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        is_window = user32.IsWindow
+        is_window.argtypes = [ctypes.c_void_p]
+        is_window.restype = ctypes.c_bool
+        hwnd = ctypes.c_void_p(hwnd_int)
+        if not is_window(hwnd):
+            return False
+        set_pos = user32.SetWindowPos
+        set_pos.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+        ]
+        set_pos.restype = ctypes.c_bool
+        hwnd_insert_after = ctypes.c_void_p(-1 if pinned else -2)  # HWND_TOPMOST / HWND_NOTOPMOST
+        swp_flags = 0x0001 | 0x0002 | 0x0010  # SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+        return bool(set_pos(hwnd, hwnd_insert_after, 0, 0, 0, 0, swp_flags))
+    except Exception:
+        return False
+
+
 __all__ = [
     "HTCAPTION",
     "HTCLIENT",
@@ -651,5 +694,6 @@ __all__ = [
     "native_window_rect",
     "restore_window_preserving_state",
     "screen_point_from_lparam",
+    "set_window_topmost_no_flicker",
     "work_area_at",
 ]

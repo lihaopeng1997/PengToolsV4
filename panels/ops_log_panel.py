@@ -17,26 +17,12 @@ from PyQt6.QtCore import QFileInfo, QSize, Qt, QObject, QThread, QTimer, pyqtSig
 from PyQt6.QtGui import QFont, QIcon, QKeySequence, QShortcut, QTextCursor
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-    QFileIconProvider, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog,
+    QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QPlainTextEdit,
     QPushButton, QSplitter, QTabWidget, QTableWidget, QTableWidgetItem, QToolButton,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-# 延迟初始化，避免导入期创建 Qt GUI 对象及 Windows Shell 扩展探测
-_REMOTE_FILE_ICON_PROVIDER = None
-
-
-def _get_remote_file_icon_provider() -> QFileIconProvider:
-    global _REMOTE_FILE_ICON_PROVIDER
-    if _REMOTE_FILE_ICON_PROVIDER is None:
-        provider = QFileIconProvider()
-        try:
-            provider.setOptions(QFileIconProvider.Option.DontUseCustomDirectoryIcons)
-        except Exception:
-            pass
-        _REMOTE_FILE_ICON_PROVIDER = provider
-    return _REMOTE_FILE_ICON_PROVIDER
 _PREVIEW_MAX_BYTES = 256 * 1024
 _PREVIEW_MAX_LINE_CHARS = 2000
 _PREVIEW_MAX_LINES = 2000
@@ -3085,9 +3071,10 @@ class OpsLogPanel(QWidget):
             b.setObjectName('ops-compact-btn')
             b.setFixedHeight(26)
             if b is self.path_refresh_btn:
+                b.setProperty('iconSquare', True)
                 b.setFixedWidth(28)
             else:
-                b.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+                b.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             path_row.addWidget(b, 0)
         path_row.addStretch(1)
         rb.addLayout(path_row)
@@ -5011,11 +4998,12 @@ class OpsLogPanel(QWidget):
 
     # ── 远端目录 ────────────────────────────────────────
     def _remote_entry_icon(self, entry: dict) -> QIcon:
-        """系统标准文件夹/文件图标，避免触发 Windows Shell 扩展探测。"""
-        provider = _get_remote_file_icon_provider()
-        if entry.get('is_dir'):
-            return provider.icon(QFileIconProvider.IconType.Folder)
-        return provider.icon(QFileIconProvider.IconType.File)
+        """零 COM 矢量文件分类图标，避免触发 Windows Shell 扩展探测。"""
+        from ui.file_icons import file_type_icon
+        return file_type_icon(
+            str(entry.get('name') or entry.get('path') or ''),
+            is_dir=bool(entry.get('is_dir')),
+        )
 
     def _remote_entry_type_label(self, entry: dict) -> str:
         zh = self.language == 'zh'

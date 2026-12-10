@@ -13,10 +13,66 @@ from .sandbox import (
     MAX_IMAGE_FILE_SIZE,
     MAX_INLINE_IMAGE_DATA_URL_BYTES,
     MAX_VISION_ATTACHMENT_BYTES,
+    MAX_VISION_TOTAL_BYTES,
+    MAX_VISION_WIRE_RAW_BYTES,
     _file_fingerprint,
+    _is_sensitive_credential_file,
+    _is_within_workspace,
     _publish_staged_file,
     validate_path,
 )
+
+
+def has_valid_image_signature(raw: bytes) -> bool:
+    """校验字节流头部是否匹配受支持的真实图片格式（PNG/JPEG/GIF/WebP/BMP）。"""
+    if not raw or len(raw) < 2:
+        return False
+    if raw.startswith(b'\x89PNG\r\n\x1a\n'):
+        return True
+    if raw.startswith(b'\xff\xd8\xff'):
+        return True
+    if raw[:6] in (b'GIF87a', b'GIF89a'):
+        return True
+    if len(raw) >= 12 and raw[:4] == b'RIFF' and raw[8:12] == b'WEBP':
+        return True
+    if raw.startswith(b'BM'):
+        return True
+    return False
+
+
+def resolve_vision_image_path(raw_path: str, workspace_dir: str = '') -> tuple[bool, str, bool, str]:
+    """解析用户主动附带的视觉图片路径（允许工作区外本地图片，同时阻断敏感凭据与非法扩展名）。
+
+    返回 ``(ok, resolved_path, inside_workspace, error)``。
+    注意：Agent 自身工具 ``read_image`` 仍强制走 ``validate_path`` 工作区沙箱，不受此函数影响。
+    """
+    text = str(raw_path or '').strip()
+    if not text:
+        return False, '', False, '图片路径为空'
+    ws = str(workspace_dir or '').strip()
+    if not os.path.isabs(text):
+        if not ws:
+            return False, '', False, '相对路径图片缺少工作区根目录'
+        ok, resolved, err = validate_path(text, ws)
+        if not ok:
+            return False, '', False, err
+        if not os.path.isfile(resolved):
+            return False, '', False, f'图片文件不存在: {text}'
+        ext = os.path.splitext(resolved)[1].lower()
+        if ext not in IMAGE_EXTENSIONS:
+            return False, '', False, f'不支持的图片格式: {ext or "(无扩展名)"}'
+        return True, resolved, True, ''
+
+    resolved = os.path.realpath(text)
+    if _is_sensitive_credential_file(text, resolved):
+        return False, '', False, '禁止读取敏感凭据或密钥文件'
+    if not os.path.isfile(resolved):
+        return False, '', False, f'图片文件不存在: {os.path.basename(text)}'
+    ext = os.path.splitext(resolved)[1].lower()
+    if ext not in IMAGE_EXTENSIONS:
+        return False, '', False, f'不支持的图片格式: {ext or "(无扩展名)"}'
+    inside = bool(ws and os.path.isdir(ws) and _is_within_workspace(resolved, os.path.realpath(ws)))
+    return True, resolved, inside, ''
 
 
 def _detect_image_mime(ext: str, raw: bytes) -> str:
@@ -101,10 +157,56 @@ def inspect_image_metadata(raw: bytes, ext: str = '') -> dict:
     }
 
 
+def _compress_image_bytes_pillow(raw: bytes, target_bytes: int, max_edge: int = 1600) -> tuple[bytes, str] | None:
+    """Optional non-Qt Pillow fallback for headless/runtime callers when image exceeds wire budget."""
+    try:
+        import io
+        from PIL import Image
+    except Exception:
+        return None
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            im.load()
+            if im.mode in ('RGBA', 'LA') or (im.mode == 'P' and 'transparency' in im.info):
+                bg = Image.new('RGB', im.size, (255, 255, 255))
+                rgba = im.convert('RGBA')
+                bg.paste(rgba, mask=rgba.split()[-1])
+                base_rgb = bg
+            else:
+                base_rgb = im.convert('RGB')
+            ladder = [
+                (max_edge, 82),
+                (max_edge, 72),
+                (1280, 74),
+                (1280, 62),
+                (1024, 66),
+                (1024, 54),
+                (800, 58),
+                (800, 46),
+                (640, 48),
+                (512, 42),
+            ]
+            for edge, quality in ladder:
+                cand = base_rgb
+                if max(cand.width, cand.height) > edge:
+                    cand = base_rgb.copy()
+                    cand.thumbnail((edge, edge))
+                buf = io.BytesIO()
+                cand.save(buf, format='JPEG', quality=quality, optimize=True)
+                out = buf.getvalue()
+                if out and len(out) <= target_bytes:
+                    return out, 'image/jpeg'
+    except Exception:
+        return None
+    return None
+
+
 def encode_image_data_url(
     resolved_path: str,
     *,
     max_bytes: int = MAX_VISION_ATTACHMENT_BYTES,
+    max_wire_raw_bytes: int | None = None,
+    require_magic: bool = True,
 ) -> dict:
     """读取已校验路径的本地图片并编码为 OpenAI Vision 兼容 data URL。"""
     if not os.path.isfile(resolved_path):
@@ -127,16 +229,28 @@ def encode_image_data_url(
         return {'ok': False, 'error': f'读取图片失败: {exc}'}
     if len(raw) > max_bytes:
         return {'ok': False, 'error': f'图片超过大小上限（{max_bytes // 1024}KB）'}
+    if require_magic and not has_valid_image_signature(raw):
+        return {'ok': False, 'error': '文件内容不是有效的 PNG/JPG/WebP/GIF/BMP 图片'}
     meta = inspect_image_metadata(raw, ext)
-    b64 = base64.b64encode(raw).decode('ascii')
+    wire_raw = raw
+    wire_mime = meta['mime']
+    compressed = False
+    if max_wire_raw_bytes is not None and max_wire_raw_bytes > 0 and len(wire_raw) > max_wire_raw_bytes:
+        comp = _compress_image_bytes_pillow(wire_raw, max_wire_raw_bytes)
+        if comp is not None:
+            wire_raw, wire_mime = comp
+            compressed = True
+    b64 = base64.b64encode(wire_raw).decode('ascii')
     return {
         'ok': True,
-        'mime': meta['mime'],
+        'mime': wire_mime,
         'width': meta['width'],
         'height': meta['height'],
         'size': meta['size'],
+        'wire_size': len(wire_raw),
+        'compressed': compressed,
         'sha256': hashlib.sha256(raw).hexdigest(),
-        'data_url': f"data:{meta['mime']};base64,{b64}",
+        'data_url': f'data:{wire_mime};base64,{b64}',
     }
 
 

@@ -16,13 +16,13 @@ import weakref
 from collections import deque
 
 from PyQt6.QtCore import (
-    QEvent, QObject, QRect, Qt, QThread, QTimer, QUrl, pyqtSignal, pyqtSlot,
+    QEvent, QObject, QPointF, QRect, QSize, Qt, QThread, QTimer, QUrl, pyqtSignal, pyqtSlot,
 )
-from PyQt6.QtGui import QDesktopServices, QKeyEvent, QTextCursor, QTextOption
+from PyQt6.QtGui import QColor, QDesktopServices, QFont, QIcon, QKeyEvent, QTextCursor, QTextOption
 from PyQt6.QtWidgets import (
     QApplication, QComboBox, QDialog, QFrame, QGridLayout,
     QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QPlainTextEdit, QPushButton,
-    QSizePolicy, QSplitter, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QSizePolicy, QSplitter, QTabWidget, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from config import load_settings
@@ -45,7 +45,11 @@ from tools.agent_runtime import (
     IMAGE_EXTENSIONS,
     MAX_VISION_ATTACHMENTS_PER_TURN,
     MAX_VISION_ATTACHMENT_BYTES,
+    MAX_VISION_TOTAL_BYTES,
+    MAX_VISION_WIRE_RAW_BYTES,
     WHITELIST_EXTENSIONS,
+    has_valid_image_signature,
+    resolve_vision_image_path,
 )
 from tools.intranet_llm import list_enabled_items
 from tools.sql_guard import redact_error
@@ -478,7 +482,7 @@ class _WorkbenchWorker(QThread):
                  messages, tool_calls, plan_confirm, confirm_cb, progress_cb,
                  *, task_id, workspace_id, conversation_id, cancellation,
                  model_adapter=None, memory_binding=None, context_memory=None,
-                 image_attachments=None, confirm_file_cb=None, skill_snapshot=None,
+                 image_attachments=None, image_data_urls=None, confirm_file_cb=None, skill_snapshot=None,
                  raw_user_prompt=None, checkpoint=None, approval_policy=None):
         super().__init__()
         self.task_id = task_id
@@ -500,6 +504,7 @@ class _WorkbenchWorker(QThread):
         self.memory_binding = memory_binding
         self.context_memory = context_memory
         self.image_attachments = list(image_attachments or [])
+        self.image_data_urls = list(image_data_urls or [])
         self.skill_snapshot = skill_snapshot
         self.checkpoint = checkpoint
         self.failure_reason = ''
@@ -551,6 +556,8 @@ class _WorkbenchWorker(QThread):
                 kwargs['memory_cb'] = lambda value: setattr(self, 'context_memory', value)
             if self.image_attachments and 'image_attachments' in params:
                 kwargs['image_attachments'] = list(self.image_attachments)
+            if self.image_data_urls and 'image_data_urls' in params:
+                kwargs['image_data_urls'] = list(self.image_data_urls)
             if self.skill_snapshot is not None:
                 kwargs['skill_snapshot'] = self.skill_snapshot
             if self.raw_user_prompt is not None and 'raw_user_prompt' in params:
@@ -582,6 +589,25 @@ class _AgentPingWorker(QThread):
     def run(self):
         from tools.intranet_llm import ping_model
         self.completed.emit(ping_model(self.cfg))
+
+
+class _WorkspaceChangesWorker(QThread):
+    """Scan workspace Agent checkpoints + Git/SVN file diffs off the GUI thread."""
+
+    completed = pyqtSignal(int, str, object)  # (generation, workspace_dir, WorkspaceChangeSummary)
+
+    def __init__(self, generation: int, workspace_dir: str, parent=None):
+        super().__init__(parent)
+        self._gen = int(generation)
+        self._workspace_dir = str(workspace_dir or '')
+
+    def run(self):
+        from tools.workbench.workspace_changes import WorkspaceChangeSummary, collect_workspace_changes
+        try:
+            summary = collect_workspace_changes(self._workspace_dir)
+        except Exception as exc:
+            summary = WorkspaceChangeSummary(workspace_dir=self._workspace_dir, error=str(exc))
+        self.completed.emit(self._gen, self._workspace_dir, summary)
 
 
 class AgentWorkbenchPanel(QWidget):
@@ -621,6 +647,10 @@ class AgentWorkbenchPanel(QWidget):
         self._context_budget_state = None
         self._conflict_count = 0
         self._conflict_viewer = None
+        self._changes_scan_gen = 0
+        self._changes_worker = None
+        self._stale_changes_workers: list[QThread] = []
+        self._pending_diff_select_rel = ''
         self._setup_ui()
         self._progress_timer = QTimer(self)
         self._progress_timer.setInterval(40)
@@ -673,7 +703,18 @@ class AgentWorkbenchPanel(QWidget):
         size_enum_combo(self.exec_mode_combo, min_w=100, max_w=160)
         self.exec_mode_combo.currentIndexChanged.connect(self._on_exec_mode_changed)
 
-        # 顶部细标题条：当前对话标题；模型与执行方式在输入框底栏（大模型桌面端习惯）
+        # 顶部细标题条：侧栏折叠开关 + 当前对话标题；模型与执行方式在输入框底栏（大模型桌面端习惯）
+        self.sidebar_toggle_btn = QToolButton(self)
+        self.sidebar_toggle_btn.setObjectName('agent-sidebar-toggle')
+        self.sidebar_toggle_btn.setText('◧')
+        self.sidebar_toggle_btn.setFixedSize(28, 28)
+        self.sidebar_toggle_btn.setCheckable(True)
+        self.sidebar_toggle_btn.setChecked(True)
+        self.sidebar_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sidebar_toggle_btn.setToolTip('收起 / 展开工作区侧栏')
+        self.sidebar_toggle_btn.clicked.connect(self._toggle_sidebar)
+        top.addWidget(self.sidebar_toggle_btn, 0)
+
         self.thread_title = QLabel()
         self.thread_title.setObjectName('agent-thread-title')
         self.thread_title.setMinimumWidth(0)
@@ -682,8 +723,9 @@ class AgentWorkbenchPanel(QWidget):
         self.header_dir_btn = QPushButton()
         apply_button(self.header_dir_btn, 'ghost', compact=True)
         self.header_dir_btn.setObjectName('agent-header-dir-btn')
-        self.header_dir_btn.setMinimumWidth(72)
-        self.header_dir_btn.setMaximumWidth(260)
+        self.header_dir_btn.setMinimumWidth(88)
+        self.header_dir_btn.setMaximumWidth(280)
+        self.header_dir_btn.setIconSize(QSize(15, 15))
         self.header_dir_btn.clicked.connect(self._bind_directory)
         top.addWidget(self.header_dir_btn)
 
@@ -692,6 +734,16 @@ class AgentWorkbenchPanel(QWidget):
         self.diagnostics_btn.setToolTip('只读排障：选择场景、日志材料与代码根，外发前必须确认')
         self.diagnostics_btn.clicked.connect(self._open_intranet_diagnostics)
         top.addWidget(self.diagnostics_btn)
+
+        self.changes_toggle_btn = QPushButton()
+        self.changes_toggle_btn.setObjectName('agent-changes-toggle-btn')
+        self.changes_toggle_btn.setProperty('hasChanges', False)
+        self.changes_toggle_btn.setCheckable(True)
+        self.changes_toggle_btn.setChecked(False)
+        self.changes_toggle_btn.setFixedHeight(28)
+        self.changes_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.changes_toggle_btn.clicked.connect(self._toggle_changes_panel)
+        top.addWidget(self.changes_toggle_btn)
 
         self.context_toggle_btn = QPushButton()
         apply_button(self.context_toggle_btn, 'ghost', compact=True)
@@ -709,7 +761,9 @@ class AgentWorkbenchPanel(QWidget):
         top.addWidget(self.conflicts_btn)
 
         self.new_btn = QPushButton()
-        apply_button(self.new_btn, 'ghost', compact=True)
+        self.new_btn.setObjectName('agent-new-ws-ghost')
+        self.new_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.new_btn.setFixedHeight(24)
         self.new_btn.clicked.connect(self._new_workspace)
 
         root.addWidget(toolbar)
@@ -720,49 +774,56 @@ class AgentWorkbenchPanel(QWidget):
         split.setHandleWidth(16)
         split.setProperty('prismGutter', True)
 
-        # 左栏：空间 / 对话管理树（支持右键管理）
+        # 左栏：DeepSeek / 现代本地工作台风格（主动作 → 搜索 → 工作区树 → 底部目录卡片）
         left_card = QFrame()
         left_card.setObjectName('agent-space-card')
         self.space_card = left_card
         left_l = QVBoxLayout(left_card)
-        left_l.setContentsMargins(8, 8, 8, 8)
-        left_l.setSpacing(6)
+        left_l.setContentsMargins(10, 10, 10, 10)
+        left_l.setSpacing(8)
 
         # 顶部「＋ 新对话」：在当前工作区新开对话（无工作区时先建工作区）
         self.new_ws_btn = QPushButton()
         apply_button(self.new_ws_btn, 'secondary', compact=False)
         self.new_ws_btn.setObjectName('agent-new-chat-btn')
         self.new_ws_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.new_ws_btn.setFixedHeight(34)
         self.new_ws_btn.setMinimumWidth(0)
-        self.new_ws_btn.setSizePolicy(QSizePolicy.Policy.Ignored, self.new_ws_btn.sizePolicy().verticalPolicy())
+        self.new_ws_btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.new_ws_btn.clicked.connect(self._new_conversation)
         self.space_new_btn = self.new_ws_btn
         left_l.addWidget(self.new_ws_btn)
 
+        self.space_search = QLineEdit()
+        self.space_search.setObjectName('agent-space-search')
+        self.space_search.setClearButtonEnabled(True)
+        self.space_search.setFixedHeight(30)
+        self.space_search.setMinimumWidth(0)
+        self.space_search.textChanged.connect(self._filter_space_tree)
+        left_l.addWidget(self.space_search)
+
         left_head = QHBoxLayout()
-        left_head.setContentsMargins(2, 6, 0, 0)
+        left_head.setContentsMargins(4, 2, 2, 0)
+        left_head.setSpacing(4)
         self.space_title = QLabel()
-        self.space_title.setObjectName('field-hint')
+        self.space_title.setObjectName('agent-space-section-title')
         self.space_title.setMinimumWidth(0)
         self.space_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         left_head.addWidget(self.space_title, 1)
-        left_head.addWidget(self.new_btn)
+        left_head.addWidget(self.new_btn, 0)
         left_l.addLayout(left_head)
 
         self.space_tree = QTreeWidget()
         self.space_tree.setObjectName('agent-space-tree')
         self.space_tree.setHeaderHidden(True)
-        self.space_tree.setIndentation(12)
+        self.space_tree.setIndentation(14)
+        self.space_tree.setIconSize(QSize(16, 16))
+        self.space_tree.setUniformRowHeights(True)
+        self.space_tree.setAnimated(True)
         self.space_tree.setRootIsDecorated(True)
         self.space_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.space_tree.customContextMenuRequested.connect(self._on_space_tree_menu)
         self.space_tree.itemClicked.connect(self._on_space_clicked)
-        self.space_search = QLineEdit()
-        self.space_search.setObjectName('agent-space-search')
-        self.space_search.setClearButtonEnabled(True)
-        self.space_search.setMinimumWidth(0)
-        self.space_search.textChanged.connect(self._filter_space_tree)
-        left_l.addWidget(self.space_search)
         left_l.addWidget(self.space_tree, 1)
         self.space_empty = QLabel()
         self.space_empty.setObjectName('field-hint')
@@ -771,20 +832,58 @@ class AgentWorkbenchPanel(QWidget):
         self.space_empty.hide()
         left_l.addWidget(self.space_empty, 1)
 
-        ws_manage_row = QHBoxLayout()
-        self.bind_dir_btn = QPushButton()
-        apply_button(self.bind_dir_btn, 'secondary', compact=True)
-        self.bind_dir_btn.clicked.connect(self._bind_directory)
-        ws_manage_row.addWidget(self.bind_dir_btn)
+        # 底部工作区目录卡片：图标 + 文件夹名 + 打开/更换按钮 + 单行省略完整路径
+        self.workspace_dir_card = QFrame(left_card)
+        self.workspace_dir_card.setObjectName('agent-workspace-card')
+        self.workspace_dir_card.setProperty('bound', False)
+        dir_card_l = QVBoxLayout(self.workspace_dir_card)
+        dir_card_l.setContentsMargins(10, 8, 8, 8)
+        dir_card_l.setSpacing(4)
 
-        self.dir_label = QLabel()
-        self.dir_label.setObjectName('field-hint')
+        dir_top = QHBoxLayout()
+        dir_top.setContentsMargins(0, 0, 0, 0)
+        dir_top.setSpacing(6)
+
+        self.dir_icon_label = QLabel(self.workspace_dir_card)
+        self.dir_icon_label.setFixedSize(16, 16)
+        self.dir_icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        dir_top.addWidget(self.dir_icon_label, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.dir_name_label = QLabel(self.workspace_dir_card)
+        self.dir_name_label.setObjectName('agent-workspace-dir-name')
+        self.dir_name_label.setMinimumWidth(0)
+        self.dir_name_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        dir_top.addWidget(self.dir_name_label, 1, Qt.AlignmentFlag.AlignVCenter)
+
+        self.open_dir_btn = QToolButton(self.workspace_dir_card)
+        self.open_dir_btn.setObjectName('agent-open-dir-btn')
+        self.open_dir_btn.setFixedSize(24, 24)
+        self.open_dir_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.open_dir_btn.setToolTip('在资源管理器中打开目录')
+        from ui.icons import qicon as _ui_qicon
+        self.open_dir_btn.setIcon(_ui_qicon('external-open', size=13))
+        self.open_dir_btn.setIconSize(QSize(13, 13))
+        self.open_dir_btn.clicked.connect(self._open_bound_directory)
+        self.open_dir_btn.hide()
+        dir_top.addWidget(self.open_dir_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.bind_dir_btn = QPushButton(self.workspace_dir_card)
+        self.bind_dir_btn.setObjectName('agent-bind-dir-btn')
+        self.bind_dir_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.bind_dir_btn.setFixedHeight(24)
+        self.bind_dir_btn.clicked.connect(self._bind_directory)
+        dir_top.addWidget(self.bind_dir_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        dir_card_l.addLayout(dir_top)
+
+        self.dir_label = QLabel(self.workspace_dir_card)
+        self.dir_label.setObjectName('agent-workspace-dir-path')
         self.dir_label.setMinimumWidth(0)
-        self.dir_label.setMaximumWidth(240)
-        self.dir_label.setWordWrap(True)
+        self.dir_label.setWordWrap(False)
+        self.dir_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.dir_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        ws_manage_row.addWidget(self.dir_label, 1)
-        left_l.addLayout(ws_manage_row)
+        dir_card_l.addWidget(self.dir_label)
+
+        left_l.addWidget(self.workspace_dir_card, 0)
         split.addWidget(left_card)
 
         # 中栏：消息流 + 自适应高度输入框
@@ -806,6 +905,7 @@ class AgentWorkbenchPanel(QWidget):
         self.scroll.artifact_open_requested.connect(self._open_workspace_artifact)
         self.scroll.artifact_reveal_requested.connect(self._reveal_workspace_artifact)
         self.scroll.artifact_preview_requested.connect(self._preview_workspace_artifact)
+        self.scroll.artifact_diff_requested.connect(self._show_artifact_diff)
         # 空对话时的上手引导（有消息后自动隐藏）
         from ui.page_chrome import make_empty_state
         self.thread_empty = make_empty_state(
@@ -871,6 +971,11 @@ class AgentWorkbenchPanel(QWidget):
         composer_l.setContentsMargins(12, 10, 12, 10)
         composer_l.setSpacing(6)
 
+        from ui.chat_kit.attachments import ComposerAttachmentStrip
+        self.attachment_strip = ComposerAttachmentStrip(composer_container)
+        self.attachment_strip.remove_requested.connect(self._remove_attachment)
+        composer_l.addWidget(self.attachment_strip)
+
         self.attachment_bar = QLabel()
         self.attachment_bar.setObjectName('field-hint')
         self.attachment_bar.setWordWrap(True)
@@ -891,15 +996,24 @@ class AgentWorkbenchPanel(QWidget):
         self.context_budget_label.hide()
         composer_l.addWidget(self.context_budget_label)
 
-        self.input = QPlainTextEdit()
+        from ui.chat_kit.composer import (
+            ChatComposerInput,
+            ModelPillButton,
+            install_autogrow_plain_edit,
+            install_composer_drop_target,
+        )
+        self.input = ChatComposerInput()
         self.input.setObjectName('agent-composer-input')
         self.input.setFrameShape(QFrame.Shape.NoFrame)
         self.input.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
-        from ui.chat_kit.composer import ModelPillButton, install_autogrow_plain_edit
+        self.input.images_pasted.connect(self._on_images_pasted)
+        self.input.files_dropped.connect(self._on_files_dropped)
+        install_composer_drop_target(composer_container, self._on_files_dropped)
         install_autogrow_plain_edit(self.input, min_height=46, max_height=168)
         install_ime_enter_guard(self.input, self._on_action_clicked)
         from ui.text_actions import install_text_actions
         install_text_actions(self.input, language=lambda: self.language)
+        self.input.textChanged.connect(self._on_composer_draft_changed)
         composer_l.addWidget(self.input, 0)
 
         send_row = QHBoxLayout()
@@ -911,14 +1025,14 @@ class AgentWorkbenchPanel(QWidget):
         self.add_attachment_btn.setText('+')
         self.add_attachment_btn.setFixedSize(28, 28)
         self.add_attachment_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.add_attachment_btn.setToolTip('新建对话 / 添加工作区文件或图片引用')
+        self.add_attachment_btn.setToolTip('新建对话 / 添加文件或图片（支持 Ctrl+V 粘贴截图）')
         self.add_attachment_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.add_attachment_btn.setObjectName('chat-attach-btn')
         self.add_attachment_btn.setAccessibleName('对话与附件菜单')
         attach_menu = QMenu(self.add_attachment_btn)
         self.new_conv_action = attach_menu.addAction('新建对话', self._new_conversation)
         self.add_file_ref_action = attach_menu.addAction('添加工作区内文件引用', self._pick_workspace_file_ref)
-        self.add_image_ref_action = attach_menu.addAction('添加图片分析 (PNG/JPG)…', self._pick_workspace_image_ref)
+        self.add_image_ref_action = attach_menu.addAction('添加图片（最多 4 张，≤3MB）…', self._pick_workspace_image_ref)
         attach_menu.addSeparator()
         self.clear_ref_action = attach_menu.addAction('清空附件', self._clear_attachments)
         self.skill_menu = attach_menu.addMenu('使用技能' if self.language == 'zh' else 'Use skill')
@@ -932,6 +1046,11 @@ class AgentWorkbenchPanel(QWidget):
             composer_container,
             extra_menu_builder=self._populate_model_popup_extras,
         )
+        self.exec_mode_pill = QPushButton(composer_container)
+        self.exec_mode_pill.setObjectName('agent-exec-mode-pill')
+        self.exec_mode_pill.setFixedHeight(28)
+        self.exec_mode_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.exec_mode_pill.clicked.connect(self._cycle_exec_mode)
         self.exec_mode_combo.currentIndexChanged.connect(lambda *_: self._sync_model_pill_mode())
 
         self.send_hint = QLabel(self)
@@ -955,6 +1074,7 @@ class AgentWorkbenchPanel(QWidget):
 
         send_row.addWidget(self.add_attachment_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         send_row.addWidget(self.model_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        send_row.addWidget(self.exec_mode_pill, 0, Qt.AlignmentFlag.AlignVCenter)
         send_row.addStretch(1)
         send_row.addWidget(self.context_meter_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         send_row.addWidget(self.send_btn, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -972,22 +1092,33 @@ class AgentWorkbenchPanel(QWidget):
         center_l.addWidget(composer_host, 0)
         split.addWidget(center_host)
 
-        # 右栏：Context 面板（项目文件树 + 预览，可折叠/拖拽）
+        # 右栏：Codex 风格双页签审查面板（变更审查 Diff | 项目文件 + 预览）
         self.context_panel = QFrame()
         self.context_panel.setObjectName('agent-context-card')
         context_l = QVBoxLayout(self.context_panel)
         context_l.setContentsMargins(8, 8, 8, 8)
-        context_l.setSpacing(4)
+        context_l.setSpacing(6)
+
+        self.inspector_tabs = QTabWidget(self.context_panel)
+        self.inspector_tabs.setObjectName('agent-inspector-tabs')
+        self.inspector_tabs.setDocumentMode(True)
+
+        from ui.chat_kit.diff_panel import WorkspaceChangesWidget
+        self.changes_panel = WorkspaceChangesWidget(self.inspector_tabs, language=self.language)
+        self.changes_panel.refresh_requested.connect(lambda: self._refresh_workspace_changes(force=True))
+        self.changes_panel.open_file_requested.connect(self._open_workspace_artifact)
+        self.changes_panel.reveal_file_requested.connect(self._reveal_workspace_artifact)
+        self.changes_panel.rollback_run_requested.connect(self._rollback_run_changes)
 
         self.context_split = QSplitter(Qt.Orientation.Vertical)
         self.context_split.setChildrenCollapsible(False)
-        self.context_split.setHandleWidth(16)
+        self.context_split.setHandleWidth(12)
         self.context_split.setProperty('prismGutter', True)
 
         # 项目文件树
         tree_box = QWidget()
         tree_l = QVBoxLayout(tree_box)
-        tree_l.setContentsMargins(0, 0, 0, 0)
+        tree_l.setContentsMargins(0, 4, 0, 0)
         tree_l.setSpacing(4)
         self.project_title = QLabel('项目文件')
         self.project_title.setObjectName('field-hint')
@@ -995,6 +1126,7 @@ class AgentWorkbenchPanel(QWidget):
         self.project_tree = QTreeWidget()
         self.project_tree.setHeaderHidden(True)
         self.project_tree.setIndentation(14)
+        self.project_tree.setIconSize(QSize(15, 15))
         self.project_tree.itemExpanded.connect(self._on_tree_item_expanded)
         self.project_tree.itemDoubleClicked.connect(self._on_tree_double_click)
         tree_l.addWidget(self.project_tree, 1)
@@ -1022,7 +1154,10 @@ class AgentWorkbenchPanel(QWidget):
             min_sizes=[100, 100],
             accessible_name='Agent 项目文件与预览分隔',
         )
-        context_l.addWidget(self.context_split, 1)
+        self.inspector_tabs.addTab(self.changes_panel, '变更审查')
+        self.inspector_tabs.addTab(self.context_split, '项目文件')
+        self.inspector_tabs.currentChanged.connect(self._sync_inspector_toggle_buttons)
+        context_l.addWidget(self.inspector_tabs, 1)
         split.addWidget(self.context_panel)
 
         split.setStretchFactor(0, 0)
@@ -1030,11 +1165,11 @@ class AgentWorkbenchPanel(QWidget):
         split.setStretchFactor(2, 0)
         install_splitter_prefs(
             split,
-            defaults=[240, 680, 280],
-            defaults_for_extent=lambda extent: [240, max(360, extent - 520), 280],
+            defaults=[240, 620, 380],
+            defaults_for_extent=lambda extent: [240, max(360, extent - 620), 380],
             page_id='agent-workbench',
             tab_id='main_v2',
-            min_sizes=[140, 360, 180],
+            min_sizes=[140, 360, 260],
             accessible_name='工作台三栏分隔',
         )
         root.addWidget(split, 1)
@@ -1068,20 +1203,29 @@ class AgentWorkbenchPanel(QWidget):
             '绑定项目目录，运行受控任务（只读写工作文件夹内文件）' if zh else
             'Bind a project folder and run controlled tasks (workspace files only)'
         )
-        self.bind_dir_btn.setText('绑定目录' if zh else 'Bind folder')
-        self.bind_dir_btn.setMinimumWidth(self.bind_dir_btn.sizeHint().width())
         ws_dir = self._workspace_session.get('workspace_dir') if self._workspace_session else ''
         self._set_workspace_dir_label(ws_dir)
+        if hasattr(self, 'sidebar_toggle_btn'):
+            self.sidebar_toggle_btn.setToolTip('收起 / 展开工作区侧栏' if zh else 'Toggle workspace sidebar')
+        if hasattr(self, 'open_dir_btn'):
+            self.open_dir_btn.setToolTip('在资源管理器中打开目录' if zh else 'Open folder in Explorer')
         self.new_ws_btn.setText('＋  新对话' if zh else '＋  New chat')
-        self.new_btn.setText('新建工作区' if zh else 'New workspace')
-        self.space_new_btn.setToolTip('新建对话' if zh else 'New conversation')
+        self.new_btn.setText('＋ 新建' if zh else '+ New')
+        self.new_btn.setToolTip('新建工作区' if zh else 'Create new workspace')
+        self.space_new_btn.setToolTip('在当前工作区新建对话' if zh else 'New conversation in current workspace')
         self.context_toggle_btn.setText('项目文件' if zh else 'Files')
         self.context_toggle_btn.setToolTip('显示/隐藏项目文件与预览面板' if zh else 'Toggle project files and preview panel')
+        if hasattr(self, 'inspector_tabs'):
+            self.inspector_tabs.setTabText(0, '变更审查' if zh else 'Changes')
+            self.inspector_tabs.setTabText(1, '项目文件' if zh else 'Files')
+        if hasattr(self, 'changes_panel'):
+            self.changes_panel.set_language(language)
+        self._update_changes_header_pill(getattr(getattr(self, 'changes_panel', None), 'summary', None))
         self._set_conflict_button_count(self._conflict_count)
         self.space_title.setText('工作区' if zh else 'Workspaces')
         if hasattr(self, 'llm_banner'):
             self.llm_banner.set_language(language)
-        self.space_search.setPlaceholderText('搜索对话…' if zh else 'Search chats…')
+        self.space_search.setPlaceholderText('搜索工作区或对话…' if zh else 'Search workspaces or chats…')
         self.space_empty.setText(
             '还没有工作区。点「新建工作区」，或直接点上方「新对话」开始。' if zh else
             'No workspace yet. Create one, or start a new chat above.'
@@ -1109,9 +1253,17 @@ class AgentWorkbenchPanel(QWidget):
         self._sync_send_hint_minimum()
         self.new_conv_action.setText('新建对话' if zh else 'New conversation')
         self.add_file_ref_action.setText('添加文件引用' if zh else 'Reference file')
-        self.add_image_ref_action.setText('添加图片分析 (PNG/JPG)…' if zh else 'Attach image (PNG/JPG)…')
+        self.add_image_ref_action.setText(
+            f'添加图片（最多 {MAX_VISION_ATTACHMENTS_PER_TURN} 张，≤{MAX_VISION_ATTACHMENT_BYTES // (1024 * 1024)}MB）…'
+            if zh else
+            f'Attach image (max {MAX_VISION_ATTACHMENTS_PER_TURN}, ≤{MAX_VISION_ATTACHMENT_BYTES // (1024 * 1024)}MB)…'
+        )
         self.clear_ref_action.setText('清空附件' if zh else 'Clear attachments')
-        self.input.setPlaceholderText('描述任务…（Enter 发送，Alt+Enter 换行）' if zh else 'Describe task… (Enter to send, Alt+Enter for newline)')
+        self.input.setPlaceholderText(
+            '描述任务…（Enter 发送，Alt+Enter 换行，支持 Ctrl+V 粘贴截图）'
+            if zh else
+            'Describe task… (Enter to send, Alt+Enter for newline, Ctrl+V paste screenshot)'
+        )
         self._update_exec_mode_options()
         if hasattr(self, 'context_meter_btn'):
             self.context_meter_btn.set_language(language)
@@ -1175,38 +1327,111 @@ class AgentWorkbenchPanel(QWidget):
             if needle and any_child:
                 top.setExpanded(True)
 
+    def _toggle_sidebar(self):
+        visible = not self.space_card.isVisible()
+        self.space_card.setVisible(visible)
+        if hasattr(self, 'sidebar_toggle_btn'):
+            self.sidebar_toggle_btn.setChecked(visible)
+
+    def _open_bound_directory(self):
+        ws_dir = str((self._workspace_session or {}).get('workspace_dir') or '').strip()
+        if ws_dir and os.path.isdir(ws_dir):
+            from PyQt6.QtGui import QDesktopServices
+            QDesktopServices.openUrl(QUrl.fromLocalFile(ws_dir))
+
+    @staticmethod
+    def _conv_dot_icon(active: bool) -> QIcon:
+        from PyQt6.QtGui import QPainter, QPixmap
+        icon = QIcon()
+        for scale in (1, 2):
+            px = 14 * scale
+            pix = QPixmap(px, px)
+            pix.fill(Qt.GlobalColor.transparent)
+            p = QPainter(pix)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor('#6C58D9' if active else '#C6BFE0'))
+            r = (3.4 if active else 2.2) * scale
+            cx = px * 0.5
+            cy = px * 0.5
+            p.drawEllipse(QPointF(cx, cy), r, r)
+            p.end()
+            if scale > 1:
+                pix.setDevicePixelRatio(float(scale))
+            icon.addPixmap(pix)
+        return icon
+
     def _set_workspace_dir_label(self, workspace_dir: str | None):
-        """Show an explicit short suffix while keeping the complete path available."""
+        """Render clean workspace directory card + header pill with crisp folder icons."""
+        from PyQt6.QtGui import QFontMetrics
+        from ui.file_icons import file_type_icon
+        from ui.icons import qicon as _ui_qicon
+
         path = str(workspace_dir or '').strip()
         zh = self.language == 'zh'
+        bound = bool(path and os.path.isdir(path))
+        has_path = bool(path)
+        folder_ico = file_type_icon('', is_dir=True) if has_path else _ui_qicon('folder-open', size=16)
+
         header_btn = getattr(self, 'header_dir_btn', None)
         if header_btn is not None:
-            if path:
+            header_btn.setIcon(folder_ico)
+            if has_path:
                 name = os.path.basename(os.path.normpath(path)) or path
-                header_btn.setText(f'📁 {name}')
-                header_btn.setToolTip(('已绑定：' if zh else 'Bound: ') + os.path.normpath(path)
-                                      + ('\n点击更换目录' if zh else '\nClick to change'))
+                fm = QFontMetrics(header_btn.font())
+                short_name = fm.elidedText(name, Qt.TextElideMode.ElideMiddle, 210)
+                header_btn.setText(short_name)
+                header_btn.setToolTip(
+                    ('已绑定项目目录：' if zh else 'Bound folder: ')
+                    + os.path.normpath(path)
+                    + ('\n点击更换工作区目录' if zh else '\nClick to change workspace folder')
+                )
             else:
-                header_btn.setText('📁 绑定项目目录' if zh else '📁 Bind folder')
+                header_btn.setText('绑定项目目录' if zh else 'Bind folder')
                 header_btn.setToolTip('选择 Agent 可读写的项目文件夹' if zh else 'Choose the project folder')
-        if not path:
-            visible = '（未绑定目录）' if zh else '(No folder bound)'
-            self.dir_label.setText(visible)
-            self.dir_label.setToolTip(visible)
+
+        if hasattr(self, 'dir_icon_label'):
+            self.dir_icon_label.setPixmap(folder_ico.pixmap(QSize(16, 16)))
+        if hasattr(self, 'workspace_dir_card'):
+            self.workspace_dir_card.setProperty('bound', has_path)
+            self.workspace_dir_card.style().unpolish(self.workspace_dir_card)
+            self.workspace_dir_card.style().polish(self.workspace_dir_card)
+        if hasattr(self, 'open_dir_btn'):
+            self.open_dir_btn.setVisible(bound)
+
+        self.bind_dir_btn.setProperty('primaryBind', not has_path)
+        self.bind_dir_btn.setText(
+            ('更换' if has_path else '绑定目录') if zh else ('Change' if has_path else 'Bind')
+        )
+        self.bind_dir_btn.setToolTip(
+            ('更换当前工作区绑定的项目目录' if has_path else '选择当前工作区的项目目录')
+            if zh else
+            ('Change workspace project folder' if has_path else 'Bind workspace project folder')
+        )
+        self.bind_dir_btn.style().unpolish(self.bind_dir_btn)
+        self.bind_dir_btn.style().polish(self.bind_dir_btn)
+
+        if not has_path:
+            if hasattr(self, 'dir_name_label'):
+                self.dir_name_label.setText('未绑定项目目录' if zh else 'No folder bound')
+                self.dir_name_label.setToolTip('')
+            hint = '点击右侧「绑定目录」指定读写范围' if zh else 'Bind a local folder to enable file tools'
+            self.dir_label.setText(hint)
+            self.dir_label.setToolTip(hint)
             return
 
         normalized = os.path.normpath(path)
-        prefix = '已绑定：' if zh else 'Bound: '
-        # A visible ellipsis makes it clear that the compact label is a suffix,
-        # not a complete path hidden by word-wrapping or elision.
-        parts = [part for part in normalized.replace('\\', '/').split('/') if part]
-        suffix = os.path.join(*parts[-2:]) if parts else normalized
-        suffix = suffix.replace('/', os.sep).replace('\\', os.sep)
-        if len(suffix) > 32:
-            suffix = f'{suffix[:14]}…{suffix[-14:]}'
-        visible = f'{prefix}…{os.sep}{suffix}' if len(normalized) > 36 else f'{prefix}{normalized}'
-        self.dir_label.setText(visible)
-        self.dir_label.setToolTip(f'{prefix}{normalized}')
+        folder_name = os.path.basename(normalized) or normalized
+        if hasattr(self, 'dir_name_label'):
+            fm_name = QFontMetrics(self.dir_name_label.font())
+            self.dir_name_label.setText(fm_name.elidedText(folder_name, Qt.TextElideMode.ElideMiddle, 128))
+            self.dir_name_label.setToolTip(normalized)
+
+        fm_path = QFontMetrics(self.dir_label.font())
+        avail_w = max(168, (self.space_card.width() - 40) if hasattr(self, 'space_card') and self.space_card.width() > 120 else 200)
+        elided_path = fm_path.elidedText(normalized, Qt.TextElideMode.ElideMiddle, avail_w)
+        self.dir_label.setText(elided_path)
+        self.dir_label.setToolTip(('已绑定目录：' if zh else 'Bound folder: ') + normalized)
 
     def _update_exec_mode_tooltips(self):
         zh = self.language == 'zh'
@@ -1225,6 +1450,7 @@ class AgentWorkbenchPanel(QWidget):
             self.exec_mode_combo.setItemData(1, tip_plan, Qt.ItemDataRole.ToolTipRole)
         current_tip = tip_plan if self._plan_confirm else tip_direct
         self.exec_mode_combo.setToolTip(current_tip)
+        self._sync_exec_mode_pill()
 
     def _intranet_plan_skip(self) -> bool:
         """Intranet mode runs directly instead of showing a plan first."""
@@ -1241,11 +1467,162 @@ class AgentWorkbenchPanel(QWidget):
             self._workspace_session['plan_confirm'] = self._plan_confirm
             save_workspace(self._workspace_session)
 
+    def _sync_exec_mode_pill(self):
+        pill = getattr(self, 'exec_mode_pill', None)
+        if pill is None:
+            return
+        zh = self.language == 'zh'
+        plan_mode = bool(self._plan_confirm)
+        pill.setText(('📋 先列计划' if plan_mode else '⚡ 直接执行') if zh else ('📋 Plan first' if plan_mode else '⚡ Auto'))
+        pill.setProperty('planMode', plan_mode)
+        pill.setToolTip(
+            (
+                '当前为「先列计划」：先输出计划再执行，点击切换为直接执行'
+                if plan_mode else
+                '当前为「直接执行」：只读操作自动运行，写入/删除仍需确认；点击切换为先列计划'
+            ) if zh else (
+                'Plan first mode; click to switch to Auto' if plan_mode else 'Auto mode; click to switch to Plan first'
+            )
+        )
+        pill.style().unpolish(pill)
+        pill.style().polish(pill)
+
+    def _cycle_exec_mode(self):
+        next_idx = 0 if self._plan_confirm else 1
+        self.exec_mode_combo.setCurrentIndex(next_idx)
+        self._sync_exec_mode_pill()
+
+    def _sync_inspector_toggle_buttons(self, *_args):
+        visible = self.context_panel.isVisible()
+        idx = self.inspector_tabs.currentIndex() if hasattr(self, 'inspector_tabs') else 1
+        if hasattr(self, 'changes_toggle_btn'):
+            self.changes_toggle_btn.setChecked(visible and idx == 0)
+        self.context_toggle_btn.setChecked(visible and idx == 1)
+
+    def _toggle_changes_panel(self, checked: bool | None = None):
+        if not hasattr(self, 'inspector_tabs'):
+            return
+        currently_showing_changes = self.context_panel.isVisible() and self.inspector_tabs.currentIndex() == 0
+        want_open = (not currently_showing_changes) if checked is None else bool(checked)
+        if want_open:
+            self.inspector_tabs.setCurrentIndex(0)
+            self.context_panel.show()
+            self._refresh_workspace_changes(force=False)
+        else:
+            self.context_panel.hide()
+        self._sync_inspector_toggle_buttons()
+
     def _toggle_context_panel(self, checked: bool | None = None):
+        if hasattr(self, 'inspector_tabs'):
+            currently_showing_files = self.context_panel.isVisible() and self.inspector_tabs.currentIndex() == 1
+            want_open = (not currently_showing_files) if checked is None else bool(checked)
+            if want_open:
+                self.inspector_tabs.setCurrentIndex(1)
+                self.context_panel.show()
+            else:
+                self.context_panel.hide()
+            self._sync_inspector_toggle_buttons()
+            return
         if checked is None:
             checked = not self.context_panel.isVisible()
         self.context_panel.setVisible(checked)
         self.context_toggle_btn.setChecked(checked)
+
+    def _update_changes_header_pill(self, summary) -> None:
+        btn = getattr(self, 'changes_toggle_btn', None)
+        if btn is None:
+            return
+        zh = self.language == 'zh'
+        count = len(summary.entries) if summary is not None else 0
+        added = int(getattr(summary, 'total_added', 0) or 0)
+        removed = int(getattr(summary, 'total_removed', 0) or 0)
+        has_changes = count > 0
+        if has_changes:
+            delta_parts = []
+            if added > 0:
+                delta_parts.append(f'+{added}')
+            if removed > 0:
+                delta_parts.append(f'-{removed}')
+            delta_str = ('  ' + ' '.join(delta_parts)) if delta_parts else ''
+            btn.setText((f'变更 {count}{delta_str}') if zh else (f'Changes {count}{delta_str}'))
+            btn.setToolTip(
+                f'当前工作区共有 {count} 个文件变更（+{added} / -{removed}），点击审查 Diff'
+                if zh else f'{count} changed files (+{added} / -{removed}); click to inspect diff'
+            )
+        else:
+            btn.setText('变更' if zh else 'Changes')
+            btn.setToolTip('查看工作区文件变动与代码 Diff' if zh else 'Inspect workspace file changes and diffs')
+        btn.setProperty('hasChanges', has_changes)
+        btn.style().unpolish(btn)
+        btn.style().polish(btn)
+
+    def _refresh_workspace_changes(self, *, force: bool = True, select_rel: str = '', auto_open_if_changed: bool = False):
+        ws_dir = str((self._workspace_session or {}).get('workspace_dir') or '').strip()
+        if not ws_dir or not os.path.isdir(ws_dir):
+            from tools.workbench.workspace_changes import WorkspaceChangeSummary
+            empty = WorkspaceChangeSummary(workspace_dir='')
+            if hasattr(self, 'changes_panel'):
+                self.changes_panel.set_summary(empty)
+            self._update_changes_header_pill(empty)
+            return
+        if select_rel:
+            self._pending_diff_select_rel = select_rel
+        self._auto_open_changes_after_scan = bool(auto_open_if_changed)
+        if not force and self._changes_worker is not None and self._changes_worker.isRunning():
+            return
+        self._changes_scan_gen += 1
+        gen = self._changes_scan_gen
+        if hasattr(self, 'changes_panel'):
+            self.changes_panel.set_loading(True)
+        if self._changes_worker is not None and self._changes_worker.isRunning():
+            self._stale_changes_workers.append(self._changes_worker)
+        worker = _WorkspaceChangesWorker(gen, ws_dir)
+        self._changes_worker = worker
+        worker.completed.connect(self._on_workspace_changes_ready, Qt.ConnectionType.QueuedConnection)
+        worker.finished.connect(lambda w=worker: self._on_changes_worker_finished(w), Qt.ConnectionType.QueuedConnection)
+        worker.start()
+
+    def _on_changes_worker_finished(self, worker: QThread):
+        if worker in self._stale_changes_workers:
+            self._stale_changes_workers.remove(worker)
+        if self._changes_worker is worker:
+            self._changes_worker = None
+        try:
+            worker.deleteLater()
+        except RuntimeError:
+            pass
+
+    def _on_workspace_changes_ready(self, gen: int, ws_dir: str, summary):
+        if self._closing or gen != self._changes_scan_gen:
+            return
+        cur_ws = str((self._workspace_session or {}).get('workspace_dir') or '').strip()
+        if cur_ws and os.path.normcase(os.path.realpath(cur_ws)) != os.path.normcase(os.path.realpath(ws_dir)):
+            return
+        select_rel = self._pending_diff_select_rel
+        self._pending_diff_select_rel = ''
+        auto_open = bool(getattr(self, '_auto_open_changes_after_scan', False))
+        self._auto_open_changes_after_scan = False
+        if hasattr(self, 'changes_panel'):
+            self.changes_panel.set_loading(False)
+            self.changes_panel.set_summary(summary, select_rel=select_rel)
+        self._update_changes_header_pill(summary)
+        if auto_open and summary is not None and summary.entries:
+            self.inspector_tabs.setCurrentIndex(0)
+            self.context_panel.show()
+            if select_rel:
+                self.changes_panel.select_file(select_rel)
+            self._sync_inspector_toggle_buttons()
+
+    def _show_artifact_diff(self, rel_path: str):
+        """Jump straight to Codex Diff Inspector for the clicked file."""
+        if not hasattr(self, 'inspector_tabs') or not hasattr(self, 'changes_panel'):
+            self._preview_workspace_artifact(rel_path)
+            return
+        self.inspector_tabs.setCurrentIndex(0)
+        self.context_panel.show()
+        self._sync_inspector_toggle_buttons()
+        if not self.changes_panel.select_file(rel_path):
+            self._refresh_workspace_changes(force=True, select_rel=rel_path)
 
     def _is_path_within_workspace(self, path: str, workspace_dir: str = '') -> bool:
         """检查路径（规范化真实物理路径）是否严格位于当前绑定的工作空间目录内。
@@ -1499,6 +1876,7 @@ class AgentWorkbenchPanel(QWidget):
             self._refresh_tree(ws_dir)
         else:
             self.project_tree.clear()
+        self._refresh_workspace_changes(force=True)
         self._render_conversation(ws, conv)
         self._refresh_space_tree(select_ws_id=ws.get('id'),
                                  select_conv_id=conv.get('id') if select_last_conv else '')
@@ -1540,6 +1918,7 @@ class AgentWorkbenchPanel(QWidget):
         save_workspace(self._workspace_session)
         self._set_workspace_dir_label(path)
         self._refresh_tree(path)
+        self._refresh_workspace_changes(force=True)
         self._render_conversation(self._workspace_session, self._active_conversation_of(self._workspace_session))
         self._refresh_space_tree(select_ws_id=self._workspace_session.get('id'))
 
@@ -1551,9 +1930,11 @@ class AgentWorkbenchPanel(QWidget):
             self.project_tree.blockSignals(False)
             return
 
+        from ui.file_icons import file_type_icon
         root = QTreeWidgetItem(self.project_tree)
         root_name = os.path.basename(workspace_dir) or workspace_dir
         root.setText(0, root_name + '/')
+        root.setIcon(0, file_type_icon('', is_dir=True))
         root.setData(0, Qt.ItemDataRole.UserRole, workspace_dir)
         self.project_tree.insertTopLevelItem(0, root)
         self._populate_dir_item(root, workspace_dir)
@@ -1585,8 +1966,10 @@ class AgentWorkbenchPanel(QWidget):
             if not is_dir and ext not in WHITELIST_EXTENSIONS:
                 continue
 
+            from ui.file_icons import file_type_icon
             item = QTreeWidgetItem(parent_item)
             item.setText(0, name + ('/' if is_dir else ''))
+            item.setIcon(0, file_type_icon(name, is_dir=is_dir))
             item.setData(0, Qt.ItemDataRole.UserRole, full)
             if is_dir:
                 placeholder = QTreeWidgetItem(item)
@@ -1645,17 +2028,29 @@ class AgentWorkbenchPanel(QWidget):
     # ── 空间（工作台任务）列表树 ─────────────────────────────────────────
 
     def _refresh_space_tree(self, select_ws_id: str = '', select_conv_id: str = ''):
-        """刷新左栏空间树：顶层=工作台，子级=该空间下的对话记录。"""
+        """刷新左栏空间树：顶层=工作台（矢量文件夹图标），子级=该空间下的对话记录。"""
+        from ui.file_icons import file_type_icon
+        from ui.icons import qicon as _ui_qicon
+
         self.space_tree.blockSignals(True)
         self.space_tree.clear()
         conflict_count = 0
+        bound_icon = file_type_icon('', is_dir=True)
+        unbound_icon = _ui_qicon('folder-open', size=16)
+        active_dot = self._conv_dot_icon(True)
+        idle_dot = self._conv_dot_icon(False)
+
         for meta in list_workspaces():
             ws_id = str(meta.get('id') or '')
             ws_dir = str(meta.get('workspace_dir') or '')
-            cur = (' 📁' if ws_dir else '')
-            top = QTreeWidgetItem([f"{meta.get('title') or '空间'}{cur}"])
+            ws_title = str(meta.get('title') or '空间')
+            top = QTreeWidgetItem([ws_title])
+            top.setIcon(0, bound_icon if ws_dir else unbound_icon)
+            top_font = top.font(0)
+            top_font.setWeight(QFont.Weight.DemiBold)
+            top.setFont(0, top_font)
             top.setData(0, Qt.ItemDataRole.UserRole, {'kind': 'space', 'ws_id': ws_id})
-            top.setToolTip(0, ws_dir or '（未绑定工作文件夹）')
+            top.setToolTip(0, f'{ws_title}\n{ws_dir}' if ws_dir else f'{ws_title}\n（未绑定工作文件夹）')
             s = load_workspace(ws_id) or {}
             conflicts = s.get('conflicted_runs')
             if isinstance(conflicts, list):
@@ -1664,19 +2059,27 @@ class AgentWorkbenchPanel(QWidget):
             active_conv = s.get('active_conv_id')
             for i, conv in enumerate(convs):
                 cid = str(conv.get('id') or f'c{i}')
-                active_mark = '● ' if cid == active_conv else ''
+                is_active = (cid == active_conv)
                 ctitle = str(conv.get('title') or f'对话 {i + 1}')
                 if ctitle.startswith('对话 ') or not conv.get('title'):
-                    first = next((str(m.get('content') or '') for m in conv.get('messages') or []
-                                  if isinstance(m, dict) and m.get('role') == 'user'
-                                  and str(m.get('content') or '').strip()), '')
+                    first = next(
+                        (
+                            str(m.get('display_content') or m.get('content') or '')
+                            for m in conv.get('messages') or []
+                            if isinstance(m, dict)
+                            and m.get('role') == 'user'
+                            and str(m.get('display_content') or m.get('content') or '').strip()
+                        ),
+                        '',
+                    )
                     if first:
                         first = ' '.join(first.split())
-                        ctitle = first if len(first) <= 16 else first[:15] + '…'
-                child = QTreeWidgetItem([active_mark + ctitle])
+                        ctitle = first if len(first) <= 18 else first[:17] + '…'
+                child = QTreeWidgetItem([ctitle])
+                child.setIcon(0, active_dot if is_active else idle_dot)
                 child.setData(0, Qt.ItemDataRole.UserRole,
                               {'kind': 'conversation', 'ws_id': ws_id, 'conv_id': cid})
-                child.setToolTip(0, f'{len(conv.get("messages") or [])} 条消息')
+                child.setToolTip(0, f'{ctitle} · {len(conv.get("messages") or [])} 条消息')
                 top.addChild(child)
             self.space_tree.addTopLevelItem(top)
             if ws_id == select_ws_id:
@@ -1985,6 +2388,12 @@ class AgentWorkbenchPanel(QWidget):
             conv = self._active_conversation_of(self._workspace_session or {}) if self._workspace_session else None
             msgs = list((conv or {}).get('messages') or [])
             conv_tokens = sum(est.estimate_message(m) for m in msgs if isinstance(m, dict))
+            # 计入待发送的草稿与待发送视觉图片（每张图片保守 512 tokens；文件引用按需 read_file 暂不占上下文）
+            draft = self.input.toPlainText().strip() if hasattr(self, 'input') else ''
+            if draft:
+                conv_tokens += est.estimate_text(draft)
+            if self._image_attachments:
+                conv_tokens += 512 * len(self._image_attachments)
             self.context_meter_btn.set_usage(ContextUsageSnapshot(
                 instructions_tokens=instr_tokens,
                 conversation_tokens=conv_tokens,
@@ -2321,7 +2730,7 @@ class AgentWorkbenchPanel(QWidget):
                     )
                     art_bubble.set_artifacts(list(turn_artifacts), zh=(self.language == 'zh'))
                     turn_artifacts.clear()
-                if content:
+                if content or msg.get('attachments'):
                     self._append_message('user', content, message=msg)
                 if msg.get('skill_id'):
                     pending_skill_title = msg.get('skill_title') or msg['skill_id']
@@ -2361,10 +2770,23 @@ class AgentWorkbenchPanel(QWidget):
                     bubble = self._append_message('assistant', content, message=msg)
                     if msg.get('perf_stats'):
                         bubble.set_perf_stats(msg.get('perf_stats'), zh=(self.language == 'zh'), live=False)
+                cp_run_id = str(msg.get('checkpoint_run_id') or '').strip()
                 if turn_artifacts:
+                    if cp_run_id and ws_dir:
+                        try:
+                            from tools.workbench.workspace_changes import load_run_diff_stats
+                            r_stats = load_run_diff_stats(ws_dir, cp_run_id)
+                            for art in turn_artifacts:
+                                st_c, a_n, d_n = r_stats.get(os.path.normcase(str(art.get('path') or '')), ('', 0, 0))
+                                if st_c:
+                                    art['status'] = st_c
+                                if a_n or d_n:
+                                    art['added'] = a_n
+                                    art['removed'] = d_n
+                        except Exception:
+                            pass
                     bubble.set_artifacts(list(turn_artifacts), zh=(self.language == 'zh'))
                     turn_artifacts.clear()
-                cp_run_id = str(msg.get('checkpoint_run_id') or '').strip()
                 if cp_run_id and ws_dir:
                     attached_run_ids.add(cp_run_id)
                     self._bind_bubble_checkpoint(bubble, cp_run_id, ws_dir)
@@ -2568,6 +2990,18 @@ class AgentWorkbenchPanel(QWidget):
         if not paths:
             return
         remember_dialog_path('agent_file_ref', paths[0])
+        self._add_workspace_file_refs(paths)
+
+    def _add_workspace_file_refs(self, paths: list[str]) -> bool:
+        ws_dir = self._workspace_session.get('workspace_dir') if self._workspace_session else ''
+        zh = self.language == 'zh'
+        if not ws_dir or not os.path.isdir(ws_dir):
+            show_warning(
+                self,
+                '请先绑定工作目录' if zh else 'Bind workspace first',
+                '当前工作区尚未绑定有效工作文件夹，无法引用代码文件。' if zh else 'Bind a valid workspace folder first.',
+            )
+            return False
         added = False
         for p in paths:
             if not self._is_path_within_workspace(p, ws_dir):
@@ -2579,53 +3013,59 @@ class AgentWorkbenchPanel(QWidget):
                 added = True
         if added:
             self._refresh_attachment_bar()
+        return added
 
-    def _pick_workspace_image_ref(self):
-        ws_dir = self._workspace_session.get('workspace_dir') if self._workspace_session else ''
+    def _resolve_agent_image_entry(self, entry: str, ws_dir: str = '') -> tuple[str, str, bool]:
+        """解析 Agent 图片附件条目，返回 (full_path, display_label, inside_workspace)。"""
+        text = str(entry or '').strip()
+        if not text:
+            return '', '', False
+        if os.path.isabs(text):
+            full = os.path.normpath(text)
+            inside = bool(ws_dir and os.path.isdir(ws_dir) and self._is_path_within_workspace(full, ws_dir))
+            if inside:
+                label = os.path.relpath(os.path.realpath(full), os.path.realpath(ws_dir)).replace('\\', '/')
+            else:
+                label = os.path.basename(full)
+            return full, label, inside
+        full = os.path.normpath(os.path.join(ws_dir, text)) if ws_dir else text
+        return full, text, True
+
+    def _current_image_total_bytes(self, ws_dir: str = '') -> int:
+        total = 0
+        for entry in self._image_attachments:
+            full_p, _label, _inside = self._resolve_agent_image_entry(entry, ws_dir)
+            if full_p and os.path.isfile(full_p):
+                try:
+                    total += os.path.getsize(full_p)
+                except OSError:
+                    pass
+        return total
+
+    def _add_image_paths(self, paths: list[str]) -> bool:
+        ws_dir = str((self._workspace_session or {}).get('workspace_dir') or '')
         zh = self.language == 'zh'
-        if not ws_dir or not os.path.isdir(ws_dir):
-            show_warning(
-                self,
-                '请先绑定工作目录' if zh else 'Bind workspace first',
-                '当前工作区尚未绑定有效工作文件夹。' if zh else 'Bind a valid workspace folder first.',
-            )
-            return
-        from tools.dialog_paths import remember_dialog_path
-        from ui.file_dialog import get_open_file_names
-        paths, _ = get_open_file_names(
-            self,
-            '选择工作区内图片' if zh else 'Pick workspace image',
-            ws_dir,
-            '图片文件 (*.png *.jpg *.jpeg *.webp *.gif *.bmp)' if zh else 'Images (*.png *.jpg *.jpeg *.webp *.gif *.bmp)',
-            language=self.language,
-        )
-        if not paths:
-            return
-        remember_dialog_path('agent_image_ref', paths[0])
+        max_mb = MAX_VISION_ATTACHMENT_BYTES // (1024 * 1024)
+        max_total_mb = MAX_VISION_TOTAL_BYTES // (1024 * 1024)
+        existing_keys: set[str] = set()
+        for entry in self._image_attachments:
+            full_p, _lbl, _in_ws = self._resolve_agent_image_entry(entry, ws_dir)
+            if full_p:
+                existing_keys.add(os.path.normcase(os.path.realpath(full_p)))
+        total_bytes = self._current_image_total_bytes(ws_dir)
         added = False
-        for p in paths:
-            if not self._is_path_within_workspace(p, ws_dir):
+        for raw_p in paths:
+            ok_img, resolved, inside_ws, err_img = resolve_vision_image_path(raw_p, ws_dir)
+            name = os.path.basename(str(raw_p or '')) or str(raw_p or '')
+            if not ok_img:
                 show_warning(
                     self,
-                    '禁止引用工作区外图片' if zh else 'Outside workspace',
-                    f'图片「{os.path.basename(p)}」超出当前绑定的工作区范围，已拒绝。'
-                    if zh else f'Image "{os.path.basename(p)}" is outside the bound workspace.',
+                    '无法添加图片' if zh else 'Cannot attach image',
+                    f'图片「{name}」{err_img}。' if zh else f'Image "{name}": {err_img}',
                 )
                 continue
-            ext = os.path.splitext(p)[1].lower()
-            if ext not in IMAGE_EXTENSIONS:
-                continue
-            try:
-                size = os.path.getsize(p)
-            except OSError:
-                continue
-            if size <= 0 or size > MAX_VISION_ATTACHMENT_BYTES:
-                show_warning(
-                    self,
-                    '图片体积超限' if zh else 'Image too large',
-                    f'图片「{os.path.basename(p)}」超过单张 {MAX_VISION_ATTACHMENT_BYTES // (1024 * 1024)}MB 上限，已跳过。'
-                    if zh else f'Image "{os.path.basename(p)}" exceeds the {MAX_VISION_ATTACHMENT_BYTES // (1024 * 1024)}MB limit.',
-                )
+            key = os.path.normcase(os.path.realpath(resolved))
+            if key in existing_keys:
                 continue
             if len(self._image_attachments) >= MAX_VISION_ATTACHMENTS_PER_TURN:
                 show_warning(
@@ -2635,12 +3075,115 @@ class AgentWorkbenchPanel(QWidget):
                     if zh else f'Up to {MAX_VISION_ATTACHMENTS_PER_TURN} images per turn.',
                 )
                 break
-            rel = os.path.relpath(os.path.realpath(p), os.path.realpath(ws_dir)).replace('\\', '/')
-            if rel not in self._image_attachments:
-                self._image_attachments.append(rel)
-                added = True
+            try:
+                size = os.path.getsize(resolved)
+                with open(resolved, 'rb') as fh:
+                    header = fh.read(16)
+            except OSError:
+                continue
+            if size <= 0 or size > MAX_VISION_ATTACHMENT_BYTES:
+                show_warning(
+                    self,
+                    '图片体积超限' if zh else 'Image too large',
+                    f'图片「{name}」超过单张 {max_mb} MB 上限，已跳过。'
+                    if zh else f'Image "{name}" exceeds the {max_mb} MB limit.',
+                )
+                continue
+            if not has_valid_image_signature(header):
+                show_warning(
+                    self,
+                    '图片格式无效' if zh else 'Invalid image file',
+                    f'文件「{name}」不是有效的 PNG/JPG/WebP/GIF/BMP 图片，已跳过。'
+                    if zh else f'File "{name}" is not a valid PNG/JPG/WebP/GIF/BMP image.',
+                )
+                continue
+            if total_bytes + size > MAX_VISION_TOTAL_BYTES:
+                show_warning(
+                    self,
+                    '单轮图片总大小超限' if zh else 'Total image size limit',
+                    f'单轮图片总大小不能超过 {max_total_mb} MB，已跳过「{name}」。'
+                    if zh else f'Total images per turn cannot exceed {max_total_mb} MB; skipped "{name}".',
+                )
+                continue
+            if inside_ws and ws_dir and os.path.isdir(ws_dir):
+                stored = os.path.relpath(resolved, os.path.realpath(ws_dir)).replace('\\', '/')
+            else:
+                stored = resolved
+            self._image_attachments.append(stored)
+            existing_keys.add(key)
+            total_bytes += size
+            added = True
         if added:
             self._refresh_attachment_bar()
+        return added
+
+    def _on_images_pasted(self, images: list):
+        if self._closing or self._agent_worker is not None:
+            return
+        zh = self.language == 'zh'
+        if len(self._image_attachments) >= MAX_VISION_ATTACHMENTS_PER_TURN:
+            show_warning(
+                self,
+                '图片数量已达上限' if zh else 'Image limit reached',
+                f'单轮最多附带 {MAX_VISION_ATTACHMENTS_PER_TURN} 张图片。'
+                if zh else f'Up to {MAX_VISION_ATTACHMENTS_PER_TURN} images per turn.',
+            )
+            return
+        import config
+        from ui.chat_kit.attachments import save_pasted_image
+        paste_dir = os.path.join(config.AGENT_DIR, 'pasted_images')
+        for img in images:
+            if len(self._image_attachments) >= MAX_VISION_ATTACHMENTS_PER_TURN:
+                break
+            saved = save_pasted_image(img, paste_dir, max_bytes=MAX_VISION_ATTACHMENT_BYTES)
+            if not saved.get('ok'):
+                show_warning(self, '粘贴截图失败' if zh else 'Paste screenshot failed', str(saved.get('error') or ''))
+                continue
+            saved_path = str(saved.get('path') or '')
+            if saved_path and not self._add_image_paths([saved_path]):
+                try:
+                    os.remove(saved_path)
+                except OSError:
+                    pass
+
+    def _on_files_dropped(self, paths: list):
+        if self._closing or self._agent_worker is not None:
+            return
+        img_paths = [p for p in paths if os.path.splitext(p)[1].lower() in IMAGE_EXTENSIONS]
+        other_paths = [p for p in paths if os.path.splitext(p)[1].lower() not in IMAGE_EXTENSIONS]
+        if img_paths:
+            self._add_image_paths(img_paths)
+        if other_paths:
+            self._add_workspace_file_refs(other_paths)
+
+    def _pick_workspace_image_ref(self):
+        ws_dir = self._workspace_session.get('workspace_dir') if self._workspace_session else ''
+        zh = self.language == 'zh'
+        from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
+        from ui.file_dialog import get_open_file_names
+        start_dir = get_dialog_start_dir('agent_image_ref', fallback=ws_dir or '')
+        paths, _ = get_open_file_names(
+            self,
+            '选择图片（支持任意本地目录，最多 4 张 · 单张 ≤3MB）' if zh else 'Pick images (max 4, ≤3MB each)',
+            start_dir,
+            '图片文件 (*.png *.jpg *.jpeg *.webp *.gif *.bmp)' if zh else 'Images (*.png *.jpg *.jpeg *.webp *.gif *.bmp)',
+            language=self.language,
+        )
+        if not paths:
+            return
+        remember_dialog_path('agent_image_ref', paths[0])
+        self._add_image_paths(paths)
+
+    def _on_composer_draft_changed(self):
+        if self._context_budget_state is None:
+            self._refresh_context_meter_preview()
+
+    def _remove_attachment(self, kind: str, index: int):
+        if kind == 'image' and 0 <= index < len(self._image_attachments):
+            self._image_attachments.pop(index)
+        elif kind == 'file' and 0 <= index < len(self._file_attachments):
+            self._file_attachments.pop(index)
+        self._refresh_attachment_bar()
 
     def _clear_attachments(self):
         self._file_attachments.clear()
@@ -2648,19 +3191,50 @@ class AgentWorkbenchPanel(QWidget):
         self._refresh_attachment_bar()
 
     def _refresh_attachment_bar(self):
-        parts = []
-        if self._file_attachments:
-            parts.extend(f'📎 {f}' for f in self._file_attachments)
-        if self._image_attachments:
-            parts.extend(f'🖼 {img}' for img in self._image_attachments)
+        ws_dir = str((self._workspace_session or {}).get('workspace_dir') or '')
+        zh = self.language == 'zh'
+        file_cards = [
+            {
+                'kind': 'file',
+                'name': os.path.basename(rel),
+                'rel': rel,
+                'path': os.path.normpath(os.path.join(ws_dir, rel)) if ws_dir else '',
+                'badge': '按需读取' if zh else 'On-demand',
+            }
+            for rel in self._file_attachments
+        ]
+        img_cards = []
+        img_labels = []
+        for entry in self._image_attachments:
+            full_p, display_lbl, inside_ws = self._resolve_agent_image_entry(entry, ws_dir)
+            sz = 0
+            if full_p and os.path.isfile(full_p):
+                try:
+                    sz = os.path.getsize(full_p)
+                except OSError:
+                    sz = 0
+            card = {
+                'kind': 'image',
+                'name': os.path.basename(full_p or display_lbl),
+                'path': full_p,
+                'size': sz,
+                'est_tokens': 512,
+            }
+            if inside_ws:
+                card['rel'] = display_lbl
+            img_cards.append(card)
+            img_labels.append(display_lbl)
+        if hasattr(self, 'attachment_strip'):
+            self.attachment_strip.set_attachments(file_cards, img_cards, workspace_dir=ws_dir)
+        parts = [f'📎 {f}' for f in self._file_attachments] + [f'🖼 {img}' for img in img_labels]
         if parts:
-            zh = self.language == 'zh'
             prefix = '已附加引用：' if zh else 'Attached: '
             self.attachment_bar.setText(prefix + ' · '.join(parts))
-            self.attachment_bar.show()
         else:
             self.attachment_bar.setText('')
-            self.attachment_bar.hide()
+        self.attachment_bar.hide()
+        if self._context_budget_state is None:
+            self._refresh_context_meter_preview()
 
     def _new_conversation(self):
         """在当前空间下新建一个对话。"""
@@ -2782,16 +3356,40 @@ class AgentWorkbenchPanel(QWidget):
                 valid_attachments.append(rel)
         image_attachments = list(self._image_attachments)
         valid_images = []
-        for rel in image_attachments[:MAX_VISION_ATTACHMENTS_PER_TURN]:
-            ok, resolved, _error = self._validate_workspace_relative_path(rel, ws_dir)
-            if ok and os.path.isfile(resolved) and os.path.splitext(resolved)[1].lower() in IMAGE_EXTENSIONS:
-                valid_images.append(rel)
+        valid_image_records = []
+        total_vision_bytes = 0
+        for entry in image_attachments[:MAX_VISION_ATTACHMENTS_PER_TURN]:
+            ok_img, resolved_img, inside_ws, _err_img = resolve_vision_image_path(entry, ws_dir)
+            if not ok_img:
+                continue
+            try:
+                img_size = os.path.getsize(resolved_img)
+            except OSError:
+                continue
+            if img_size <= 0 or img_size > MAX_VISION_ATTACHMENT_BYTES:
+                continue
+            if total_vision_bytes + img_size > MAX_VISION_TOTAL_BYTES:
+                continue
+            total_vision_bytes += img_size
+            valid_images.append(entry)
+            rel_label = (
+                os.path.relpath(resolved_img, os.path.realpath(ws_dir)).replace('\\', '/')
+                if inside_ws and ws_dir and os.path.isdir(ws_dir) else ''
+            )
+            valid_image_records.append({
+                'entry': entry,
+                'path': resolved_img,
+                'name': os.path.basename(resolved_img),
+                'rel': rel_label,
+                'inside_ws': inside_ws,
+                'size': img_size,
+            })
         if len(valid_attachments) != len(attachments) or len(valid_images) != len(image_attachments):
             self._file_attachments = valid_attachments
             self._image_attachments = valid_images
             self._refresh_attachment_bar()
         if (attachments or image_attachments) and not valid_attachments and not valid_images and not user_text:
-            self._append_message('assistant', '附件已失效，请重新选择工作区内文件或图片。' if self.language == 'zh' else 'The attachment is no longer valid. Pick a workspace file or image again.')
+            self._append_message('assistant', '附件已失效，请重新选择文件或图片。' if self.language == 'zh' else 'The attachment is no longer valid. Pick a file or image again.')
             return
         extra_blocks = []
         if valid_attachments:
@@ -2808,17 +3406,35 @@ class AgentWorkbenchPanel(QWidget):
                     '\n'.join(f'- `{rel}`' for rel in valid_attachments)
                 )
             extra_blocks.append(refs_context)
-        if valid_images:
+        if valid_image_records:
+            ws_img_lines = [f"- 🖼 `{rec['rel']}`" for rec in valid_image_records if rec['inside_ws'] and rec['rel']]
+            ext_img_lines = [f"- 🖼 {rec['name']}" for rec in valid_image_records if not (rec['inside_ws'] and rec['rel'])]
             if self.language == 'zh':
-                img_context = (
-                    '以下是本次附带的工作区图片（已随本条消息以多模态视觉块传入；如当前模型不支持视觉，也可调用 read_image 检查尺寸与格式）：\n' +
-                    '\n'.join(f'- 🖼 `{rel}`' for rel in valid_images)
-                )
+                lines = []
+                if ws_img_lines:
+                    lines.append(
+                        '以下是本次附带的工作区图片（已随本条消息以多模态视觉块传入；如当前模型不支持视觉，也可调用 read_image 检查尺寸与格式）：\n'
+                        + '\n'.join(ws_img_lines)
+                    )
+                if ext_img_lines:
+                    lines.append(
+                        '以下是本次附带的本地截图/参考图片（已随本条消息以多模态视觉块传入，不在代码工作区内）：\n'
+                        + '\n'.join(ext_img_lines)
+                    )
+                img_context = '\n\n'.join(lines)
             else:
-                img_context = (
-                    'Attached workspace images (sent as multimodal vision blocks with this turn; call read_image to inspect metadata if needed):\n' +
-                    '\n'.join(f'- 🖼 `{rel}`' for rel in valid_images)
-                )
+                lines = []
+                if ws_img_lines:
+                    lines.append(
+                        'Attached workspace images (sent as multimodal vision blocks with this turn; call read_image to inspect metadata if needed):\n'
+                        + '\n'.join(ws_img_lines)
+                    )
+                if ext_img_lines:
+                    lines.append(
+                        'Attached local images (sent as multimodal vision blocks with this turn; outside the bound workspace):\n'
+                        + '\n'.join(ext_img_lines)
+                    )
+                img_context = '\n\n'.join(lines)
             extra_blocks.append(img_context)
         if extra_blocks:
             joined_extra = '\n\n'.join(extra_blocks)
@@ -2854,6 +3470,31 @@ class AgentWorkbenchPanel(QWidget):
             messages = copy.deepcopy(prev_messages)
             tool_calls = copy.deepcopy(prev_tool_calls)
             user_message = {'id': 'wb-user-' + uuid.uuid4().hex, 'role': 'user', 'content': text}
+            if valid_attachments or valid_images:
+                zh_now = self.language == 'zh'
+                msg_atts = []
+                for rec in valid_image_records:
+                    att_item = {
+                        'kind': 'image',
+                        'name': rec['name'],
+                        'path': rec['path'],
+                        'size': rec['size'],
+                        'est_tokens': 512,
+                    }
+                    if rec['inside_ws'] and rec['rel']:
+                        att_item['rel'] = rec['rel']
+                    msg_atts.append(att_item)
+                for rel in valid_attachments:
+                    full_p = os.path.normpath(os.path.join(ws_dir, rel))
+                    msg_atts.append({
+                        'kind': 'file',
+                        'name': os.path.basename(rel),
+                        'rel': rel,
+                        'path': full_p,
+                        'badge': '按需读取' if zh_now else 'On-demand',
+                    })
+                user_message['attachments'] = msg_atts
+                user_message['display_content'] = user_text
             if skill_snapshot is not None:
                 user_message.update(skill_id=skill_snapshot.id, skill_title=skill_snapshot.title,
                                     skill_version=skill_snapshot.version_hash)
@@ -2907,6 +3548,20 @@ class AgentWorkbenchPanel(QWidget):
             confirm_file_cb = lambda title, content: bridge.confirm_file(task_id, title, content, cancellation)
             progress_cb = bridge.progress
 
+            prepared_image_urls: list[str] = []
+            if valid_image_records:
+                from ui.chat_kit.attachments import prepare_vision_data_uris
+                try:
+                    msg_bytes = len(json.dumps(messages, ensure_ascii=False).encode('utf-8'))
+                except Exception:
+                    msg_bytes = 0
+                prepared = prepare_vision_data_uris(
+                    [rec['path'] for rec in valid_image_records],
+                    max_total_raw_bytes=MAX_VISION_WIRE_RAW_BYTES,
+                    payload_text_bytes=msg_bytes,
+                )
+                prepared_image_urls = [p['data_uri'] for p in prepared if p.get('ok') and p.get('data_uri')]
+
             worker = _WorkbenchWorker(
                 user_message=text,
                 workspace_dir=ws_dir,
@@ -2927,6 +3582,7 @@ class AgentWorkbenchPanel(QWidget):
                 memory_binding=memory_binding,
                 context_memory=copy.deepcopy(conv.get('context_memory')),
                 image_attachments=valid_images,
+                image_data_urls=prepared_image_urls,
                 raw_user_prompt=user_text,
                 checkpoint=checkpoint,
             )
@@ -3306,7 +3962,14 @@ class AgentWorkbenchPanel(QWidget):
             except RuntimeError:
                 bubble = self._append_message('assistant', body)
 
-        # Attach workspace file artifact links produced during this turn
+        # Attach workspace file artifact links produced during this turn (enriched with +/- line stats)
+        run_diff_stats: dict[str, tuple[str, int, int]] = {}
+        if run_id and ws_dir:
+            try:
+                from tools.workbench.workspace_changes import load_run_diff_stats
+                run_diff_stats = load_run_diff_stats(ws_dir, run_id)
+            except Exception:
+                run_diff_stats = {}
         artifacts: list[dict] = []
         seen_paths: set[str] = set()
         for call in new_tool_calls or ():
@@ -3328,9 +3991,24 @@ class AgentWorkbenchPanel(QWidget):
                 else ('已修改' if tool_name in {'edit_file', 'multi_edit'} else '已写入')
             ) if zh else ('Created' if tool_name == 'create_ppt' else 'Updated')
             exists = bool(ws_dir and self._resolve_safe_workspace_artifact(rel, ws_dir))
-            artifacts.append({'path': rel, 'action': action, 'exists': exists})
+            st_code, add_n, del_n = run_diff_stats.get(key, ('', 0, 0))
+            artifacts.append({
+                'path': rel,
+                'action': action,
+                'exists': exists,
+                'status': st_code or ('A' if tool_name in {'create_ppt', 'write_file'} and not del_n else 'M'),
+                'added': add_n,
+                'removed': del_n,
+            })
         if artifacts:
             bubble.set_artifacts(artifacts, zh=zh)
+            self._refresh_workspace_changes(
+                force=True,
+                select_rel=artifacts[0]['path'],
+                auto_open_if_changed=True,
+            )
+        elif touched_count > 0:
+            self._refresh_workspace_changes(force=True, auto_open_if_changed=True)
         if run_id and touched_count > 0:
             bubble.set_rollback_run(run_id, zh=zh, file_count=touched_count)
             bubble.rollback_requested.connect(self._rollback_run_changes)
@@ -3523,6 +4201,7 @@ class AgentWorkbenchPanel(QWidget):
             self._run_checkpoints.pop(str(run_id or ''), None)
         if ws_dir and os.path.isdir(ws_dir):
             self._refresh_tree(ws_dir)
+            self._refresh_workspace_changes(force=True)
         parts: list[str] = []
         removed_created = tuple(getattr(report, 'removed_created', ()) or ())
         restored_existing = tuple(p for p in (report.restored or ()) if p not in removed_created)
@@ -3652,6 +4331,10 @@ class AgentWorkbenchPanel(QWidget):
                 if self._ping_worker.isRunning():
                     self._stale_ping_workers.append(self._ping_worker)
                 self._ping_worker = None
+            if self._changes_worker is not None:
+                if self._changes_worker.isRunning():
+                    self._stale_changes_workers.append(self._changes_worker)
+                self._changes_worker = None
             active_workers = [w for w in ([self._agent_worker, *self._stale_workers]) if w is not None]
             for worker in active_workers:
                 worker.stop()
@@ -3836,6 +4519,10 @@ class AgentWorkbenchPanel(QWidget):
         data = dict(message or {})
         data.update(id=data.get('id') or uuid.uuid4().hex, role=role,
                     content=_strip_role_prefix(content), status=status)
+        if role == 'user' and self._workspace_session:
+            ws_dir = str(self._workspace_session.get('workspace_dir') or '')
+            if ws_dir and not data.get('workspace_dir'):
+                data['workspace_dir'] = ws_dir
         bubble = self.scroll.append_message(data, follow=not getattr(self, '_rendering_conversation', False))
         bubble.error_card.retry_btn.hide()
         if status == 'failed':

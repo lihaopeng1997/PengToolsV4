@@ -89,7 +89,6 @@ def _make_password_row(placeholder: str, zh: bool, parent: QWidget | None = None
     toggle.setCheckable(True)
     toggle.setAutoDefault(False)
     apply_button(toggle, 'ghost', compact=True)
-    toggle.setFixedWidth(56)
 
     def _on_toggle(checked: bool) -> None:
         edit.setEchoMode(QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password)

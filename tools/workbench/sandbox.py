@@ -51,8 +51,12 @@ WHITELIST_EXTENSIONS = frozenset(
 
 MAX_IMAGE_FILE_SIZE = 6 * 1024 * 1024
 MAX_INLINE_IMAGE_DATA_URL_BYTES = 256 * 1024
-MAX_VISION_ATTACHMENT_BYTES = 4 * 1024 * 1024
+MAX_VISION_ATTACHMENT_BYTES = 3 * 1024 * 1024
 MAX_VISION_ATTACHMENTS_PER_TURN = 4
+MAX_VISION_TOTAL_BYTES = 10 * 1024 * 1024
+# 发送给内网多模态模型时的单轮图片原始总字节预算（540 KB 原始 ≈ 720 KB Base64，
+# 为正文与 JSON 预留 ~300 KB，确保整个 HTTP 请求体稳妥低于 Nginx 默认 1 MB 上限）
+MAX_VISION_WIRE_RAW_BYTES = 540 * 1024
 
 SENSITIVE_FILE_PATTERNS = (
     '.env', '.env.*', '*.pem', '*.key', '*.p12', '*.pfx', '*.jks', '*.keystore',
