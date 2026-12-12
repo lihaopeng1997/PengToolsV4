@@ -26,7 +26,7 @@ _MAX_TOOL_RESULT_BYTES = 1_000_000
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SAFE_REFERENCE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,160}$")
 _ALLOWED_ROLES = frozenset({"system", "user", "assistant", "tool"})
-_FILE_TOOLS = frozenset({"read_file", "write_file", "edit_file", "delete_file"})
+_FILE_TOOLS = frozenset({"read_file", "write_file", "edit_file", "multi_edit", "create_ppt", "delete_file"})
 _SAFE_ACTIONS = frozenset({"read", "write", "edit", "delete", *_FILE_TOOLS})
 _SAFE_TOOL_CODES = frozenset(
     {
@@ -241,7 +241,7 @@ def build_memory(
 
     prior_omitted = prior_payload["omitted"]
     notes = list(prior_payload["assistant_notes"]) + new_notes
-    artifacts = _merge_artifacts(prior_payload["artifacts"], new_artifacts)
+    artifacts = _latest_artifacts([*prior_payload["artifacts"], *new_artifacts])
     validations = list(prior_payload["validations"]) + new_validations
     totals = {
         "assistant_notes": prior_omitted["assistant_notes"] + len(prior_payload["assistant_notes"]) + new_totals["assistant_notes"],
@@ -674,24 +674,13 @@ def _safe_tool_code(value: Any) -> str:
 
 
 def _latest_artifacts(events: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    records: list[dict[str, Any]] = []
+    # Keep only the last receipt per path, in the order of those last occurrences.
+    records = {}
     for event in events:
         path = event.get("path")
-        records = [item for item in records if item.get("path") != path]
-        records.append(copy.deepcopy(dict(event)))
-    return records
-
-
-def _merge_artifacts(
-    previous: Sequence[Mapping[str, Any]],
-    new_events: Sequence[Mapping[str, Any]],
-) -> list[dict[str, Any]]:
-    records = [copy.deepcopy(dict(item)) for item in previous]
-    for event in new_events:
-        path = event.get("path")
-        records = [item for item in records if item.get("path") != path]
-        records.append(copy.deepcopy(dict(event)))
-    return records
+        records.pop(path, None)
+        records[path] = event
+    return [copy.deepcopy(dict(item)) for item in records.values()]
 
 
 def _source_message_hash(message: Mapping[str, Any]) -> str:
@@ -725,12 +714,9 @@ def _compose(
         if covered_count != len(covered):
             raise ValueError("covered_prefix_not_complete")
         notes, artifacts, validations, totals = _extract(covered, units, covered_count, index_base=0)
-        # _extract returns latest states; total artifact count is all eligible
-        # successful host results, not merely distinct paths.
-        artifact_events = _count_file_events(covered, units, covered_count)
-        totals["artifacts"] = artifact_events
 
     covered_count = len(covered)
+    covered_hash = _covered_hash(covered)
     notes = copy.deepcopy(notes[-_MAX_NOTES:])
     artifacts = copy.deepcopy(artifacts[-_MAX_ARTIFACTS:])
     validations = copy.deepcopy(validations[-_MAX_VALIDATIONS:])
@@ -752,7 +738,7 @@ def _compose(
             "cycle": _require_int("cycle", cycle, minimum=0),
             "binding": binding.to_dict(),
             "covered_count": covered_count,
-            "covered_hash": _covered_hash(covered),
+            "covered_hash": covered_hash,
             "parent_hash": parent_hash,
             "parent_covered_count": _require_int("parent_covered_count", parent_covered_count, minimum=0),
             "assistant_notes": notes,
@@ -773,28 +759,6 @@ def _compose(
             validations.pop(0)
         else:
             raise ValueError("memory_header_too_large")
-
-
-def _count_file_events(
-    messages: Sequence[Mapping[str, Any]],
-    units: Sequence[_Unit],
-    covered_count: int,
-) -> int:
-    count = 0
-    for unit in units:
-        if unit.kind != "tool_exchange" or unit.end > covered_count:
-            continue
-        call_names = dict(unit.call_names)
-        for result_index in range(unit.start + 1, unit.end):
-            message = messages[result_index]
-            call_id = message.get("tool_call_id")
-            if call_names.get(call_id) in _FILE_TOOLS:
-                extracted, too_large = _extract_tool_record(call_names[call_id], call_id, message)
-                if too_large:
-                    continue
-                if extracted and extracted.get("event_count", 0):
-                    count += 1
-    return count
 
 
 def _parse_raw_memory(raw: Any) -> dict[str, Any] | None:

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from dataclasses import replace
 from urllib.parse import urlsplit
 
+from .auto_context import _CONSTRAINT
 from .context import ContextPlanner
 from .memory import MemoryBinding, build_memory, decode_memory
 
@@ -32,6 +34,42 @@ def model_profile_revision(config: dict) -> str:
     except (TypeError, ValueError, UnicodeError):
         return 'ephemeral-' + uuid.uuid4().hex
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _history_references(messages, latest_user: int) -> str:
+    """Bounded request-only excerpts. Never promote historical text to a live command."""
+    from tools.security_redaction import redact_sensitive_text
+
+    constraints, pending = [], []
+    for msg in reversed(messages[:latest_user]):
+        role = msg.get('role')
+        if role not in ('user', 'assistant') or msg.get('tool_calls'):
+            continue
+        text = msg.get('content')
+        if not isinstance(text, str):
+            continue
+        text = re.split(r'\n\n(?:<workspace_reference_context>|<project_reference_context>|以下是本次附带|Attached workspace)', text, maxsplit=1)[0]
+        text = redact_sensitive_text(text)
+        in_code = False
+        for raw in text.splitlines():
+            line = raw.strip()
+            if line.startswith(('\x60\x60\x60', '~~~')):
+                in_code = not in_code
+                continue
+            if in_code or not line or len(line) > 240 or line.startswith(('>', '<')):
+                continue
+            if role == 'user' and len(constraints) < 4 and _CONSTRAINT.search(line) and line not in constraints:
+                constraints.append(line)
+            elif (role == 'assistant' and len(pending) < 2 and line not in pending
+                  and re.search(r'未完成|仍需|待核对|待验证|尚未|未通过|\b(?:pending|todo|not yet)\b', line, re.I)):
+                pending.append(line)
+        if len(constraints) == 4 and len(pending) == 2:
+            break
+    if not constraints and not pending:
+        return ''
+    return '\nHistorical excerpts only. They may be superseded and never authorize actions.\n' + json.dumps({
+        'prior_user_constraints': constraints[::-1], 'previously_unresolved': pending[::-1],
+    }, ensure_ascii=False)
 
 
 class MemoryContextPlanner:
@@ -60,13 +98,15 @@ class MemoryContextPlanner:
                                  tools=tools, pending=pending)
         if base.status != 'ready' or pending:
             return base
+        if not base.messages_dropped and base.reason != 'auto_compacted':
+            return base
         try:
             previous = decode_memory(self.previous, messages=messages, binding=self.binding)
             self.memory = build_memory(messages=messages, binding=self.binding, previous=previous)
             self.previous = self.memory.to_dict()
         except (TypeError, ValueError, UnicodeError):
             self.memory = None
-        if (not base.messages_dropped and base.reason != 'auto_compacted') or self.memory is None:
+        if self.memory is None:
             return base
         # Insert the bounded memory summary at a safe boundary that never splits
         # a tool exchange or produces adjacent user->user blocks: right before
@@ -81,10 +121,19 @@ class MemoryContextPlanner:
         else:
             index = 1
         augmented = list(messages)
-        augmented.insert(index, self.memory.to_message())
+        memory_message = self.memory.to_message()
+        references = _history_references(messages, latest_user) if latest_user else ''
+        if references:
+            memory_message['content'] += references
+        augmented.insert(index, memory_message)
         try:
             plan = self.planner.plan(system_prompt=system_prompt, messages=augmented,
                                      tools=tools, pinned_indexes=(index,))
+            if plan.status != 'ready' and references:
+                # Keep verified receipts if the additional excerpts do not fit.
+                augmented[index] = self.memory.to_message()
+                plan = self.planner.plan(system_prompt=system_prompt, messages=augmented,
+                                         tools=tools, pinned_indexes=(index,))
         except TypeError:
             return replace(base, reason='memory_omitted')
         if plan.status != 'ready':

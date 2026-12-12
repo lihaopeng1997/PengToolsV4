@@ -2971,7 +2971,9 @@ class AgentWorkbenchPanel(QWidget):
             elif role == 'assistant' and content:
                 flush_steps()
                 reason = self._failure_messages.get(str(msg.get('id') or ''))
-                if reason:
+                if msg.get('verification_failed'):
+                    bubble = self._append_message('assistant', content, message=msg, status='failed')
+                elif reason:
                     bubble = self._append_message('assistant', empty_answer_text(reason, self.language),
                                                   message=msg, status='failed')
                 else:
@@ -4145,7 +4147,9 @@ class AgentWorkbenchPanel(QWidget):
         if answer_message is not None and worker_perf:
             answer_message['perf_stats'] = worker_perf
         reason = getattr(self._agent_worker, 'failure_reason', '')
-        if reason and answer_message is not None:
+        if answer_message and answer_message.get('verification_failed'):
+            reason = 'verification_failed'
+        elif reason and answer_message is not None:
             message_id = str(answer_message.get('id') or '')
             if message_id:
                 self._failure_messages[message_id] = reason
@@ -4247,6 +4251,9 @@ class AgentWorkbenchPanel(QWidget):
                 if zh else
                 'Tool arguments could not be parsed. Cause and step count are unknown.\n\nDetails: MODEL_FAILED:MalformedToolCallError'
             )
+        if reason == 'verification_failed':
+            # A rejected draft must not remain visible or be copied as the final answer.
+            self._clear_stream_preview()
         bubble = self._stream_holder
         self._stream_holder = None
         self._stream_body_text = ''
@@ -4254,7 +4261,8 @@ class AgentWorkbenchPanel(QWidget):
             if not body and not new_tool_calls:
                 return None
             if reason:
-                bubble = self._append_message('assistant', empty_answer_text(reason, self.language), status='failed')
+                detail = body if reason == 'verification_failed' else empty_answer_text(reason, self.language)
+                bubble = self._append_message('assistant', detail, status='failed')
             else:
                 bubble = self._append_message(
                     'assistant',

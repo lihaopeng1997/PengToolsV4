@@ -76,7 +76,7 @@ TOOL_SCHEMAS = [
             'type': 'object',
             'properties': {
                 'pattern': {'type': 'string', 'description': '搜索关键字或正则'},
-                'file_pattern': {'type': 'string', 'description': '文件扩展名过滤，如 *.py（可选）'},
+                'file_pattern': {'type': 'string', 'description': '文件名或工作区相对路径过滤，如 *.py 或 src/*.py（可选）'},
             },
             'required': ['pattern'],
         },
@@ -595,6 +595,7 @@ def build_tool_system_prompt(
         '所有路径相对于应用绑定的工作区根目录；禁止绝对路径及越界访问。\n'
         f'{extra_rules_block}'
         '工具结果会脱敏后返回；不要猜测未读取的项目内容。无法执行时说明原因。\n'
+        '只报告本轮有成功回执的文件修改。仅当最后一次修改后实际运行测试且退出码为 0 时，才能报告对应测试通过。\n'
         '要读文件或搜索时，必须在同一条回复里调用工具。不要只写「让我读取…」「继续读取…」就结束。\n'
         + EVIDENCE_CONTINUATION_INSTRUCTION + '\n'
     )

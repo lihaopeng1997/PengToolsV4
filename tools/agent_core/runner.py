@@ -19,7 +19,7 @@ import time
 import uuid
 from typing import Any, Callable
 
-from tools.agent_diag import log_agent_event
+from tools.agent_diag import AgentRunDiagnostics, log_agent_event
 from tools.app_logging import get_logger, log_failure
 from .budget import Budget, BudgetExceeded, BudgetLimits
 from .context import ContextPlan, ContextPlanner
@@ -102,9 +102,9 @@ def _bounded_assistant_draft(raw: str, *, head: int = 600, tail: int = 600) -> s
 _REPEAT_REMIND_AFTER = 2
 _REPEAT_STOP_AFTER = 4
 _REPEAT_REMINDER = (
-    "This exact call was already made and its result is in the previous tool message. "
+    "This exact call was already made and its result is in the recent tool messages. "
     "Do not repeat it; use that result and take the next step (for example read a specific file). "
-    "相同调用已执行过，结果见上一条工具消息；请直接基于已有结果继续下一步。"
+    "相同调用已执行过，结果见前面的工具消息；请直接基于已有结果继续下一步。"
 )
 
 _REASONING_KINDS = frozenset(
@@ -320,8 +320,10 @@ def _check_repeatable_calls(
     calls: Sequence[ToolCall],
     is_repeatable: Callable[[ToolCall], bool],
     streak: list[str],
+    *,
+    detect_cycles: bool = False,
 ) -> tuple[bool, set[str]]:
-    """Only consecutive identical read operations count towards the loop guard."""
+    """Guard consecutive reads and, in programming runs, short repeating search cycles."""
     reminders = set()
     for call in calls:
         try:
@@ -332,13 +334,20 @@ def _check_repeatable_calls(
             streak.clear()
             continue
         fingerprint = stable_json({"name": call.name, "arguments": dict(call.arguments)})
-        if streak and streak[-1] != fingerprint:
-            streak.clear()
-        if len(streak) >= _REPEAT_STOP_AFTER:
-            return True, reminders
-        if len(streak) >= _REPEAT_REMIND_AFTER:
+        # Match the next request against two or more complete repetitions.
+        # A different argument (e.g. a new line range) starts a different pattern.
+        for width in ((1, 2, 3) if detect_cycles else (1,)):
+            if len(streak) < width * _REPEAT_REMIND_AFTER or streak[-width] != fingerprint:
+                continue
+            block = streak[-width:]
+            if streak[-_REPEAT_REMIND_AFTER * width:] != block * _REPEAT_REMIND_AFTER:
+                continue
+            if streak[-_REPEAT_STOP_AFTER * width:] == block * _REPEAT_STOP_AFTER:
+                return True, reminders
             reminders.add(call.call_id)
+            break
         streak.append(fingerprint)
+        del streak[:-3 * _REPEAT_STOP_AFTER]
     return False, reminders
 
 
@@ -412,6 +421,36 @@ class AgentRunner:
 
     def _final_query_answer(self, question, text, results, verification):
         return text
+
+    def _record_turn(self, context, turn_index, prompt, estimate, text, finish_reason, *, calls=(), cache=None):
+        """Record the same bounded trajectory fields for tool and answer turns."""
+        recorder = self.trajectory_recorder
+        if recorder is None:
+            return
+        try:
+            if not getattr(recorder, "enabled", False):
+                return
+            from .trajectory import build_turn_trajectory
+            capability = getattr(self.model_adapter, "capability", getattr(self.model_adapter, "effective_capability", "unknown"))
+            results = cache or {}
+            recorder.record_turn(build_turn_trajectory(
+                run_id=context.run_id, turn_index=turn_index, system_prompt=prompt,
+                protocol_mode=str(getattr(capability, "value", capability) or "unknown"),
+                token_estimate=estimate or _estimate_tokens(text),
+                sse_frames=({"kind": "text", "text": text},) if text else (),
+                parsed_tool_calls=tuple(
+                    {"call_id": c.call_id, "name": c.name, "arguments": dict(c.arguments)} for c in calls
+                ),
+                tool_results_meta=tuple(
+                    {"name": c.name, "ok": bool(results[c.call_id][1].ok), "code": str(results[c.call_id][1].code)}
+                    for c in calls if c.call_id in results
+                ),
+                hook_decisions=("tool_batch:committed" if calls else "verify_completion:accepted",),
+                finish_reason=finish_reason,
+            ))
+        except Exception:
+            # Optional diagnostics must not change the outcome of a run.
+            pass
 
     def _tool_definitions(self) -> tuple[tuple[Mapping[str, Any], ...], set[str], bool]:
         registry = self.tool_registry
@@ -630,7 +669,7 @@ class AgentRunner:
             return {}
 
         external_sink = on_event or self.on_event
-        diagnostic_started = time.monotonic()
+        diagnostics = AgentRunDiagnostics(context.run_id, getattr(context, 'domain', 'generic'))
         sink_failure_logged = False
         from .token_estimator import TokenSpeedTracker
         speed_tracker = TokenSpeedTracker(estimator=getattr(self.context_planner, "estimator", None))
@@ -638,22 +677,7 @@ class AgentRunner:
         def record_event(event: AgentEvent) -> None:
             nonlocal sink_failure_logged
             emitted.append(event)
-            # Stream text and tool payloads stay out of the diagnostic file.
-            if event.event_type not in {"model_text_delta", "model_reasoning_delta", "budget", "tool_call"}:
-                info = event.payload
-                log_agent_event(
-                    event.event_type, run_id=context.run_id, domain=getattr(context, 'domain', 'generic'),
-                    sequence=event.sequence, turn_index=info.get('turn_index'),
-                    tool=info.get('tool_name') or info.get('name'), ok=info.get('ok'), code=info.get('code'),
-                    status=info.get('status'), reason=info.get('error'), verified=info.get('verified'),
-                    failure_kind=info.get('failure_kind'), stage=info.get('stage'),
-                    finish_reason=info.get('finish_reason'), argument_bytes=info.get('argument_bytes'),
-                    retry=info.get('retry'), completed_steps=info.get('completed_steps'),
-                    dispatched=info.get('dispatched'), will_retry=info.get('will_retry'),
-                    length_signaled=info.get('length_signaled'),
-                    failure_stage=info.get('failure_stage'), first_error_code=info.get('first_error_code'),
-                    elapsed_ms=int((time.monotonic() - diagnostic_started) * 1000),
-                )
+            diagnostics.record(event)
             if external_sink is not None:
                 try:
                     external_sink(event)
@@ -1066,11 +1090,13 @@ class AgentRunner:
                 try:
                     turn_open = True
                     speed_tracker.begin_turn()
-                    raw_turn = self.model_adapter.complete_turn(
-                        request,
-                        cancellation=token,
-                        on_delta=on_delta,
-                    )
+                    model_started = time.monotonic()
+                    try:
+                        raw_turn = self.model_adapter.complete_turn(
+                            request, cancellation=token, on_delta=on_delta,
+                        )
+                    finally:
+                        diagnostics.model_seconds += time.monotonic() - model_started
                 except RequestInputLimitExceeded as error:
                     turn_open = False
                     speed_tracker.finish_turn()
@@ -1106,6 +1132,7 @@ class AgentRunner:
                         target_win = _downshift_context(self.context_planner, last_plan, error)
                         if target_win is not None:
                             context_overflow_retries += 1
+                            diagnostics.context_retries = context_overflow_retries
                             log_agent_event(
                                 'context_window_downshift', run_id=context.run_id, turn_index=turn_index,
                                 retry=context_overflow_retries, input_estimate=last_plan_estimate_tokens,
@@ -1335,6 +1362,7 @@ class AgentRunner:
                         cont_count=announcement_continuations,
                     )
                     if no_tool.action == "continue_transient":
+                        diagnostics.continuations += 1
                         if no_tool.counter_kind == "announcement":
                             announcement_continuations += 1
                             total_announcement_continuations += 1
@@ -1379,6 +1407,7 @@ class AgentRunner:
                     if not outcome.accepted:
                         if not delivery_retry:
                             delivery_retry = True
+                            diagnostics.verification_retries += 1
                             append_transient("assistant", _bounded_assistant_draft(visible_text))
                             append_transient("user", outcome.retry_feedback)
                             continue
@@ -1395,26 +1424,7 @@ class AgentRunner:
                         visible_text = outcome.final_text
                     if visible_text:
                         working_messages.append({"role": "assistant", "content": visible_text})
-                    if self.trajectory_recorder is not None and getattr(self.trajectory_recorder, "enabled", False):
-                        try:
-                            from .trajectory import build_turn_trajectory
-                            cap = getattr(self.model_adapter, "capability", getattr(self.model_adapter, "effective_capability", "unknown"))
-                            self.trajectory_recorder.record_turn(
-                                build_turn_trajectory(
-                                    run_id=context.run_id,
-                                    turn_index=turn_index,
-                                    protocol_mode=str(getattr(cap, "value", cap) or "unknown"),
-                                    system_prompt=input_repr,
-                                    token_estimate=last_plan_estimate_tokens or _estimate_tokens(visible_text),
-                                    sse_frames=({"kind": "text", "text": visible_text},) if visible_text else (),
-                                    parsed_tool_calls=(),
-                                    tool_results_meta=(),
-                                    hook_decisions=("verify_completion:accepted",),
-                                    finish_reason=finish_reason,
-                                )
-                            )
-                        except Exception:
-                            pass
+                    self._record_turn(context, turn_index, input_repr, last_plan_estimate_tokens, visible_text, finish_reason)
                     return finish(
                         AgentStatus.COMPLETED,
                         text=visible_text,
@@ -1463,6 +1473,7 @@ class AgentRunner:
 
                 repeated_call, reminder_call_ids = _check_repeatable_calls(
                     calls, self.is_repeatable_tool, recent_repeatable_calls,
+                    detect_cycles=getattr(context, 'domain', '') == 'programming',
                 )
                 if repeated_call:
                     return finish(
@@ -1837,32 +1848,10 @@ class AgentRunner:
                         # the already paired canonical result or run outcome.
                         disable_tool_evidence()
 
-                if self.trajectory_recorder is not None and getattr(self.trajectory_recorder, "enabled", False):
-                    try:
-                        from .trajectory import build_turn_trajectory
-                        cap = getattr(self.model_adapter, "capability", getattr(self.model_adapter, "effective_capability", "unknown"))
-                        self.trajectory_recorder.record_turn(
-                            build_turn_trajectory(
-                                run_id=context.run_id,
-                                turn_index=turn_index,
-                                protocol_mode=str(getattr(cap, "value", cap) or "unknown"),
-                                system_prompt=input_repr,
-                                token_estimate=last_plan_estimate_tokens or _estimate_tokens(visible_text),
-                                sse_frames=({"kind": "text", "text": visible_text},) if visible_text else (),
-                                parsed_tool_calls=tuple(
-                                    {"call_id": c.call_id, "name": c.name, "arguments": dict(c.arguments)}
-                                    for c in calls
-                                ),
-                                tool_results_meta=tuple(
-                                    {"name": c.name, "ok": bool(call_cache[c.call_id][1].ok), "code": str(call_cache[c.call_id][1].code)}
-                                    for c in calls if c.call_id in call_cache
-                                ),
-                                hook_decisions=("tool_batch:committed",),
-                                finish_reason=finish_reason,
-                            )
-                        )
-                    except Exception:
-                        pass
+                self._record_turn(
+                    context, turn_index, input_repr, last_plan_estimate_tokens, visible_text,
+                    finish_reason, calls=calls, cache=call_cache,
+                )
 
                 active_tool_calls = None
                 paired_tool_call_indexes = set()

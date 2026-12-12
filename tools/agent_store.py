@@ -269,6 +269,8 @@ def _clean_message(raw) -> dict | None:
         if 'display_content' in raw and raw.get('display_content') is not None:
             cleaned['display_content'] = str(raw.get('display_content') or '')
     if role == 'assistant':
+        if raw.get('verification_failed') is True:
+            cleaned['verification_failed'] = True
         cp_run_id = raw.get('checkpoint_run_id')
         if isinstance(cp_run_id, str) and cp_run_id.strip():
             cleaned['checkpoint_run_id'] = cp_run_id.strip()[:64]

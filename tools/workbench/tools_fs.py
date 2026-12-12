@@ -141,6 +141,7 @@ def _find_files_impl(
             dirs[:] = sorted(d for d in dirs if not d.startswith('.') and d not in IGNORED_DIR_NAMES)
             if cancel_cb and cancel_cb():
                 return {'ok': False, 'code': 'CANCELLED', 'error': '查找已取消'}
+            relative_root = os.path.relpath(root, workspace_dir)
             for fname in sorted(files):
                 if cancel_cb and cancel_cb():
                     return {'ok': False, 'code': 'CANCELLED', 'error': '查找已取消'}
@@ -149,11 +150,7 @@ def _find_files_impl(
                 ext = os.path.splitext(fname)[1].lower()
                 if ext not in WHITELIST_EXTENSIONS:
                     continue
-                full = os.path.join(root, fname)
-                rel = os.path.relpath(full, workspace_dir)
-                safe, _, _ = validate_path(rel, workspace_dir)
-                if not safe:
-                    continue
+                rel = fname if relative_root == '.' else os.path.join(relative_root, fname)
                 rel_posix = rel.replace('\\', '/')
                 fname_lower = fname.lower()
                 rel_lower = rel_posix.lower()
@@ -163,6 +160,10 @@ def _find_files_impl(
                     (pat_lower in fname_lower or pat_lower in rel_lower)
                 )
                 if matched:
+                    # Resolve only actual matches; every returned path still goes through the sandbox.
+                    safe, full, _ = validate_path(rel, workspace_dir)
+                    if not safe or _is_sensitive_credential_file(rel, full):
+                        continue
                     if len(matches) >= limit:
                         truncated = True
                         break
@@ -421,16 +422,21 @@ def _search_code_impl(
     from tools.text_file_codec import decode_text_bytes, MAX_SEARCH_TEXT_FILE_SIZE
 
     results = []
+    glob = str(file_pattern or '').replace('\\', '/').lower()
+    if glob.startswith('./'):
+        glob = glob[2:]
+    match_path = '/' in glob
     raw_lines_for_offload: list[str] = []
     raw_bytes_total = 0
     truncated_line_count = 0
     limit_reached = False
     try:
         for root, dirs, files in os.walk(workspace_dir):
-            dirs[:] = [d for d in dirs if not d.startswith('.') and d not in IGNORED_DIR_NAMES]
+            dirs[:] = sorted(d for d in dirs if not d.startswith('.') and d not in IGNORED_DIR_NAMES)
+            relative_root = os.path.relpath(root, workspace_dir)
             if cancel_cb and cancel_cb():
                 return {'ok': False, 'code': 'CANCELLED', 'error': '搜索已取消'}
-            for fname in files:
+            for fname in sorted(files):
                 if cancel_cb and cancel_cb():
                     return {'ok': False, 'code': 'CANCELLED', 'error': '搜索已取消'}
                 ext = os.path.splitext(fname)[1].lower()
@@ -438,19 +444,22 @@ def _search_code_impl(
                     continue
                 if ext not in WHITELIST_EXTENSIONS and not fname.startswith('.'):
                     continue
-                if file_pattern and not fnmatch.fnmatch(fname.lower(), file_pattern.lower()):
-                    continue
-                fpath = os.path.join(root, fname)
+                rel_candidate = fname if relative_root == '.' else os.path.join(relative_root, fname)
+                subject = rel_candidate.replace('\\', '/') if match_path else fname
+                if glob and not fnmatch.fnmatchcase(subject.lower(), glob):
+                    if not (glob.startswith('**/') and fnmatch.fnmatchcase(subject.lower(), glob[3:])):
+                        continue
                 try:
-                    rel_candidate = os.path.relpath(fpath, workspace_dir)
                     safe, resolved_candidate, _ = validate_path(rel_candidate, workspace_dir)
                     if not safe or _is_sensitive_credential_file(rel_candidate, resolved_candidate):
                         continue
-                    sz = os.path.getsize(fpath)
-                    if sz > MAX_SEARCH_TEXT_FILE_SIZE:
+                    size = os.path.getsize(resolved_candidate)
+                    if size > MAX_SEARCH_TEXT_FILE_SIZE:
                         continue
-                    with open(fpath, 'rb') as bf:
-                        raw = bf.read()
+                    with open(resolved_candidate, 'rb') as bf:
+                        raw = bf.read(size + 1)
+                    if len(raw) != size:
+                        continue
                     decoded = decode_text_bytes(raw, filename=fname, max_size=MAX_SEARCH_TEXT_FILE_SIZE)
                     if not decoded.get('ok') or decoded.get('binary'):
                         continue
@@ -462,7 +471,7 @@ def _search_code_impl(
                             if len(results) >= 200:
                                 limit_reached = True
                                 break
-                            rel = os.path.relpath(fpath, workspace_dir)
+                            rel = rel_candidate
                             raw_entry = f'{rel}:{lineno}: {line}'
                             raw_bytes_total += len(raw_entry.encode('utf-8', errors='ignore')) + 1
                             raw_lines_for_offload.append(raw_entry)

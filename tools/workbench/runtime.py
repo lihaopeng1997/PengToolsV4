@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import logging
 import os
@@ -73,7 +74,7 @@ from .tools_media import (
     inspect_image_metadata,
     resolve_vision_image_path,
 )
-from .verifiers import _check_html_delivery, _html_delivery_request
+from .verifiers import _check_html_delivery, _completion_problem, _html_delivery_request
 
 logger = get_logger(__name__)
 
@@ -969,6 +970,11 @@ class ProgrammingToolRegistry:
 
 def _safe_status_text(result) -> str:
     status = getattr(result.status, 'value', str(result.status))
+    if result.error in {'WORKBENCH_UNVERIFIED', 'ARTIFACT_INCOMPLETE'}:
+        # The model's rejected drafts can contain unsupported delivery claims.
+        return result.final_text
+    if result.error == 'REPEATED_TOOL_FAILURE':
+        return '同一工具以相同参数已失败三次，已停止重复操作。请检查错误信息或更换参数。'
     if result.error == 'REPEATED_TOOL_CALL':
         return '模型重复请求相同工具调用，已停止以避免无效循环。'
     if status == 'cancelled':
@@ -1016,18 +1022,6 @@ def _safe_status_text(result) -> str:
     code = str(result.error or 'RUN_FAILED')
     if code == 'POLICY_DENIED':
         return '模型尝试调用当前策略未授权的工具，已拦截（POLICY_DENIED）。'
-    if code == 'ARTIFACT_INCOMPLETE':
-        from tools.agent_core.text_protocol import visible_model_text
-        parts = {}
-        tool_turns = set()
-        for event in result.events:
-            turn = event.payload.get('turn_index')
-            if event.event_type == 'tool_call':
-                tool_turns.add(turn)
-            elif event.event_type == 'model_text_delta':
-                parts.setdefault(turn, []).append(str(event.payload.get('text') or ''))
-        explanations = [visible_model_text(''.join(chunks)) for turn, chunks in parts.items() if turn not in tool_turns]
-        return '\n\n'.join(dict.fromkeys(text for text in [*explanations, result.final_text] if text))
     if code == 'MODEL_RESPONSE_INTERRUPTED':
         final = next((event.payload for event in reversed(result.events) if event.event_type == 'failed'), {})
         reason = '回答受模型限制' if final.get('finish_reason') == 'content_filter' else '模型回答中断'
@@ -1225,6 +1219,7 @@ class WorkbenchHooks:
         plan_confirm: bool = False,
         html_targets: tuple[str, ...] | None = None,
         verifier_id: str | None = None,
+        user_prompt: str = '',
     ) -> None:
         from tools.agent_core import DefaultHarnessHooks
 
@@ -1233,6 +1228,9 @@ class WorkbenchHooks:
         self.plan_confirm = bool(plan_confirm)
         self.plan_approved = False
         self.html_targets = html_targets
+        self.user_prompt = user_prompt
+        self._failed_calls: dict[tuple[str, bytes], int] = {}
+        self._failed_tests: set[bytes] = set()
         self.verifier_id = str(verifier_id or '').strip() or None
 
     def before_turn(self, turn_index: int, ctx):
@@ -1269,10 +1267,34 @@ class WorkbenchHooks:
                         },
                     )
                 )
+        if self._failed_calls and self._failed_calls.get(self._call_key(call), 0) >= 3:
+            return HookDecision.deny_with_result(
+                _compact_tool_result(ok=False, code='REPEATED_TOOL_FAILURE', data=None),
+                payload={'stop_run': True, 'stop_error': 'REPEATED_TOOL_FAILURE'},
+            )
         return HookDecision.allow()
+
+    @staticmethod
+    def _call_key(call):
+        return call.name, hashlib.sha256(call.argument_key.encode('utf-8', errors='surrogatepass')).digest()
 
     def post_tool_use(self, call, result, ctx):
         from tools.agent_core import PostToolAction
+
+        if result.ok and (call.name in _WORKSPACE_FILE_CHANGES or call.name == 'submit_plan'):
+            self._failed_calls.clear()
+        elif result.ok and self._failed_calls:
+            self._failed_calls.pop(self._call_key(call), None)
+        elif not result.ok:
+            key = self._call_key(call)
+            self._failed_calls[key] = self._failed_calls.get(key, 0) + 1
+
+        if call.name == 'run_test':
+            target = self._call_key(call)[1]
+            if result.ok:
+                self._failed_tests.discard(target)
+            else:
+                self._failed_tests.add(target)
 
         if call.name == 'submit_plan':
             if result.ok and isinstance(result.data, dict) and result.data.get('approved') is True:
@@ -1296,6 +1318,17 @@ class WorkbenchHooks:
     def verify_completion(self, final_text: str, results, ctx, *, question: str = '', verification=None):
         from tools.agent_core import VerifyOutcome
 
+        problem = _completion_problem(
+            self.workspace_dir, self.user_prompt, final_text, results, unresolved_tests=bool(self._failed_tests),
+        )
+        if problem:
+            return VerifyOutcome(
+                accepted=False,
+                final_text='未能核实模型的完成声明。' + problem,
+                retry_feedback=problem + ' 请根据本轮实际回执更正回答。未执行或未通过的步骤请明确说明，不能声称完成。'
+                               '不要重复已经成功的操作，不得扩大用户授权范围。',
+                error_code='WORKBENCH_UNVERIFIED',
+            )
         if self.html_targets is None:
             return VerifyOutcome(accepted=True, final_text=final_text)
         delivered, detail = _check_html_delivery(self.workspace_dir, self.html_targets, results)
@@ -1739,6 +1772,7 @@ def _run_workbench_turn_body(
     for item in prior_messages:
         copied = dict(item)
         copied.pop('tool_run_id', None)
+        copied.pop('verification_failed', None)
         if copied.get('role') in ('tool', 'assistant') and isinstance(copied.get('content'), str) and copied['content']:
             copied['content'] = redact_sensitive_text(copied['content'])
         runner_messages.append(copied)
@@ -1774,6 +1808,7 @@ def _run_workbench_turn_body(
         plan_confirm=plan_confirm and tools_enabled,
         html_targets=html_target,
         verifier_id=skill_verifier_id,
+        user_prompt=str(prompt_for_delivery or ''),
     )
     inferred_window = 128_000
     if context_planner is None:
@@ -1875,6 +1910,8 @@ def _run_workbench_turn_body(
         if answer and (not generated or generated[-1].get('role') != 'assistant' or
                        str(generated[-1].get('content') or '') != answer):
             message_list.append({'id': _new_id(), 'role': 'assistant', 'content': answer, 'created_at': _now()})
+        if result.error in {'WORKBENCH_UNVERIFIED', 'ARTIFACT_INCOMPLETE'} and message_list:
+            message_list[-1]['verification_failed'] = True
         terminal_perf_stats = None
         for event in reversed(result.events):
             raw_perf = event.payload.get('perf_stats') if isinstance(event.payload, dict) else None

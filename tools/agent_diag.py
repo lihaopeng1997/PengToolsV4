@@ -13,6 +13,7 @@ import math
 import os
 import re
 import threading
+import time
 
 _LOG_NAME = 'agent_diag.log'
 _LOG_DIR = None
@@ -43,6 +44,12 @@ _ENUM_FIELDS['reason'].update({'auto_compacted', 'memory_compacted', 'memory_omi
                              'parse_failed', 'tool_rejected', 'empty_output',
                              'USER_CANCELLED_PLAN', 'USER_DECLINED_ACTION', 'USER_DECLINED_FILE_CHANGE'})
 _CODES = frozenset('OK CANCELLED TIMEOUT QUERY_TIMEOUT QUERY_FAILED CONNECTOR_UNAVAILABLE CONNECTION_FAILED CAPABILITY_UNAVAILABLE POLICY_DENIED ARGUMENT_INVALID INVALID_TOOL_ARGUMENTS UNKNOWN_TOOL TOOL_FAILED TOOL_EXECUTION_FAILED TOOL_CALL_CONFLICT TOOL_CALL_INCOMPLETE INCOMPLETE_ANSWER MODEL_FAILED MODEL_TIMEOUT MODEL_PROTOCOL_ERROR MODEL_TRANSPORT_ERROR RUNTIME_FAILED SCOPE_DENIED SQL_INVALID MULTI_STATEMENT DIALECT_UNSUPPORTED PROFILE_CHANGED QUERY_OWNER_PENDING QUERY_OWNER_FAILED READONLY_UNVERIFIED SQL_POLICY_DENIED RESULT_REDACTION_FAILED REPEATED_TOOL_CALL REQUEST_INPUT_LIMIT_EXCEEDED'.split())
+_NUMERIC_FIELDS |= {
+    'model_ms', 'tool_ms', 'model_turns', 'tool_runs', 'failed_tools', 'format_retries',
+    'verification_retries', 'context_retries', 'continuations',
+}
+_CODES |= {'WORKBENCH_UNVERIFIED', 'REPEATED_TOOL_FAILURE', 'REPEATED_CALL', 'PLAN_REQUIRED',
+           'PLAN_APPROVED', 'USER_CANCELLED_PLAN', 'NOT_STARTED'}
 _CODES |= {'CONNECT_FAILED', 'PROFILE_UNAVAILABLE', 'PROFILE_MISMATCH', 'SECRET_UNAVAILABLE',
            'READONLY_INIT_FAILED', 'READONLY_DRIVER_CALL_FAILED', 'READONLY_QUERY_FAILED',
            'READ_GUARD_NOT_READY', 'SESSION_NOT_FOUND', 'STALE_RESULT', 'STALE_GENERATION',
@@ -123,3 +130,64 @@ def log_agent_event(event: str, **fields) -> None:
                 handle.write(line)
     except Exception:
         pass
+
+
+class AgentRunDiagnostics:
+    """One runner's counters. Do not retain event payloads or model/tool arguments."""
+
+    def __init__(self, run_id: str, domain: str):
+        self.run_id = run_id
+        self.domain = domain
+        self.started = time.monotonic()
+        self.model_seconds = 0.0
+        self.tool_seconds = 0.0
+        self.model_turns = 0
+        self.tool_runs = 0
+        self.failed_tools = 0
+        self.format_retries = 0
+        self.verification_retries = 0
+        self.context_retries = 0
+        self.continuations = 0
+        self._tool_start = None
+
+    def record(self, event):
+        kind = event.event_type
+        if kind in {'model_text_delta', 'model_reasoning_delta', 'budget', 'tool_call'}:
+            return
+        info = event.payload
+        now = time.monotonic()
+        terminal = kind in {'final', 'failed', 'cancelled', 'budget_exhausted', 'needs_clarification'}
+        if kind == 'turn_started':
+            self.model_turns += 1
+        elif kind == 'tool_started':
+            self.tool_runs += 1
+            self._tool_start = now
+        elif kind == 'tool_format_error' and info.get('will_retry'):
+            self.format_retries += 1
+        # Tools run synchronously. Include approval wait, but not cached results or denials before dispatch.
+        if (kind == 'tool_result' or terminal) and self._tool_start is not None:
+            self.tool_seconds += now - self._tool_start
+            self.failed_tools += int(kind == 'tool_result' and info.get('ok') is False)
+            self._tool_start = None
+        metrics = {}
+        if terminal and self.domain == 'programming':
+            metrics = dict(
+                model_ms=round(self.model_seconds * 1000), tool_ms=round(self.tool_seconds * 1000),
+                model_turns=self.model_turns, tool_runs=self.tool_runs, failed_tools=self.failed_tools,
+                format_retries=self.format_retries, verification_retries=self.verification_retries,
+                context_retries=self.context_retries, continuations=self.continuations,
+            )
+        log_agent_event(
+            kind, run_id=self.run_id, domain=self.domain,
+            sequence=event.sequence, turn_index=info.get('turn_index'),
+            tool=info.get('tool_name') or info.get('name'), ok=info.get('ok'),
+            code=info.get('code') or info.get('error'),
+            status=info.get('status'), reason=info.get('error'), verified=info.get('verified'),
+            failure_kind=info.get('failure_kind'), stage=info.get('stage'),
+            finish_reason=info.get('finish_reason'), argument_bytes=info.get('argument_bytes'),
+            retry=info.get('retry'), completed_steps=info.get('completed_steps'),
+            dispatched=info.get('dispatched'), will_retry=info.get('will_retry'),
+            length_signaled=info.get('length_signaled'), failure_stage=info.get('failure_stage'),
+            first_error_code=info.get('first_error_code'), elapsed_ms=int((now - self.started) * 1000),
+            **metrics,
+        )
