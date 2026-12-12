@@ -34,6 +34,7 @@ from tools.agent_store import (
     delete_workspace,
     empty_workspace,
     list_workspaces,
+    load_index,
     load_workspace,
     rename_conversation,
     save_workspace,
@@ -596,15 +597,20 @@ class _WorkspaceChangesWorker(QThread):
 
     completed = pyqtSignal(int, str, object)  # (generation, workspace_dir, WorkspaceChangeSummary)
 
-    def __init__(self, generation: int, workspace_dir: str, parent=None):
+    def __init__(self, generation: int, workspace_dir: str, parent=None, *, limit=80, select_rel=''):
         super().__init__(parent)
         self._gen = int(generation)
+        self._limit = limit
+        self._select_rel = select_rel
         self._workspace_dir = str(workspace_dir or '')
 
     def run(self):
         from tools.workbench.workspace_changes import WorkspaceChangeSummary, collect_workspace_changes
         try:
-            summary = collect_workspace_changes(self._workspace_dir)
+            summary = collect_workspace_changes(
+                self._workspace_dir, max_files=self._limit, select_rel=self._select_rel,
+                cancel_cb=self.isInterruptionRequested,
+            )
         except Exception as exc:
             summary = WorkspaceChangeSummary(workspace_dir=self._workspace_dir, error=str(exc))
         self.completed.emit(self._gen, self._workspace_dir, summary)
@@ -634,7 +640,7 @@ class AgentWorkbenchPanel(QWidget):
         self._failure_messages = {}
         self._run_checkpoints: dict[str, tuple[str, object]] = {}
         self._plan_confirm = False       # 默认直接执行；可在工具栏切换至「先列计划」两阶段模式
-        self._pending_unsaved_result = None
+        self._pending_saves = {}
         self._save_error_persistent = False
         self._bridge = None              # 跨线程桥（延迟创建）
         self._send_hint_resize_pending = False
@@ -648,9 +654,11 @@ class AgentWorkbenchPanel(QWidget):
         self._conflict_count = 0
         self._conflict_viewer = None
         self._changes_scan_gen = 0
+        self._changes_limit = 80
         self._changes_worker = None
         self._stale_changes_workers: list[QThread] = []
         self._pending_diff_select_rel = ''
+        self._text_drafts = {}
         self._setup_ui()
         self._progress_timer = QTimer(self)
         self._progress_timer.setInterval(40)
@@ -658,8 +666,16 @@ class AgentWorkbenchPanel(QWidget):
         self._progress_timer.start()
         self.set_language(language)
         self._reload_models()
-        # 恢复最近使用的工作台
-        metas = list_workspaces()
+        # A damaged index must not be presented as a new empty workspace.
+        try:
+            metas = load_index(strict=True)
+        except OSError:
+            self.setEnabled(False)
+            QTimer.singleShot(0, lambda: show_warning(
+                self, self._title(), '工作区索引读取失败，已暂停编辑。请检查索引并重新打开工作台。'
+                if self.language == 'zh' else 'Workspace index unavailable. Check it and reopen the workbench.',
+            ))
+            return
         if metas:
             self._select_workspace(str(metas[0].get('id') or ''), select_last_conv=True)
         else:
@@ -759,6 +775,11 @@ class AgentWorkbenchPanel(QWidget):
         self.conflicts_btn.clicked.connect(self._open_conflict_viewer)
         self.conflicts_btn.hide()
         top.addWidget(self.conflicts_btn)
+        self.retry_save_btn = QPushButton()
+        apply_button(self.retry_save_btn, 'secondary', compact=True)
+        self.retry_save_btn.clicked.connect(self._retry_unsaved_result)
+        self.retry_save_btn.hide()
+        top.addWidget(self.retry_save_btn)
 
         self.new_btn = QPushButton()
         self.new_btn.setObjectName('agent-new-ws-ghost')
@@ -1105,6 +1126,7 @@ class AgentWorkbenchPanel(QWidget):
 
         from ui.chat_kit.diff_panel import WorkspaceChangesWidget
         self.changes_panel = WorkspaceChangesWidget(self.inspector_tabs, language=self.language)
+        self.changes_panel.more_requested.connect(self._load_more_changes)
         self.changes_panel.refresh_requested.connect(lambda: self._refresh_workspace_changes(force=True))
         self.changes_panel.open_file_requested.connect(self._open_workspace_artifact)
         self.changes_panel.reveal_file_requested.connect(self._reveal_workspace_artifact)
@@ -1210,6 +1232,7 @@ class AgentWorkbenchPanel(QWidget):
         if hasattr(self, 'open_dir_btn'):
             self.open_dir_btn.setToolTip('在资源管理器中打开目录' if zh else 'Open folder in Explorer')
         self.new_ws_btn.setText('＋  新对话' if zh else '＋  New chat')
+        self.retry_save_btn.setText('重试保存' if zh else 'Retry save')
         self.new_btn.setText('＋ 新建' if zh else '+ New')
         self.new_btn.setToolTip('新建工作区' if zh else 'Create new workspace')
         self.space_new_btn.setToolTip('在当前工作区新建对话' if zh else 'New conversation in current workspace')
@@ -1451,6 +1474,8 @@ class AgentWorkbenchPanel(QWidget):
         current_tip = tip_plan if self._plan_confirm else tip_direct
         self.exec_mode_combo.setToolTip(current_tip)
         self._sync_exec_mode_pill()
+        if hasattr(self, 'model_pill'):
+            self._sync_model_pill_mode()
 
     def _intranet_plan_skip(self) -> bool:
         """Intranet mode runs directly instead of showing a plan first."""
@@ -1461,11 +1486,26 @@ class AgentWorkbenchPanel(QWidget):
             return False
 
     def _on_exec_mode_changed(self, index: int):
-        self._plan_confirm = bool(self.exec_mode_combo.itemData(index))
-        self._update_exec_mode_tooltips()
+        if self._closing or self._agent_worker is not None:
+            self.exec_mode_combo.blockSignals(True)
+            self.exec_mode_combo.setCurrentIndex(int(self._plan_confirm))
+            self.exec_mode_combo.blockSignals(False)
+            return
+        requested = bool(self.exec_mode_combo.itemData(index))
         if self._workspace_session:
-            self._workspace_session['plan_confirm'] = self._plan_confirm
-            save_workspace(self._workspace_session)
+            try:
+                updated = update_workspace(self._workspace_session['id'], {'plan_confirm': requested})
+                if not updated:
+                    raise OSError('工作区已不存在')
+            except (OSError, ValueError) as exc:
+                self.exec_mode_combo.blockSignals(True)
+                self.exec_mode_combo.setCurrentIndex(int(self._plan_confirm))
+                self.exec_mode_combo.blockSignals(False)
+                show_warning(self, self._title(), redact_error(str(exc)))
+                return
+            self._workspace_session = updated
+        self._plan_confirm = requested
+        self._update_exec_mode_tooltips()
 
     def _sync_exec_mode_pill(self):
         pill = getattr(self, 'exec_mode_pill', None)
@@ -1488,6 +1528,8 @@ class AgentWorkbenchPanel(QWidget):
         pill.style().polish(pill)
 
     def _cycle_exec_mode(self):
+        if self._closing or self._agent_worker is not None:
+            return
         next_idx = 0 if self._plan_confirm else 1
         self.exec_mode_combo.setCurrentIndex(next_idx)
         self._sync_exec_mode_pill()
@@ -1538,15 +1580,18 @@ class AgentWorkbenchPanel(QWidget):
         removed = int(getattr(summary, 'total_removed', 0) or 0)
         has_changes = count > 0
         if has_changes:
+            partial = getattr(summary, 'remaining_candidates', 0) > 0
             delta_parts = []
             if added > 0:
                 delta_parts.append(f'+{added}')
             if removed > 0:
                 delta_parts.append(f'-{removed}')
             delta_str = ('  ' + ' '.join(delta_parts)) if delta_parts else ''
+            if partial:
+                count = f'{count}…'
             btn.setText((f'变更 {count}{delta_str}') if zh else (f'Changes {count}{delta_str}'))
             btn.setToolTip(
-                f'当前工作区共有 {count} 个文件变更（+{added} / -{removed}），点击审查 Diff'
+                f'当前已加载 {count} 个文件变更（+{added} / -{removed}），点击审查 Diff'
                 if zh else f'{count} changed files (+{added} / -{removed}); click to inspect diff'
             )
         else:
@@ -1556,7 +1601,13 @@ class AgentWorkbenchPanel(QWidget):
         btn.style().unpolish(btn)
         btn.style().polish(btn)
 
+    def _load_more_changes(self):
+        self._changes_limit += 80
+        self._refresh_workspace_changes(force=True)
+
     def _refresh_workspace_changes(self, *, force: bool = True, select_rel: str = '', auto_open_if_changed: bool = False):
+        if self._closing:
+            return
         ws_dir = str((self._workspace_session or {}).get('workspace_dir') or '').strip()
         if not ws_dir or not os.path.isdir(ws_dir):
             from tools.workbench.workspace_changes import WorkspaceChangeSummary
@@ -1575,8 +1626,9 @@ class AgentWorkbenchPanel(QWidget):
         if hasattr(self, 'changes_panel'):
             self.changes_panel.set_loading(True)
         if self._changes_worker is not None and self._changes_worker.isRunning():
+            self._changes_worker.requestInterruption()
             self._stale_changes_workers.append(self._changes_worker)
-        worker = _WorkspaceChangesWorker(gen, ws_dir)
+        worker = _WorkspaceChangesWorker(gen, ws_dir, limit=self._changes_limit, select_rel=select_rel)
         self._changes_worker = worker
         worker.completed.connect(self._on_workspace_changes_ready, Qt.ConnectionType.QueuedConnection)
         worker.finished.connect(lambda w=worker: self._on_changes_worker_finished(w), Qt.ConnectionType.QueuedConnection)
@@ -1592,11 +1644,13 @@ class AgentWorkbenchPanel(QWidget):
         except RuntimeError:
             pass
 
+        self._finish_shutdown_if_idle()
+
     def _on_workspace_changes_ready(self, gen: int, ws_dir: str, summary):
         if self._closing or gen != self._changes_scan_gen:
             return
         cur_ws = str((self._workspace_session or {}).get('workspace_dir') or '').strip()
-        if cur_ws and os.path.normcase(os.path.realpath(cur_ws)) != os.path.normcase(os.path.realpath(ws_dir)):
+        if not cur_ws or os.path.normcase(os.path.realpath(cur_ws)) != os.path.normcase(os.path.realpath(ws_dir)):
             return
         select_rel = self._pending_diff_select_rel
         self._pending_diff_select_rel = ''
@@ -1691,31 +1745,12 @@ class AgentWorkbenchPanel(QWidget):
         self.open_model_settings.emit(str(model.get('id') or ''))
 
     def _switch_to_fallback_model(self, model_id: str):
-        target = str(model_id or '').strip()
-        if not target:
-            return
-        for idx in range(self.model_combo.count()):
-            data = self.model_combo.itemData(idx)
-            if isinstance(data, dict) and str(data.get('id') or '') == target:
-                self.model_combo.setCurrentIndex(idx)
-                if hasattr(self, 'model_pill'):
-                    self.model_pill.sync()
-                self.refresh_llm_health_banner()
-                return
+        from ui.llm_status_banner import switch_to_fallback_model
+        switch_to_fallback_model(self, model_id)
 
     def _import_connections_from_banner(self):
-        from ui.connection_transfer_dialog import open_import_connections_dialog
-        result = open_import_connections_dialog(
-            self,
-            language=self.language,
-            preferred_categories=('models',),
-        )
-        if result is not None and result.changed_categories:
-            if 'models' in result.changed_categories:
-                self._reload_models()
-            win = self.window()
-            if hasattr(win, '_on_connections_imported'):
-                win._on_connections_imported(result.changed_categories)
+        from ui.llm_status_banner import import_models_from_banner
+        import_models_from_banner(self)
 
     def _ping_current_model(self):
         if self._closing or self._ping_worker is not None:
@@ -1737,6 +1772,12 @@ class AgentWorkbenchPanel(QWidget):
 
     def _on_agent_ping_done(self, payload: dict, worker=None):
         if self._closing or (worker is not None and self._ping_worker is not None and worker is not self._ping_worker):
+            return
+        if worker is not None and (worker is not self._ping_worker or worker.cfg != self._current_model()):
+            if hasattr(self, 'llm_banner'):
+                self.llm_banner.set_retrying(False)
+            if getattr(self, '_transient_text', '') in ('正在测试当前模型连通性…', 'Testing model connectivity…'):
+                self._clear_transient_status()
             return
         zh = self.language == 'zh'
         if hasattr(self, 'llm_banner'):
@@ -1765,6 +1806,8 @@ class AgentWorkbenchPanel(QWidget):
                 worker.deleteLater()
             except RuntimeError:
                 pass
+
+        self._finish_shutdown_if_idle()
 
     def _hide_llm_banner(self):
         if hasattr(self, 'llm_banner'):
@@ -1876,10 +1919,9 @@ class AgentWorkbenchPanel(QWidget):
             self._refresh_tree(ws_dir)
         else:
             self.project_tree.clear()
-        self._refresh_workspace_changes(force=True)
         self._render_conversation(ws, conv)
         self._refresh_space_tree(select_ws_id=ws.get('id'),
-                                 select_conv_id=conv.get('id') if select_last_conv else '')
+                                 select_conv_id=conv.get('id') if select_last_conv and conv else '')
 
     def _open_intranet_diagnostics(self):
         """Read-only diagnostics dialog; the outbound gate lives in the run call."""
@@ -1903,7 +1945,11 @@ class AgentWorkbenchPanel(QWidget):
         remember_dialog_path('agent_workspace', path, is_directory=True)
         if not self._workspace_session:
             ws = empty_workspace(title='新工作台' if self.language == 'zh' else 'New workspace')
-            save_workspace(ws)
+            try:
+                save_workspace(ws)
+            except (OSError, ValueError) as exc:
+                show_warning(self, self._title(), redact_error(str(exc)))
+                return
             self._workspace_session = ws
             self._tool_calls = []
             self._plan_confirm = False
@@ -1914,11 +1960,16 @@ class AgentWorkbenchPanel(QWidget):
         elif os.path.realpath(str(self._workspace_session.get('workspace_dir') or '')) != os.path.realpath(path):
             self._invalidate_active_task('workspace directory changed')
             self._clear_attachments()
-        self._workspace_session['workspace_dir'] = path
-        save_workspace(self._workspace_session)
+        try:
+            updated = update_workspace(self._workspace_session['id'], {'workspace_dir': path})
+            if not updated:
+                raise OSError('工作区已不存在')
+        except (OSError, ValueError) as exc:
+            show_warning(self, self._title(), redact_error(str(exc)))
+            return
+        self._workspace_session = updated
         self._set_workspace_dir_label(path)
         self._refresh_tree(path)
-        self._refresh_workspace_changes(force=True)
         self._render_conversation(self._workspace_session, self._active_conversation_of(self._workspace_session))
         self._refresh_space_tree(select_ws_id=self._workspace_session.get('id'))
 
@@ -2544,57 +2595,20 @@ class AgentWorkbenchPanel(QWidget):
         meta = item.data(0, Qt.ItemDataRole.UserRole) or {}
         kind = meta.get('kind')
         target_ws_id = str(meta.get('ws_id') or '')
-        target_conv_id = ''
-        target_ws = load_workspace(target_ws_id) if target_ws_id else None
-        if kind == 'space':
-            target_conv = self._active_conversation_of(target_ws or {})
-            target_conv_id = str((target_conv or {}).get('id') or '')
-        elif kind == 'conversation':
-            target_conv_id = str(meta.get('conv_id') or '')
-        self._cancel_for_context_change(
-            target_ws_id, target_conv_id, str((target_ws or {}).get('workspace_dir') or ''),
-        )
-        self._clear_context_budget_state()
-        if kind == 'space':
-            ws = load_workspace(meta.get('ws_id') or '')
-            if not ws:
+        if self._closing or not target_ws_id or kind not in {'space', 'conversation'}:
+            return
+        if kind == 'conversation':
+            conv_id = str(meta.get('conv_id') or '')
+            ws = load_workspace(target_ws_id)
+            if not ws or not conv_id:
                 return
-            self._workspace_session = ws
-            self._plan_confirm = False if self._intranet_plan_skip() else bool(ws.get('plan_confirm'))
-            self.exec_mode_combo.blockSignals(True)
-            self.exec_mode_combo.setCurrentIndex(1 if self._plan_confirm else 0)
-            self.exec_mode_combo.blockSignals(False)
-            self._update_exec_mode_tooltips()
-            ws_dir = ws.get('workspace_dir') or ''
-            self._set_workspace_dir_label(ws_dir)
-            if ws_dir:
-                self._refresh_tree(ws_dir)
-            else:
-                self.project_tree.clear()
-            conv = self._active_conversation_of(ws)
-            self._render_conversation(ws, conv)
-        elif kind == 'conversation':
-            ws_id = meta.get('ws_id')
-            conv_id = meta.get('conv_id')
-            ws = load_workspace(ws_id)
-            if not ws:
+            try:
+                if ws.get('active_conv_id') != conv_id and not set_active_conversation(target_ws_id, conv_id):
+                    return
+            except (OSError, ValueError) as exc:
+                show_warning(self, self._title(), redact_error(str(exc)))
                 return
-            if ws.get('active_conv_id') != conv_id:
-                ws = set_active_conversation(ws_id, conv_id) or ws
-            self._workspace_session = ws
-            self._plan_confirm = False if self._intranet_plan_skip() else bool(ws.get('plan_confirm'))
-            self.exec_mode_combo.blockSignals(True)
-            self.exec_mode_combo.setCurrentIndex(1 if self._plan_confirm else 0)
-            self.exec_mode_combo.blockSignals(False)
-            self._update_exec_mode_tooltips()
-            ws_dir = ws.get('workspace_dir') or ''
-            self._set_workspace_dir_label(ws_dir)
-            if ws_dir:
-                self._refresh_tree(ws_dir)
-            else:
-                self.project_tree.clear()
-            conv = self._active_conversation_of(ws)
-            self._render_conversation(ws, conv)
+        self._select_workspace(target_ws_id, select_last_conv=kind == 'conversation')
 
     def _active_conversation_of(self, ws: dict) -> dict | None:
         convs = ws.get('conversations') or []
@@ -2622,8 +2636,34 @@ class AgentWorkbenchPanel(QWidget):
         """把某对话的消息渲染到中栏。"""
         key = (str((ws or {}).get('id') or ''), str((conv or {}).get('id') or ''))
         previous_key = getattr(self, '_rendered_conversation_key', None)
-        if key != previous_key:
+        ws_dir = str((ws or {}).get('workspace_dir') or '')
+        scope = (key[0], os.path.normcase(os.path.realpath(ws_dir)) if ws_dir else '')
+        old_scope = getattr(self, '_rendered_workspace_scope', None)
+        if key != previous_key or scope != old_scope:
+            if previous_key is not None:
+                # Keep unsent text in memory only. File references never cross scopes.
+                if previous_key != key or (old_scope and old_scope[1]):
+                    text = self.input.toPlainText()
+                    if text:
+                        self._text_drafts[(old_scope, previous_key)] = text
+                    self.input.setPlainText(self._text_drafts.pop((scope, key), ''))
+                self._clear_attachments()
             self._select_skill(None)
+        if scope != old_scope:
+            self._rendered_workspace_scope = scope
+            self._changes_limit = 80
+            if self._changes_worker is not None:
+                self._changes_worker.requestInterruption()
+            self._pending_diff_select_rel = ''
+            self._auto_open_changes_after_scan = False
+            self._changes_scan_gen += 1
+            from tools.workbench.workspace_changes import WorkspaceChangeSummary
+            empty = WorkspaceChangeSummary(workspace_dir=ws_dir)
+            self.changes_panel.set_loading(False)
+            self.changes_panel.set_summary(empty)
+            self._update_changes_header_pill(empty)
+            if ws_dir:
+                self._refresh_workspace_changes(force=True)
         previous_scroll = self.scroll.verticalScrollBar().value()
         follow_tail = key != previous_key or self._is_thread_at_bottom()
         self._rendered_conversation_key = key
@@ -2649,13 +2689,26 @@ class AgentWorkbenchPanel(QWidget):
         turn_artifacts: list[dict] = []
         ws_dir = str((ws or {}).get('workspace_dir') or '')
         call_records = {
-            str(call.get('id') or ''): call
+            (str(call.get('run_id') or ''), str(call.get('id') or '')): call
             for call in conv.get('tool_calls') or []
             if isinstance(call, dict) and call.get('id')
         }
+        # The detail list is capped, but paired tool messages remain in history.
+        for message in conv.get('messages') or ():
+            if message.get('role') != 'tool' or not message.get('tool_run_id'):
+                continue
+            receipt_key = (message['tool_run_id'], message.get('tool_call_id'))
+            if receipt_key in call_records:
+                continue
+            try:
+                receipt = json.loads(message.get('content') or '')
+            except (TypeError, ValueError):
+                continue
+            if isinstance(receipt, dict) and isinstance(receipt.get('ok'), bool):
+                call_records[receipt_key] = {'result': receipt.get('data'), 'error': not receipt['ok']}
         call_states = {cid: ('failed' if rec.get('error') else 'ok') for cid, rec in call_records.items()}
 
-        def record_artifact(tool_name: str, arguments: dict, call_id: str) -> None:
+        def record_artifact(tool_name: str, arguments: dict, call_id: tuple[str, str]) -> None:
             if tool_name not in _ARTIFACT_TOOLS:
                 return
             if call_id and call_states.get(call_id) != 'ok':
@@ -2750,7 +2803,7 @@ class AgentWorkbenchPanel(QWidget):
                         arguments = json.loads(function.get('arguments') or '{}')
                     except (TypeError, ValueError):
                         arguments = {}
-                    cid = str(call.get('id') or '')
+                    cid = (msg.get('tool_run_id') or '', str(call.get('id') or ''))
                     state = call_states.get(cid, 'recorded')
                     tool_name = str(function.get('name') or '')
                     pending.append(('step', (tool_name, arguments, state)))
@@ -2917,6 +2970,7 @@ class AgentWorkbenchPanel(QWidget):
                 self.project_tree.clear()
                 self._render_conversation({}, None)
                 self._set_workspace_dir_label('')
+        self._text_drafts = {k: v for k, v in self._text_drafts.items() if k[1][0] != ws_id}
         self._refresh_space_tree()
 
     def _rename_conversation(self, ws_id: str, conv_id: str):
@@ -3248,10 +3302,14 @@ class AgentWorkbenchPanel(QWidget):
         title, ok = QInputDialog.getText(self, '新建工作台', '工作台名称：')
         if not ok or not title.strip():
             return
+        ws = empty_workspace(title=title.strip())
+        try:
+            save_workspace(ws)
+        except (OSError, ValueError) as exc:
+            show_warning(self, self._title(), redact_error(str(exc)))
+            return
         self._invalidate_active_task('workspace changed')
         self._clear_attachments()
-        ws = empty_workspace(title=title.strip())
-        save_workspace(ws)
         self._workspace_session = ws
         self._tool_calls = []
         self._plan_confirm = False if self._intranet_plan_skip() else bool(ws.get('plan_confirm'))
@@ -3280,10 +3338,12 @@ class AgentWorkbenchPanel(QWidget):
             apply_button(self.send_btn, 'primary', compact=True)
             self.send_btn.setEnabled(not self._closing)
         self.send_btn.setMinimumWidth(self.send_btn.sizeHint().width())
+        self.retry_save_btn.setEnabled(not is_running and not self._closing)
         self.model_combo.setEnabled(not is_running and not self._closing)
         if hasattr(self, 'model_pill'):
             self.model_pill.setEnabled(not is_running and not self._closing)
         self.exec_mode_combo.setEnabled(not is_running and not self._closing)
+        self.exec_mode_pill.setEnabled(not is_running and not self._closing)
         self.input.setEnabled(not self._closing)
         self.add_attachment_btn.setEnabled(not is_running and not self._closing)
 
@@ -3324,6 +3384,11 @@ class AgentWorkbenchPanel(QWidget):
         """工作台发送：启动 ReAct 循环。"""
         if self._closing or self._agent_worker is not None:
             return
+        workspace_id = (self._workspace_session or {}).get('id')
+        if any(item['session_id'] == workspace_id for item, _ in self._pending_saves.values()):
+            show_warning(self, self._title(), '上轮结果尚未保存，请先点击“重试保存”。'
+                         if self.language == 'zh' else 'Retry saving the previous result before sending.')
+            return
         user_text = self.input.toPlainText().strip()
         if not user_text and not self._file_attachments and not self._image_attachments:
             return
@@ -3331,8 +3396,14 @@ class AgentWorkbenchPanel(QWidget):
         if not model_cfg.get('enabled') or not model_cfg.get('base_url'):
             self.refresh_llm_health_banner()
             return
+        if self._image_attachments and not model_cfg.get('supports_vision'):
+            show_warning(self, self._title(), '请切换到支持视觉的模型，或移除图片后再发送。'
+                         if self.language == 'zh' else 'Select a vision model or remove the images.')
+            return
         if not self._workspace_session:
             self._new_workspace()
+            if user_text and not self.input.toPlainText():
+                self.input.setPlainText(user_text)
         ws = self._workspace_session
         if not ws:
             return
@@ -3385,11 +3456,8 @@ class AgentWorkbenchPanel(QWidget):
                 'size': img_size,
             })
         if len(valid_attachments) != len(attachments) or len(valid_images) != len(image_attachments):
-            self._file_attachments = valid_attachments
-            self._image_attachments = valid_images
-            self._refresh_attachment_bar()
-        if (attachments or image_attachments) and not valid_attachments and not valid_images and not user_text:
-            self._append_message('assistant', '附件已失效，请重新选择文件或图片。' if self.language == 'zh' else 'The attachment is no longer valid. Pick a file or image again.')
+            show_warning(self, self._title(), '部分附件已失效或超过限制，请移除或重新选择后再发送。'
+                         if self.language == 'zh' else 'Remove or replace unavailable or oversized attachments.')
             return
         extra_blocks = []
         if valid_attachments:
@@ -3445,10 +3513,23 @@ class AgentWorkbenchPanel(QWidget):
         if conv is None:
             self._append_message('assistant', '请先新建对话。' if self.language == 'zh' else 'Create a conversation before starting a task.')
             return
-        self.input.clear()
         import copy
         from tools.agent_core import CancellationToken
         from tools.workbench import ShadowCheckpointManager
+
+        prepared_image_urls = []
+        if valid_image_records:
+            from ui.chat_kit.attachments import prepare_vision_data_uris
+            prepared = prepare_vision_data_uris(
+                [rec['path'] for rec in valid_image_records],
+                max_total_raw_bytes=MAX_VISION_WIRE_RAW_BYTES,
+                payload_text_bytes=len(text.encode('utf-8')),
+            )
+            if len(prepared) != len(valid_image_records):
+                show_warning(self, self._title(), '图片不可用或请求过大，请检查附件或缩短内容后重试。'
+                             if self.language == 'zh' else 'Images unavailable or over budget. Check attachments or shorten the message.')
+                return
+            prepared_image_urls = [item['data_uri'] for item in prepared]
 
         task_id = uuid.uuid4().hex
         if not GLOBAL_WORKSPACE_GATE.try_acquire(ws_dir, task_id):
@@ -3466,9 +3547,8 @@ class AgentWorkbenchPanel(QWidget):
         worker_started = False
         checkpoint = None
         try:
-            self._clear_attachments()
-            messages = copy.deepcopy(prev_messages)
-            tool_calls = copy.deepcopy(prev_tool_calls)
+            messages = list(prev_messages)
+            tool_calls = list(prev_tool_calls)
             user_message = {'id': 'wb-user-' + uuid.uuid4().hex, 'role': 'user', 'content': text}
             if valid_attachments or valid_images:
                 zh_now = self.language == 'zh'
@@ -3502,12 +3582,23 @@ class AgentWorkbenchPanel(QWidget):
             conv['messages'] = messages
             conv['tool_calls'] = tool_calls
             save_workspace(ws)
-            self._render_conversation(ws, conv, live_skill=skill_snapshot is not None)
-
+            # The existing thread is already rendered. Replaying every historical
+            # checkpoint on each send would block the GUI before the worker starts.
+            if prev_messages and getattr(self, '_rendered_conversation_key', None) == (ws['id'], conv['id']):
+                self._clear_stream_preview()
+                self._clear_transient_status()
+                self._live_step_group = None
+                self._append_message('user', text, message=user_message)
+                if skill_snapshot is not None:
+                    group = _StepGroup(live=True, language=self.language, skill_title=skill_snapshot.title)
+                    label = '技能版本' if self.language == 'zh' else 'Skill version'
+                    group.add_note(f'{label} · {skill_snapshot.version_hash[:12]}')
+                    self._live_step_group = group
+                    self._insert_thread_widget(group)
+            else:
+                self._render_conversation(ws, conv, live_skill=skill_snapshot is not None)
             self._scroll_to_bottom()
 
-            self._save_error_persistent = False
-            self._pending_unsaved_result = None
             checkpoint = ShadowCheckpointManager(task_id, workspace_dir=ws_dir)
             from tools.agent_diag import log_agent_event
             log_agent_event('wb_send', task=task_id,
@@ -3548,20 +3639,6 @@ class AgentWorkbenchPanel(QWidget):
             confirm_file_cb = lambda title, content: bridge.confirm_file(task_id, title, content, cancellation)
             progress_cb = bridge.progress
 
-            prepared_image_urls: list[str] = []
-            if valid_image_records:
-                from ui.chat_kit.attachments import prepare_vision_data_uris
-                try:
-                    msg_bytes = len(json.dumps(messages, ensure_ascii=False).encode('utf-8'))
-                except Exception:
-                    msg_bytes = 0
-                prepared = prepare_vision_data_uris(
-                    [rec['path'] for rec in valid_image_records],
-                    max_total_raw_bytes=MAX_VISION_WIRE_RAW_BYTES,
-                    payload_text_bytes=msg_bytes,
-                )
-                prepared_image_urls = [p['data_uri'] for p in prepared if p.get('ok') and p.get('data_uri')]
-
             worker = _WorkbenchWorker(
                 user_message=text,
                 workspace_dir=ws_dir,
@@ -3595,6 +3672,8 @@ class AgentWorkbenchPanel(QWidget):
             )
             worker.start()
             worker_started = True
+            self.input.clear()
+            self._clear_attachments()
             self._sync_running_state()
         except Exception as exc:
             if not worker_started:
@@ -3778,6 +3857,45 @@ class AgentWorkbenchPanel(QWidget):
             self._set_transient_status('正在停止…' if self.language == 'zh' else 'Stopping…')
         self._sync_running_state()
 
+    def _retry_unsaved_result(self):
+        if not self._pending_saves or self._agent_worker is not None or self._closing:
+            return
+        current = (self._workspace_session or {}).get('id')
+        pending, answer = next((item for item in self._pending_saves.values() if item[0]['session_id'] == current),
+                               next(iter(self._pending_saves.values())))
+        try:
+            outcome = commit_conversation_result(**pending)
+            if outcome['status'] == 'missing':
+                raise OSError('原会话已不存在' if self.language == 'zh' else 'Original conversation no longer exists')
+        except (OSError, TypeError, ValueError) as exc:
+            zh = self.language == 'zh'
+            if confirm_action(
+                self, '暂存结果仍未保存' if zh else 'Result is still unsaved',
+                redact_error(str(exc)) + ('\n是否复制本轮回答并放弃这条待保存记录？取消可继续保留并重试。'
+                                          if zh else '\nCopy the answer and discard this pending save? Cancel to keep it for retry.'),
+                confirm_text='复制并放弃暂存' if zh else 'Copy and discard', danger=True,
+            ):
+                if answer:
+                    QApplication.clipboard().setText(answer)
+                self._pending_saves.pop(pending['run_id'], None)
+                self.retry_save_btn.setVisible(bool(self._pending_saves))
+                self._save_error_persistent = bool(self._pending_saves)
+                self._clear_transient_status()
+                if current == pending['session_id']:
+                    self._select_workspace(current, select_last_conv=True)
+            return
+        self._pending_saves.pop(pending['run_id'], None)
+        self._save_error_persistent = False
+        self.retry_save_btn.setVisible(bool(self._pending_saves))
+        self._clear_transient_status()
+        if (self._workspace_session or {}).get('id') == pending['session_id']:
+            self._select_workspace(pending['session_id'], select_last_conv=True)
+        else:
+            self._refresh_space_tree()
+        if outcome['status'] == 'stale':
+            show_warning(self, self._title(), '对话已变化，结果已存入冲突记录。'
+                         if self.language == 'zh' else 'Conversation changed. Saved as a conflicting run.')
+
     def _on_agent_completed(self, task_id: str, final_answer: str, messages: list, tool_calls: list):
         from tools.agent_diag import log_agent_event
         log_agent_event('wb_result_received', task=task_id, answer_chars=len(final_answer), tools=len(tool_calls))
@@ -3822,43 +3940,34 @@ class AgentWorkbenchPanel(QWidget):
             message_id = str(answer_message.get('id') or '')
             if message_id:
                 self._failure_messages[message_id] = reason
+        submission = dict(
+            session_id=task['workspace_id'], conversation_id=task['conversation_id'],
+            expected_workspace_revision=task['workspace_revision'],
+            expected_conversation_revision=task['conversation_revision'],
+            messages=persisted_messages, tool_calls=list(tool_calls or []),
+            context_memory=getattr(self._agent_worker, 'context_memory', None),
+            run_id=task_id, base_message_count=task['base_message_count'],
+            base_tool_call_count=task['base_tool_call_count'],
+        )
         try:
-            committed = commit_conversation_result(
-                task['workspace_id'], task['conversation_id'],
-                expected_workspace_revision=task['workspace_revision'],
-                expected_conversation_revision=task['conversation_revision'],
-                messages=persisted_messages, tool_calls=list(tool_calls or []),
-                context_memory=getattr(self._agent_worker, 'context_memory', None),
-                run_id=task_id, base_message_count=task['base_message_count'],
-                base_tool_call_count=task['base_tool_call_count'],
-            )
-        except (OSError, TypeError, ValueError) as exc:
+            committed = commit_conversation_result(**submission)
+            if committed['status'] == 'missing':
+                raise OSError('Original conversation is missing')
+        except (OSError, TypeError, ValueError):
             self._clear_stream_preview()
-            self._pending_unsaved_result = {
-                'workspace_id': task['workspace_id'],
-                'conversation_id': task['conversation_id'],
-                'expected_workspace_revision': task['workspace_revision'],
-                'expected_conversation_revision': task['conversation_revision'],
-                'messages': list(persisted_messages),
-                'tool_calls': list(tool_calls or []),
-                'context_memory': getattr(self._agent_worker, 'context_memory', None),
-                'run_id': task_id,
-                'base_message_count': task['base_message_count'],
-                'base_tool_call_count': task['base_tool_call_count'],
-                'final_text': str(final_answer or ''),
-                'error': redact_error(str(exc)),
-            }
+            self._pending_saves[task_id] = (submission, str(final_answer or ''))
+            self.retry_save_btn.show()
             self._save_error_persistent = True
             self._set_transient_status(
-                '⚠️ 任务结果保存失败，结果已暂存内存，请保留当前窗口或复制正文后再重试。'
+                '⚠️ 任务结果仅暂存在内存，退出前请点击“重试保存”或复制正文。'
                 if self.language == 'zh' else
                 '⚠️ Could not save the result to disk. Output is preserved in memory; keep this window open.'
             )
             if self._task_is_current(task_id, allow_stopped=True) and str(final_answer or '').strip():
                 self._append_message('assistant', str(final_answer or ''))
             return
-        self._pending_unsaved_result = None
         self._save_error_persistent = False
+        self.retry_save_btn.setVisible(bool(self._pending_saves))
         ws = committed['workspace']
         if not ws:
             self._clear_stream_preview()
@@ -4072,9 +4181,12 @@ class AgentWorkbenchPanel(QWidget):
         cur_ws_dir = str((self._workspace_session or {}).get('workspace_dir') or '')
         cur_ws_norm = os.path.normcase(os.path.realpath(os.path.abspath(cur_ws_dir))) if cur_ws_dir else ''
         entry = self._run_checkpoints.get(rid)
-        if entry is not None and cur_ws_norm:
+        if not cur_ws_norm or not os.path.isdir(cur_ws_dir):
+            show_warning(self, self._title(), '请先切回原工作目录再撤销。' if zh else 'Switch back to the original workspace first.')
+            return
+        if entry is not None:
             cached_ws_norm = os.path.normcase(os.path.realpath(os.path.abspath(str(entry[0] or '')))) if entry[0] else ''
-            if cached_ws_norm and cached_ws_norm != cur_ws_norm:
+            if cached_ws_norm != cur_ws_norm:
                 show_warning(
                     self,
                     '撤销本轮修改' if zh else 'Undo run changes',
@@ -4125,6 +4237,18 @@ class AgentWorkbenchPanel(QWidget):
             )
             return
 
+        touched = tuple(checkpoint.touched_files)
+        scope = '\n'.join(f'• {path}' for path in touched)
+        if not confirm_action(
+            self, '确认撤销整轮修改' if zh else 'Confirm undo of entire run',
+            (f'差异可能包含多轮改动。本次仅撤销轮次 {rid[:12]}，涉及以下 {len(touched)} 个文件：\n{scope}'
+             if zh else f'The diff may span multiple runs. Undo only run {rid[:12]} ({len(touched)} files):\n{scope}'),
+            confirm_text='继续撤销' if zh else 'Continue', danger=True,
+        ):
+            return
+        current = str((self._workspace_session or {}).get('workspace_dir') or '')
+        if not current or os.path.normcase(os.path.realpath(current)) != cur_ws_norm:
+            return
         created_files = tuple(getattr(checkpoint, 'created_files', ()) or ())
         remove_created = True
         if created_files:
@@ -4147,6 +4271,9 @@ class AgentWorkbenchPanel(QWidget):
                 danger=True,
             ))
 
+        current = str((self._workspace_session or {}).get('workspace_dir') or '')
+        if self._closing or not current or os.path.normcase(os.path.realpath(current)) != cur_ws_norm:
+            return
         rb_owner = f'rollback-{rid}-{uuid.uuid4().hex[:8]}'
         if not GLOBAL_WORKSPACE_GATE.try_acquire(ws_dir, rb_owner):
             show_warning(
@@ -4199,7 +4326,10 @@ class AgentWorkbenchPanel(QWidget):
                 except RuntimeError:
                     pass
             self._run_checkpoints.pop(str(run_id or ''), None)
-        if ws_dir and os.path.isdir(ws_dir):
+        current = str((self._workspace_session or {}).get('workspace_dir') or '')
+        if self._closing or not current or os.path.normcase(os.path.realpath(current)) != os.path.normcase(os.path.realpath(ws_dir)):
+            return
+        if os.path.isdir(ws_dir):
             self._refresh_tree(ws_dir)
             self._refresh_workspace_changes(force=True)
         parts: list[str] = []
@@ -4242,10 +4372,7 @@ class AgentWorkbenchPanel(QWidget):
             worker.deleteLater()
         except RuntimeError:
             pass
-        if self._closing and self._agent_worker is None and not self._stale_workers and not self._rollback_workers:
-            self._shutdown_complete = True
-            if self._close_pending:
-                QTimer.singleShot(0, self.close)
+        self._finish_shutdown_if_idle()
 
     def _on_agent_failed(self, task_id: str, error_text: str):
         """工作台 Agent 子线程异常兜底：在主线程复位按钮并提示，绝不闪退。"""
@@ -4298,20 +4425,25 @@ class AgentWorkbenchPanel(QWidget):
             if not getattr(self, '_save_error_persistent', False):
                 self._clear_transient_status()
             self._clear_stream_preview()
-        if self._closing and self._agent_worker is None and not self._stale_workers and not self._rollback_workers:
-            if self._progress_timer is not None:
-                self._progress_timer.stop()
-            if self._bridge is not None:
-                self._bridge.cancel_all()
-                self._bridge.deleteLater()
-                self._bridge = None
-            self._shutdown_complete = True
-            if self._close_pending:
-                QTimer.singleShot(0, self.close)
+        self._finish_shutdown_if_idle()
+
         self._sync_running_state()
 
     def agent_is_running(self) -> bool:
-        return self._agent_worker is not None or bool(self._stale_workers) or bool(self._rollback_workers)
+        return bool(self._agent_worker is not None or self._stale_workers or self._rollback_workers
+                    or self._changes_worker is not None or self._stale_changes_workers
+                    or self._ping_worker is not None or self._stale_ping_workers)
+
+    def _finish_shutdown_if_idle(self):
+        if not self._closing or self._shutdown_complete or self.agent_is_running():
+            return
+        if self._bridge is not None:
+            self._bridge.cancel_all()
+            self._bridge.deleteLater()
+            self._bridge = None
+        self._shutdown_complete = True
+        if self._close_pending:
+            QTimer.singleShot(0, self.close)
 
     def agent_shutdown_cleanup(self) -> bool:
         """Request cancellation and report completion without waiting on the GUI thread."""
@@ -4327,22 +4459,13 @@ class AgentWorkbenchPanel(QWidget):
             if task and task.get('cancellation') is not None:
                 task['invalidated'] = True
                 task['cancellation'].cancel('application shutdown')
-            if self._ping_worker is not None:
-                if self._ping_worker.isRunning():
-                    self._stale_ping_workers.append(self._ping_worker)
-                self._ping_worker = None
-            if self._changes_worker is not None:
-                if self._changes_worker.isRunning():
-                    self._stale_changes_workers.append(self._changes_worker)
-                self._changes_worker = None
-            active_workers = [w for w in ([self._agent_worker, *self._stale_workers]) if w is not None]
-            for worker in active_workers:
-                worker.stop()
-            if not active_workers and not self._rollback_workers:
-                if self._bridge is not None:
-                    self._bridge.deleteLater()
-                    self._bridge = None
-                self._shutdown_complete = True
+            for worker in [self._changes_worker, *self._stale_changes_workers]:
+                if worker is not None:
+                    worker.requestInterruption()
+            for worker in [self._agent_worker, *self._stale_workers]:
+                if worker is not None:
+                    worker.stop()
+        self._finish_shutdown_if_idle()
         self._sync_running_state()
         return self._shutdown_complete
 

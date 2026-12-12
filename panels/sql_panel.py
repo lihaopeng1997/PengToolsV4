@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import copy
 import os
 import shutil
 import sys
@@ -22,7 +23,7 @@ from tools.sql_tool import (
 )
 from tools.release_prep import (
     RELEASE_SVN_URL, RELEASE_WORKBOOK_NAME, branch_name_from_svn,
-    rank_requirements, release_row_from_requirement, update_release_workbook,
+    publish_release_materials, rank_requirements, release_row_from_requirement,
 )
 from tools.requirements import (
     apply_release_system_writeback, explode_requirement_for_release,
@@ -92,6 +93,7 @@ class SqlExportWorker(QThread):
 
 class SqlToolPanel(QWidget):
     task_completed = pyqtSignal()
+    release_saved = pyqtSignal()
 
     def __init__(self):
         super().__init__()
@@ -437,12 +439,18 @@ class SqlToolPanel(QWidget):
 
     def _load_release_candidates(self):
         """按当前升级日期加载/刷新候选需求（替代「确认日期」）。"""
+        try:
+            loaded = load_requirements(strict=True)
+        except OSError as exc:
+            self._release_loaded = False
+            show_warning(self, '升级准备', str(exc))
+            return
         self._release_loaded = True
         if self._release_reload_timer.isActive():
             self._release_reload_timer.stop()
         target = self.release_date.date().toString('yyyy-MM-dd')
         self._release_date_confirmed = target
-        self._release_all_requirements = load_requirements()
+        self._release_all_requirements = loaded
         ranked = rank_requirements(self._release_all_requirements, target)
         self._release_requirements = []
         for requirement in ranked:
@@ -462,6 +470,7 @@ class SqlToolPanel(QWidget):
             exact += int(checked)
             choose = QTableWidgetItem()
             choose.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+            choose.setData(Qt.ItemDataRole.UserRole, (requirement['_source_id'], requirement['_release_system']))
             choose.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
             choose.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.release_table.setItem(row, 0, choose)
@@ -537,25 +546,35 @@ class SqlToolPanel(QWidget):
     def _system_config(self, name):
         return next((system for system in self._systems if system.get('name') == name), None)
 
-    def _selected_release_rows(self):
+    def _selected_release_rows(self, latest):
         selected = []
-        for row, requirement in enumerate(self._release_requirements):
-            if self.release_table.item(row, 0).checkState() != Qt.CheckState.Checked:
+        baseline = {item['id']: item for item in self._release_all_requirements}
+        current = {item['id']: item for item in latest}
+        if len(current) != len(latest) or len(baseline) != len(self._release_all_requirements):
+            raise ValueError('存在重复的需求 ID，请先在需求管理中核对。')
+        rows = {(item['_source_id'], item['_release_system']): item for item in self._release_requirements}
+        checked_sources = set()
+        for row in range(self.release_table.rowCount()):
+            choice = self.release_table.item(row, 0)
+            if choice.checkState() != Qt.CheckState.Checked:
                 continue
+            key = tuple(choice.data(Qt.ItemDataRole.UserRole) or ())
+            if key not in rows:
+                raise ValueError('发版候选已变化，请刷新候选。')
+            requirement = rows[key]
             system_name = self.release_table.cellWidget(row, 5).currentData()
             if not system_name:
                 raise ValueError(f'请为“{requirement.get("title", "") or requirement.get("code", "")}”选择所属系统')
+            source_id = requirement.get('_source_id')
+            source = current.get(source_id)
+            if source is None or (source_id not in checked_sources and source != baseline.get(source_id)):
+                raise ValueError('选中需求已发生变化或被删除，请刷新候选后重新核对 SQL 和系统。')
+            checked_sources.add(source_id)
+            requirement = dict(requirement)
             svn_url = self.release_table.item(row, 6).text().strip()
             requirement['svn_url'] = svn_url
             requirement['system'] = system_name
             requirement['release_scope'] = self.release_table.item(row, 7).text().strip() or '后端：全部'
-            source = next(
-                (
-                    item for item in (self._release_all_requirements or [])
-                    if item.get('id') and item.get('id') == requirement.get('_source_id')
-                ),
-                requirement,
-            )
             apply_release_system_writeback(
                 source,
                 system_name,
@@ -579,10 +598,14 @@ class SqlToolPanel(QWidget):
     def _generate_release_materials(self):
         target = self.release_date.date().toString('yyyy-MM-dd')
         # 日期若已变，自动按当前日期重新加载，不打断用户再点确认
-        if self._release_date_confirmed != target:
+        if self._release_date_confirmed != target or not self._release_loaded:
             self._load_release_candidates()
+            if not self._release_loaded:
+                return
         try:
-            selected = self._selected_release_rows()
+            baseline = load_requirements(strict=True)
+            latest = copy.deepcopy(baseline)
+            selected = self._selected_release_rows(latest)
             if not selected:
                 raise ValueError('请至少勾选一个本次升级的需求或 BUG')
             root = self.release_root.text().strip()
@@ -612,20 +635,29 @@ class SqlToolPanel(QWidget):
             date_key = target.replace('-', '')
             output_workbook = os.path.join(root, f'{os.path.splitext(RELEASE_WORKBOOK_NAME)[0]}_{date_key}.xlsx')
             workbook_source = output_workbook if os.path.isfile(output_workbook) else template
-            result = update_release_workbook(workbook_source, output_workbook, date_key, [row for _requirement, row in selected])
-            sql_paths = []
+            packages = []
             for system_name, blocks in sql_by_system.items():
                 system = self._system_config(system_name)
                 if not system:
                     raise ValueError(f'系统“{system_name}”没有可用的 SQL 配置')
-                sql_paths.extend(export_sql_package(
-                    os.path.join(root, '升级SQL'), '\n\n'.join(blocks), dict(system),
-                    system.get('prod_env_name', '生产环境'), date_key,
+                packages.extend(build_sql_package(
+                    '\n\n'.join(blocks), dict(system), system.get('prod_env_name', '生产环境'), date_key,
                 ))
-            save_requirements(self._release_all_requirements)
+
+            def commit_ledger():
+                if load_requirements(strict=True) != baseline:
+                    raise ValueError('生成期间需求已更新，请刷新候选后重新生成。')
+                save_requirements(latest)
+
+            result, sql_paths = publish_release_materials(
+                workbook_source, output_workbook, date_key, [row for _, row in selected], packages, commit_ledger,
+            )
         except (OSError, ValueError) as exc:
             show_warning(self, '升级准备', str(exc))
             return
+        # Rebuild rows and their baseline together. Never pair stale table cells with a new version.
+        self._load_release_candidates()
+        self.release_saved.emit()
         self.task_completed.emit()
         message = (
             f'发版清单：{result["path"]}\n'

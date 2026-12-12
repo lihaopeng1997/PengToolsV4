@@ -6512,7 +6512,15 @@ class OpsLogPanel(QWidget):
                 except Exception:
                     pass
 
+    def agent_shutdown_cleanup(self) -> bool:
+        analysis = getattr(self, 'log_analysis_workspace', None)
+        return analysis is None or analysis.shutdown()
+
     def closeEvent(self, event):
+        if not self.agent_shutdown_cleanup():
+            event.ignore()
+            QTimer.singleShot(100, self.close)
+            return
         self._closing = True
         self._cancel_list_ssh_test()
         self._export_gen += 1
@@ -6528,9 +6536,6 @@ class OpsLogPanel(QWidget):
                     pass
         self._finish_query_wait()
         set_button_busy(self.nl_query_btn, False)
-        analysis = getattr(self, 'log_analysis_workspace', None)
-        if analysis is not None:
-            analysis.shutdown()
         try:
             from ui.theme_manager import ThemeManager
             ThemeManager.instance().remove_listener(self._on_theme_changed_for_terms)

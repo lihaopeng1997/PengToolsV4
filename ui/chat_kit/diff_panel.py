@@ -40,6 +40,7 @@ from tools.workbench.workspace_changes import (
     FileChangeEntry,
     SplitDiffRow,
     WorkspaceChangeSummary,
+    _norm_rel,
 )
 from ui.design_system import apply_button, mono_font
 from ui.dialog_buttons import clamp_dialog_geometry
@@ -547,6 +548,7 @@ class WorkspaceChangesWidget(QWidget):
     """Codex-style changed files list + unified/split diff viewer for Agent Workbench."""
 
     refresh_requested = pyqtSignal()
+    more_requested = pyqtSignal()
     open_file_requested = pyqtSignal(str)
     reveal_file_requested = pyqtSignal(str)
     rollback_run_requested = pyqtSignal(str)
@@ -614,6 +616,11 @@ class WorkspaceChangesWidget(QWidget):
         self.agent_filter_btn.hide()
         top_actions.addWidget(self.agent_filter_btn, 0)
 
+        self.more_btn = QPushButton(self)
+        self.more_btn.setObjectName('agent-diff-mini-btn')
+        self.more_btn.clicked.connect(self.more_requested.emit)
+        self.more_btn.hide()
+        top_actions.addWidget(self.more_btn)
         top_actions.addStretch(1)
 
         self.mode_btn = QPushButton('分栏' if not self._split_mode else '统一', self)
@@ -787,6 +794,7 @@ class WorkspaceChangesWidget(QWidget):
     def set_loading(self, loading: bool) -> None:
         zh = self._language == 'zh'
         self.refresh_btn.setEnabled(not loading)
+        self.more_btn.setEnabled(not loading)
         if loading and not self._visible_entries:
             self.summary_label.setText('正在扫描变更…' if zh else 'Scanning changes…')
 
@@ -801,7 +809,7 @@ class WorkspaceChangesWidget(QWidget):
         self._rebuild_list(select_rel=prev_rel)
 
     def select_file(self, rel_path: str) -> bool:
-        target = os.path.normcase(str(rel_path or '').strip().replace('\\', '/').lstrip('./'))
+        target = os.path.normcase(_norm_rel(rel_path))
         if not target:
             return False
         for idx, entry in enumerate(self._visible_entries):
@@ -836,6 +844,9 @@ class WorkspaceChangesWidget(QWidget):
 
     def _refresh_header_stats(self) -> None:
         zh = self._language == 'zh'
+        remaining = self._summary.remaining_candidates
+        self.more_btn.setVisible(remaining > 0)
+        self.more_btn.setText(f'继续扫描（余 {remaining}）' if zh else f'Scan more ({remaining} left)')
         entries = self._visible_entries
         count = len(entries)
         added = sum(e.added for e in entries)
@@ -845,7 +856,10 @@ class WorkspaceChangesWidget(QWidget):
             self.added_pill.hide()
             self.removed_pill.hide()
         else:
-            self.summary_label.setText(f'{count} 个文件变更' if zh else f'{count} changed')
+            label = f'{count} 个文件变更' if zh else f'{count} changed'
+            if remaining:
+                label += ' · 部分' if zh else ' · partial'
+            self.summary_label.setText(label)
             self.added_pill.setText(f'+{added}')
             self.added_pill.setVisible(added > 0)
             self.removed_pill.setText(f'-{removed}')
@@ -866,7 +880,7 @@ class WorkspaceChangesWidget(QWidget):
             entries = list(self._summary.entries)
         self._visible_entries = entries
 
-        target_norm = os.path.normcase(str(select_rel or '').strip().replace('\\', '/').lstrip('./'))
+        target_norm = os.path.normcase(_norm_rel(select_rel))
         selected_idx = -1
         for idx, entry in enumerate(entries):
             item = QListWidgetItem(self.file_list)
@@ -976,6 +990,9 @@ class WorkspaceChangesWidget(QWidget):
         dlg.panel.open_file_requested.connect(self.open_file_requested.emit)
         dlg.panel.reveal_file_requested.connect(self.reveal_file_requested.emit)
         dlg.panel.rollback_run_requested.connect(self.rollback_run_requested.emit)
+        dlg.panel.refresh_requested.connect(dlg.accept)
         dlg.panel.refresh_requested.connect(self.refresh_requested.emit)
+        dlg.panel.more_requested.connect(dlg.accept)
+        dlg.panel.more_requested.connect(self.more_requested.emit)
         dlg.exec()
         dlg.deleteLater()

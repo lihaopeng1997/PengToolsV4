@@ -536,15 +536,19 @@ def normalize_requirement(requirement):
     return item
 
 
-def load_requirements(path=None):
+def load_requirements(path=None, *, strict=False):
     target = path or REQUIREMENTS_FILE
     try:
         with open(target, 'r', encoding='utf-8') as stream:
             value = json.load(stream)
-        if not isinstance(value, list):
-            return []
-        return [normalize_requirement(item) for item in value if isinstance(item, dict)]
-    except (OSError, ValueError, TypeError):
+        if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+            raise ValueError('Invalid requirements ledger')
+        return [normalize_requirement(item) for item in value]
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, TypeError) as exc:
+        if strict:
+            raise OSError('需求台账读取失败或格式异常，已停止写入，请检查原文件。') from exc
         return []
     finally:
         # 磁盘台账变化后，旧搜索语料不可靠
@@ -577,6 +581,8 @@ def save_requirements(requirements, path=None):
         ensure_config_dir()
     else:
         os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
+    # Do not replace an unreadable ledger with the empty display fallback.
+    load_requirements(target, strict=True)
     payload = [normalize_requirement(item) for item in (requirements or []) if isinstance(item, dict)]
     _atomic_write_json(target, payload)
     if path is None or path == REQUIREMENTS_FILE:
@@ -610,7 +616,7 @@ def update_requirement_by_id(requirement_id, mutator, path=None):
     req_id = str(requirement_id or '')
     if not req_id:
         return None
-    items = load_requirements(path)
+    items = load_requirements(path, strict=True)
     target = next((item for item in items if str(item.get('id') or '') == req_id), None)
     if target is None:
         return None
@@ -639,7 +645,7 @@ def restore_requirement_from_online(requirement_id, path=None, clear_actual_date
 
     若台账已是其它状态，不覆盖业务状态，返回 (item, status_changed)。
     """
-    items = load_requirements(path)
+    items = load_requirements(path, strict=True)
     req_id = str(requirement_id or '')
     target = next((item for item in items if str(item.get('id') or '') == req_id), None)
     if target is None:

@@ -167,6 +167,7 @@ class ImportResult:
     mode: str
     stats: dict[str, CategoryImportStats] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    failed_categories: list[str] = field(default_factory=list)
 
     @property
     def changed_categories(self) -> set[str]:
@@ -1466,19 +1467,25 @@ def apply_bundle_import(
             return None
         return {str(x) for x in selected_ids.get(cat, ())}
 
-    if CATEGORY_MODELS in inspection.categories:
-        st = _import_models(payload, selected=_sel(CATEGORY_MODELS), conflict_policy=conflict_policy, store=store)
-        result.stats[CATEGORY_MODELS] = st
-        result.warnings.extend(st.warnings)
-
-    if CATEGORY_DATABASES in inspection.categories:
-        st = _import_databases(payload, selected=_sel(CATEGORY_DATABASES), conflict_policy=conflict_policy, store=store)
-        result.stats[CATEGORY_DATABASES] = st
-        result.warnings.extend(st.warnings)
-
-    if CATEGORY_SSH_SERVERS in inspection.categories:
-        st = _import_ssh_servers(payload, selected=_sel(CATEGORY_SSH_SERVERS), conflict_policy=conflict_policy, store=store)
-        result.stats[CATEGORY_SSH_SERVERS] = st
+    # Each store commits independently. Preserve the outcome of each completed category.
+    for category, importer in (
+        (CATEGORY_MODELS, _import_models),
+        (CATEGORY_DATABASES, _import_databases),
+        (CATEGORY_SSH_SERVERS, _import_ssh_servers),
+    ):
+        if category not in inspection.categories:
+            continue
+        selected = _sel(category)
+        if selected is not None and not selected:
+            continue
+        try:
+            st = importer(payload, selected=selected, conflict_policy=conflict_policy, store=store)
+        except Exception as exc:
+            result.failed_categories.append(category)
+            count = len(selected) if selected is not None else inspection.counts.get(category, 1)
+            st = CategoryImportStats(failed=count)
+            st.warnings.append(f'{category} 保存未确认（{type(exc).__name__}），请核对该类别后再重试。')
+        result.stats[category] = st
         result.warnings.extend(st.warnings)
 
     return result

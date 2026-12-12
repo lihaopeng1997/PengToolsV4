@@ -41,6 +41,8 @@ class LogAnalysisWorkspace(QWidget):
             store = Store(Path(local_data_dir()) / 'log_analysis' / 'v1')
         self.store = store
         self.service = None
+        self._clearing_cache = False
+        self._closing = False
         self.snapshots = {}
         self.chats = {}
         self.reports = {}
@@ -527,6 +529,8 @@ class LogAnalysisWorkspace(QWidget):
                 self.services.addItem(str(svc.get('name') or '默认'), str(svc.get('log_path') or ''))
 
     def start(self, _checked=False, restored=None):
+        if self._closing or self._clearing_cache:
+            return
         server = self.servers.currentData()
         path = self.path.text().strip()
         mode = self.selected_mode()
@@ -637,6 +641,8 @@ class LogAnalysisWorkspace(QWidget):
             self.refresh()
 
     def resume(self):
+        if self._closing or self._clearing_cache:
+            return
         snapshot = self.snapshots.get(self.selected_id)
         if not snapshot:
             self.scope.setText('未选任务；先选择服务器、服务及具体文件。')
@@ -1003,6 +1009,8 @@ class LogAnalysisWorkspace(QWidget):
             self.status.setText('保存失败，请检查文件权限或磁盘空间。')
 
     def clear_cache(self):
+        if self._closing or self._clearing_cache:
+            return
         if self.service and any(t.thread and t.thread.is_alive() for t in self.service.tasks.values()):
             self.status.setText('请先停止监控任务再清理缓存。')
             return
@@ -1011,17 +1019,25 @@ class LogAnalysisWorkspace(QWidget):
                 f'删除 {self.store.root} 中的任务缓存？不删除远端日志或导出报告。',
                 confirm_text='删除', danger=True,
         ):
-            try:
-                if self.service:
-                    self.service.close()
-                    if not self.service.join(12):
-                        self.status.setText('后台任务仍在退出，暂未清理缓存，请稍后重试。')
-                        return
-                    self.service = None
-                self.store.clear()
-                self.status.setText('缓存已清理')
-            except OSError:
-                self.status.setText('缓存清理失败，请检查目录权限。')
+            self._clearing_cache = True
+            if self.service:
+                self.service.close()
+            self._finish_cache_clear()
+
+    def _finish_cache_clear(self):
+        if self._closing:
+            return
+        if self.service and not self.service.join(0):
+            self.status.setText('正在等待后台任务退出，尚未清理缓存…')
+            QTimer.singleShot(100, self._finish_cache_clear)
+            return
+        self.service = None
+        self._clearing_cache = False
+        try:
+            self.store.clear()
+            self.status.setText('缓存已清理')
+        except OSError:
+            self.status.setText('缓存清理失败，请检查目录权限。')
 
     def _sync_control_buttons(self, task=None):
         """Keep the capture buttons in step with the selected task and inputs."""
@@ -1195,15 +1211,19 @@ class LogAnalysisWorkspace(QWidget):
         lines += ['', f"保留最近{len(snapshot.get('metrics', []))}次采样；AI可查询最近60次。"]
         return '\n'.join(lines)
 
-    def shutdown(self):
+    def shutdown(self) -> bool:
+        if not self._closing and self.service:
+            self.service.close()
+        self._closing = True
         self.timer.stop()
         self.ai_waiting.stop()
         self.ai_waiting.hide()
         self.capture_waiting.stop()
         self.capture_waiting.hide()
-        if self.service:
-            self.service.close()
-            self.service.join(12)
+        if self.service and not self.service.join(0):
+            return False
+        self.service = None
+        return True
 
     def _rebalance_two_zones(self, narrow):
         """AI is the primary column: at least two thirds on wide screens."""
@@ -1231,5 +1251,8 @@ class LogAnalysisWorkspace(QWidget):
         super().resizeEvent(event)
 
     def closeEvent(self, event):
-        self.shutdown()
+        if not self.shutdown():
+            event.ignore()
+            QTimer.singleShot(100, self.close)
+            return
         super().closeEvent(event)

@@ -797,6 +797,7 @@ def oceanbase_odbc_driver_status(
         )
 
     import platform
+    import sys
     arch = platform.machine() or ('x64' if sys.maxsize > 2**32 else 'x86')
     raise DbError(
         f'[ODBC_DRIVER_REQUIRED] 未检测到 Windows {arch} OceanBase Connector/ODBC。\n'

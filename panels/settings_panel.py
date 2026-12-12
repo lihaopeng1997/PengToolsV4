@@ -1421,6 +1421,7 @@ class SettingsPanel(QWidget):
             return
         saved = f'已保存到 {path}' if zh else f'Saved to {path}'
         self.diag_export_status.setText(saved)
+        logger.info('诊断包已导出 %s', os.path.basename(path))
         show_info(self, title, saved)
 
     def _export_connections_bundle(self, default_categories=None):
@@ -1474,11 +1475,12 @@ class SettingsPanel(QWidget):
             if zh else
             f'Imported {result.total_imported} connection(s) (skipped {result.total_skipped})'
         )
+        if result.total_failed:
+            msg += f'，未完成 {result.total_failed} 项' if zh else f', {result.total_failed} incomplete'
         if preferred_categories == ('models',) and hasattr(self, 'ai_status'):
             self.ai_status.setText(msg)
         if hasattr(self, 'conn_transfer_status'):
             self.conn_transfer_status.setText(msg)
-        logger.info('诊断包已导出 %s', os.path.basename(path))
 
     def _load_oracle_values(self, settings):
         mode = str(settings.get('oracle_client_mode') or 'auto')

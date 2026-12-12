@@ -230,6 +230,53 @@ def _safe_error(prefix: str, error: BaseException | None = None) -> str:
     return f"{prefix}:{type(error).__name__}"
 
 
+def _validate_tool_batch(
+    calls: Sequence[ToolCall],
+    call_cache: Mapping[str, tuple[tuple[str, str], ToolResult]],
+    allowed_names: set[str] | None,
+) -> str | None:
+    """Validate the complete batch before any tool runs. None means no closed set."""
+    seen: dict[str, tuple[str, str]] = {}
+    for call in calls:
+        if not isinstance(call, ToolCall) or not call.call_id or not call.name:
+            return "ARGUMENT_INVALID"
+        fingerprint = (call.name, call.argument_key)
+        if seen.setdefault(call.call_id, fingerprint) != fingerprint:
+            return "TOOL_CALL_CONFLICT"
+        cached = call_cache.get(call.call_id)
+        if cached is not None and cached[0] != fingerprint:
+            return "TOOL_CALL_CONFLICT"
+        if allowed_names is not None and call.name not in allowed_names:
+            return "POLICY_DENIED"
+    return None
+
+
+def _check_repeatable_calls(
+    calls: Sequence[ToolCall],
+    is_repeatable: Callable[[ToolCall], bool],
+    streak: list[str],
+) -> tuple[bool, set[str]]:
+    """Only consecutive identical read operations count towards the loop guard."""
+    reminders = set()
+    for call in calls:
+        try:
+            repeatable = bool(is_repeatable(call))
+        except Exception:
+            repeatable = False
+        if not repeatable:
+            streak.clear()
+            continue
+        fingerprint = stable_json({"name": call.name, "arguments": dict(call.arguments)})
+        if streak and streak[-1] != fingerprint:
+            streak.clear()
+        if len(streak) >= _REPEAT_STOP_AFTER:
+            return True, reminders
+        if len(streak) >= _REPEAT_REMIND_AFTER:
+            reminders.add(call.call_id)
+        streak.append(fingerprint)
+    return False, reminders
+
+
 class AgentRunner:
     """Drive one read-only Agent run using injected model and tool objects.
 
@@ -1420,31 +1467,9 @@ class AgentRunner:
                 unfinished_continuations = 0
                 tool_calls_executed_in_run += len(calls)
 
-                # Validate all calls before executing the first one.  A single
-                # unknown/conflicting request therefore cannot cause a partial
-                # execution of a model turn.
-                seen_turn: dict[str, tuple[str, str]] = {}
-                validation_error: str | None = None
-                for call in calls:
-                    if not isinstance(call, ToolCall):
-                        validation_error = "ARGUMENT_INVALID"
-                        break
-                    if not call.call_id or not call.name:
-                        validation_error = "ARGUMENT_INVALID"
-                        break
-                    fingerprint = (call.name, call.argument_key)
-                    previous = seen_turn.get(call.call_id)
-                    if previous is not None and previous != fingerprint:
-                        validation_error = "TOOL_CALL_CONFLICT"
-                        break
-                    previous_cached = call_cache.get(call.call_id)
-                    if previous_cached is not None and previous_cached[0] != fingerprint:
-                        validation_error = "TOOL_CALL_CONFLICT"
-                        break
-                    seen_turn[call.call_id] = fingerprint
-                    if enforce_closed_set and call.name not in allowed_names:
-                        validation_error = "POLICY_DENIED"
-                        break
+                validation_error = _validate_tool_batch(
+                    calls, call_cache, allowed_names if enforce_closed_set else None,
+                )
                 if validation_error is not None:
                     status = AgentStatus.POLICY_BLOCKED if validation_error == "POLICY_DENIED" else AgentStatus.FAILED
                     return finish(
@@ -1455,35 +1480,9 @@ class AgentRunner:
                         payload={"policy_blocked": status == AgentStatus.POLICY_BLOCKED},
                     )
 
-                # Hosts may identify harmless read-only calls that can be
-                # repeated without side effects.  The third identical
-                # consecutive request is answered with a reminder instead of
-                # being executed, which lets weaker models recover; only a
-                # persistent loop (fifth identical request) stops the run.
-                # Other calls break the streak, and the common runner stays
-                # policy-neutral when no predicate is supplied.
-                repeated_call = False
-                reminder_call_ids: set[str] = set()
-                for call in calls:
-                    try:
-                        repeatable = bool(self.is_repeatable_tool(call))
-                    except Exception:
-                        repeatable = False
-                    if not repeatable:
-                        recent_repeatable_calls.clear()
-                        continue
-                    fingerprint = stable_json({"name": call.name, "arguments": dict(call.arguments)})
-                    repeat_count = 0
-                    for previous in reversed(recent_repeatable_calls):
-                        if previous != fingerprint:
-                            break
-                        repeat_count += 1
-                    if repeat_count >= _REPEAT_STOP_AFTER:
-                        repeated_call = True
-                        break
-                    if repeat_count >= _REPEAT_REMIND_AFTER:
-                        reminder_call_ids.add(call.call_id)
-                    recent_repeatable_calls.append(fingerprint)
+                repeated_call, reminder_call_ids = _check_repeatable_calls(
+                    calls, self.is_repeatable_tool, recent_repeatable_calls,
+                )
                 if repeated_call:
                     return finish(
                         AgentStatus.FAILED,

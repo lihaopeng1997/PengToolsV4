@@ -124,7 +124,7 @@ class SingleInstanceGuard(QObject):
             return True
         for _ in range(self.NOTIFY_ATTEMPTS):
             if self._notify_existing():
-                self._release_lock()
+                self.release()
                 self._is_primary = False
                 self.last_error = ''
                 return False
@@ -134,7 +134,7 @@ class SingleInstanceGuard(QObject):
             pass
         if self._start_server():
             return True
-        self._release_lock()
+        self.release()
         self._is_primary = False
         self.last_error = (
             f'IPC listen {self.server_name} 失败且无法联系已有实例，'

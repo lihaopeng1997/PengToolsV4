@@ -830,10 +830,11 @@ def _extract_raw_image_bytes(item) -> tuple[bytes, str]:
         data_uri = str(item.get('data_uri') or '').strip()
     elif isinstance(item, str):
         path = item.strip()
-    if path and os.path.isfile(path):
+    from tools.workbench.sandbox import MAX_VISION_ATTACHMENT_BYTES
+    if path and os.path.isfile(path) and not data_uri:
         try:
             with open(path, 'rb') as fh:
-                raw = fh.read()
+                raw = fh.read(MAX_VISION_ATTACHMENT_BYTES + 1)
             if raw:
                 ext = os.path.splitext(path)[1].lower()
                 return raw, _detect_image_mime(ext, raw)
@@ -869,19 +870,25 @@ def prepare_vision_data_uris(
     if not items:
         return []
     # 动态扣除正文 JSON 体积：按 920 KB 总 HTTP 体留出 ~100 KB 富余（< Nginx 默认 1024 KB）
-    dynamic_cap = int(max(96 * 1024, (920 * 1024 - max(0, int(payload_text_bytes or 0))) * 0.72))
-    budget = max(96 * 1024, min(int(max_total_raw_bytes or 540 * 1024), dynamic_cap))
+    from tools.workbench.sandbox import MAX_VISION_ATTACHMENT_BYTES, MAX_VISION_TOTAL_BYTES
+    from tools.workbench.tools_media import has_valid_image_signature
+    available = 920 * 1024 - max(0, int(payload_text_bytes or 0))
+    budget = min(int(max_total_raw_bytes), int(available * 0.72))
+    if budget <= 0:
+        return []
 
     loaded: list[tuple[int, bytes, str]] = []
     for idx, item in enumerate(items):
         raw, mime = _extract_raw_image_bytes(item)
-        if raw:
-            loaded.append((idx, raw, mime or 'image/png'))
-    if not loaded:
-        return []
+        # Sending only a subset would break the mapping between image labels and bytes.
+        if not raw or len(raw) > MAX_VISION_ATTACHMENT_BYTES or not has_valid_image_signature(raw[:16]):
+            return []
+        loaded.append((idx, raw, mime or 'image/png'))
 
     total_raw = sum(len(raw) for _idx, raw, _mime in loaded)
     results: dict[int, dict] = {}
+    if total_raw > MAX_VISION_TOTAL_BYTES:
+        return []
     if total_raw <= budget:
         for idx, raw, mime in loaded:
             b64 = base64.b64encode(raw).decode('ascii')
@@ -898,15 +905,16 @@ def prepare_vision_data_uris(
         remaining = budget
         rem_count = len(ordered)
         for idx, raw, mime in ordered:
-            target = max(36 * 1024, remaining // max(1, rem_count))
+            target = remaining // rem_count
             wire_raw = raw
             wire_mime = mime
             compressed = False
             if len(raw) > target:
                 comp = _compress_qimage_for_budget(raw, target, max_edge=max_edge)
-                if comp is not None:
-                    wire_raw, wire_mime = comp
-                    compressed = True
+                if comp is None or len(comp[0]) > target:
+                    return []
+                wire_raw, wire_mime = comp
+                compressed = True
             b64 = base64.b64encode(wire_raw).decode('ascii')
             results[idx] = {
                 'ok': True,
@@ -919,4 +927,6 @@ def prepare_vision_data_uris(
             remaining = max(0, remaining - len(wire_raw))
             rem_count -= 1
 
-    return [results[i] for i in range(len(items)) if i in results]
+    if sum(len(item['data_uri']) for item in results.values()) > available:
+        return []
+    return [results[i] for i in range(len(items))]

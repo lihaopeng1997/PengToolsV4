@@ -15,6 +15,35 @@ from tools.llm_health import LlmDiagnostic
 from ui.design_system import apply_button
 
 
+def switch_to_fallback_model(panel, model_id: str):
+    target = str(model_id or '').strip()
+    if not target:
+        return
+    for idx in range(panel.model_combo.count()):
+        data = panel.model_combo.itemData(idx)
+        if isinstance(data, dict) and str(data.get('id') or '') == target:
+            panel.model_combo.setCurrentIndex(idx)
+            if hasattr(panel, 'model_pill'):
+                panel.model_pill.sync()
+            panel.refresh_llm_health_banner()
+            return
+
+
+def import_models_from_banner(panel):
+    from ui.connection_transfer_dialog import open_import_connections_dialog
+    result = open_import_connections_dialog(
+        panel,
+        language=panel.language,
+        preferred_categories=('models',),
+    )
+    if result is not None and result.changed_categories:
+        if 'models' in result.changed_categories:
+            panel._reload_models()
+        win = panel.window()
+        if hasattr(win, '_on_connections_imported'):
+            win._on_connections_imported(result.changed_categories)
+
+
 class LlmStatusBanner(QFrame):
     """紧凑、低打扰的模型不可用/宕机状态提示条（健康时自动隐藏，不阻断历史浏览）。"""
 

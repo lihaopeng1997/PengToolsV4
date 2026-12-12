@@ -85,11 +85,23 @@ def _atomic_write_json(target: str, payload) -> None:
     os.replace(tmp, target)
 
 
-def load_reports(path=None):
-    value = load_json(path or DAILY_REPORTS_FILE, {})
-    if not isinstance(value, dict):
+def _read_entries(target, *, strict):
+    try:
+        with open(target, 'r', encoding='utf-8') as stream:
+            value = json.load(stream)
+        if not isinstance(value, dict) or any(not k or not isinstance(v, dict) for k, v in value.items()):
+            raise ValueError('Invalid daily entries')
+        return {k: normalize_report(v) for k, v in value.items()}
+    except FileNotFoundError:
         return {}
-    return {str(k): normalize_report(v) for k, v in value.items() if str(k)}
+    except (OSError, TypeError, ValueError) as exc:
+        if strict:
+            raise OSError('日报或草稿无法读取，已停止写入，请检查原文件。') from exc
+        return {}
+
+
+def load_reports(path=None, *, strict=False):
+    return _read_entries(path or DAILY_REPORTS_FILE, strict=strict)
 
 
 def save_reports(reports, path=None):
@@ -103,14 +115,12 @@ def save_reports(reports, path=None):
         if not str(key):
             continue
         payload[str(key)] = normalize_report(report)
+    _read_entries(target, strict=True)
     _atomic_write_json(target, payload)
 
 
-def load_drafts(path=None):
-    value = load_json(path or DAILY_REPORT_DRAFTS_FILE, {})
-    if not isinstance(value, dict):
-        return {}
-    return {str(k): normalize_report(v) for k, v in value.items() if str(k)}
+def load_drafts(path=None, *, strict=False):
+    return _read_entries(path or DAILY_REPORT_DRAFTS_FILE, strict=strict)
 
 
 def save_drafts(drafts, path=None):
@@ -120,6 +130,7 @@ def save_drafts(drafts, path=None):
     else:
         os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
     payload = {str(k): normalize_report(v) for k, v in (drafts or {}).items() if str(k)}
+    _read_entries(target, strict=True)
     _atomic_write_json(target, payload)
 
 

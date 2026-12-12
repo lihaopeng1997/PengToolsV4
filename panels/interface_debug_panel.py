@@ -3447,12 +3447,14 @@ class InterfaceDebugPanel(QWidget):
         )
 
     def _rt_send(self):
+        if getattr(self, '_request_closing', False):
+            return
         from tools.iface_request_test import (
             RequestTestError, headers_dict_from_text, merge_url_with_params,
             normalize_base_host,
         )
         # 避免重复点击
-        if getattr(self, '_rt_worker', None) is not None and self._rt_worker.isRunning():
+        if getattr(self, '_rt_worker', None) is not None:
             return
         try:
             base = normalize_base_host(self.rt_base_edit.text())
@@ -3505,8 +3507,20 @@ class InterfaceDebugPanel(QWidget):
         worker.token = token
         worker.finished_ok.connect(lambda result, t=token: self._rt_send_finished(result, token=t))
         worker.failed.connect(lambda msg, t=token: self._rt_send_failed(msg, token=t))
+        worker.finished.connect(lambda w=worker: self._rt_thread_finished(w))
         worker.finished.connect(worker.deleteLater)
         worker.start()
+
+    def _rt_thread_finished(self, worker):
+        if self._rt_worker is worker:
+            self._rt_worker = None
+            if not getattr(self, '_request_closing', False):
+                self._rt_refresh_send_label()
+
+    def agent_shutdown_cleanup(self) -> bool:
+        self._request_closing = True
+        self._rt_token = None
+        return getattr(self, '_rt_worker', None) is None
 
     def _rt_send_finished(self, result: dict, *, token: int | None = None):
         if token is not None and token != getattr(self, '_rt_token', None):
@@ -3539,7 +3553,6 @@ class InterfaceDebugPanel(QWidget):
             )
         finally:
             self._rt_refresh_send_label()
-            self._rt_worker = None
 
     def _rt_send_failed(self, message: str, *, token: int | None = None):
         if token is not None and token != getattr(self, '_rt_token', None):
@@ -3559,7 +3572,6 @@ class InterfaceDebugPanel(QWidget):
             )
         finally:
             self._rt_refresh_send_label()
-            self._rt_worker = None
 
     def _rt_import_file(self):
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path

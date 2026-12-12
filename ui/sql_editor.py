@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 
 from PyQt6.QtCore import QItemSelectionModel, QPointF, QRect, QRectF, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import (
@@ -376,10 +377,11 @@ class SqlEditor(QPlainTextEdit):
         except SqlScriptError:
             stmt_segments = ()
         blocks: list[tuple[int, int, int, int]] = []
+        breaks = [m.start() for m in re.finditer('\n', text)]
         for seg in stmt_segments:
             s, e = seg.start, seg.end
-            start_line = text.count('\n', 0, s)
-            end_line = text.count('\n', 0, max(s, e - 1))
+            start_line = bisect_left(breaks, s)
+            end_line = bisect_left(breaks, max(s, e - 1))
             blocks.append((start_line, end_line, s, e))
         self._statement_blocks = blocks
         self._update_active_statement()
@@ -410,9 +412,11 @@ class SqlEditor(QPlainTextEdit):
             cur_line = self.textCursor().blockNumber()
             active = -1
             for idx, (s_line, e_line, s_pos, e_pos) in enumerate(self._statement_blocks):
-                if s_pos <= pos <= e_pos or s_line <= cur_line <= e_line:
+                if s_pos <= pos <= e_pos:
                     active = idx
                     break
+                if s_pos <= pos or (active < 0 and s_line <= cur_line <= e_line):
+                    active = idx
             self._active_stmt_index = active
         self._gutter.update()
         self.viewport().update()
@@ -421,11 +425,23 @@ class SqlEditor(QPlainTextEdit):
         self._update_active_statement()
         self._highlight_current()
 
+    def _gutter_targets(self) -> dict[int, int]:
+        # A shared line has no unique run target. Use the caret or selection instead.
+        targets = {}
+        previous_end = -1
+        for idx, (start, end, _s, _e) in enumerate(self._statement_blocks):
+            if start > previous_end:
+                targets[start] = idx
+            else:
+                targets.pop(start, None)
+            previous_end = end
+        return targets
+
     def _stmt_index_at_y(self, y: float) -> tuple[int, int]:
         """Return (stmt_index, start_line) if y hits a statement's gutter start line."""
         if not self._statement_blocks:
             return -1, -1
-        start_map = {blk[0]: idx for idx, blk in enumerate(self._statement_blocks)}
+        start_map = self._gutter_targets()
         block = self.firstVisibleBlock()
         top = round(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
         bottom = top + round(self.blockBoundingRect(block).height())
@@ -520,7 +536,7 @@ class SqlEditor(QPlainTextEdit):
         painter.setPen(QColor(self._token('BORDER', '#E5E0F2')))
         painter.drawLine(self._gutter.width() - 1, event.rect().top(), self._gutter.width() - 1, event.rect().bottom())
 
-        stmt_start_lines = {blk[0]: idx for idx, blk in enumerate(self._statement_blocks)}
+        stmt_start_lines = self._gutter_targets()
         active_start_line = (
             self._statement_blocks[self._active_stmt_index][0]
             if 0 <= self._active_stmt_index < len(self._statement_blocks)

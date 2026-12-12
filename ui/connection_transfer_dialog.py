@@ -53,7 +53,7 @@ from tools.connection_transfer import (
     list_exportable_connections,
     unlock_bundle_inspection,
 )
-from ui.confirm_dialog import show_error, show_info, show_warning
+from ui.confirm_dialog import confirm_action, show_error, show_info, show_warning
 from ui.design_system import apply_button
 from ui.dialog_buttons import clamp_dialog_geometry, size_dialog_button
 from ui.file_dialog import get_open_file_name, get_save_file_name
@@ -133,7 +133,7 @@ def format_import_summary(result: ImportResult, *, zh: bool = True) -> str:
         if st.skipped:
             segs.append(f'跳过 {st.skipped}' if zh else f'skipped {st.skipped}')
         if st.failed:
-            segs.append(f'校验失败 {st.failed}' if zh else f'failed {st.failed}')
+            segs.append(f'未完成 {st.failed}' if zh else f'failed {st.failed}')
         parts.append(f'{_cat_label(cat, zh)}：' + '、'.join(segs) if zh else f'{_cat_label(cat, zh)}: ' + ', '.join(segs))
     if not parts:
         return '没有写入任何连接变更。' if zh else 'No connection changes were applied.'
@@ -146,6 +146,8 @@ def format_import_summary(result: ImportResult, *, zh: bool = True) -> str:
         if result.mode == MODE_SANITIZED else
         'Import complete (credentials encrypted locally):'
     )
+    if result.total_failed:
+        header = '部分操作未完成，请核对以下类别。' if zh else 'Some operations did not complete. Check the categories below.'
     lines = [header, *parts]
     if result.warnings:
         lines.append('')
@@ -846,7 +848,22 @@ class ConnectionImportDialog(QDialog):
             show_error(self, '导入失败' if zh else 'Import failed', str(exc))
             return
         self.import_result = result
-        show_info(
+        if result.failed_categories and result.changed_categories:
+            failed = {cat: selected[cat] for cat in result.failed_categories if cat in selected}
+            message = format_import_summary(result, zh=zh)
+            if failed and confirm_action(
+                self, '仅重试未完成的类别？' if zh else 'Retry incomplete categories only?',
+                message + ('\n请确认未完成类别没有写入后再重试。已保存的类别不会重复导入。'
+                           if zh else '\nCheck that the incomplete stores did not save. Completed stores will not be replayed.'),
+                confirm_text='仅重试未完成项' if zh else 'Retry incomplete', danger=False,
+            ):
+                retry = apply_bundle_import(self._inspection, selected_ids=failed,
+                                            conflict_policy=policy, adapters=self._adapters)
+                result.stats.update(retry.stats)
+                result.failed_categories = retry.failed_categories
+                result.warnings = [warning for stats in result.stats.values() for warning in stats.warnings]
+        notify = show_warning if result.total_failed else show_info
+        notify(
             self,
             '导入结果' if zh else 'Import summary',
             format_import_summary(result, zh=zh),

@@ -99,6 +99,7 @@ def execute_tool(
             workspace_dir,
             args.get('path', ''),
             args.get('max_results', 60),
+            cancel_cb=cancel_cb,
         )
     elif tool == 'read_file':
         return _read_file_impl(
@@ -114,6 +115,7 @@ def execute_tool(
             args.get('pattern', ''),
             workspace_dir,
             args.get('file_pattern', ''),
+            cancel_cb=cancel_cb,
         )
     elif tool == 'write_file':
         path = str(args.get('path', '') or '')
@@ -638,7 +640,7 @@ class ProgrammingToolRegistry:
                     if alias in args and isinstance(args[alias], str):
                         args['file_pattern'] = args.pop(alias)
                         break
-            for benign in ('query', 'keyword', 'regex', 'text', 'search', 'glob', 'include', 'ext', 'file_glob', 'path', 'dir', 'limit', 'max_results'):
+            for benign in ('query', 'keyword', 'regex', 'text', 'search', 'glob', 'include', 'ext', 'file_glob'):
                 args.pop(benign, None)
         return args
 
@@ -737,7 +739,6 @@ class ProgrammingToolRegistry:
         elif call.name == 'run_svn' and args.get('operation') == 'commit':
             self._path_grants.clear()
 
-        confirm_file = None
         last_confirmed_rel = ''
         if changes_file and (self._has_explicit_approval_policy or self.confirm_file_cb is not None):
             def confirm_file(title, preview, relative_path, fingerprint):
@@ -747,8 +748,9 @@ class ProgrammingToolRegistry:
                     context.run_id, title, preview, relative_path, fingerprint,
                     cancellation=cancellation, tool_name=call.name,
                 )
+        else:
+            confirm_file = None
 
-        effective_confirm_cb = self.confirm_cb
         if self._has_explicit_approval_policy:
             from tools.agent_core import ApprovalRequest, RiskLevel
 
@@ -769,6 +771,8 @@ class ProgrammingToolRegistry:
                 )
                 decision = self.approval_policy.request_approval(req, cancellation=cancellation)
                 return bool(decision.approved)
+        else:
+            effective_confirm_cb = self.confirm_cb
 
         try:
             options: dict[str, Any] = {'checkpoint': self.checkpoint}
@@ -798,13 +802,19 @@ class ProgrammingToolRegistry:
                 self._path_grants.advance_after_write(context.run_id, grant_key, result['after_sha256'])
             elif not result.get('ok'):
                 self._path_grants.clear(grant_key)
+        output = result.get('output')
+        if call.name == 'run_test':
+            output = '\n'.join(part for part in (
+                str(result.get('stdout') or '')[-3000:],
+                str(result.get('stderr') or '')[-1500:],
+            ) if part) or output
         projected = {
             'ok': bool(result.get('ok')),
             'success': bool(result.get('success', result.get('ok'))),
             'tool': call.name,
             'data': result.get('data', result.get('content', result.get('entries', result.get('matches')))),
             'error': result.get('error') or '',
-            'output': result.get('output'),
+            'output': output,
             'returncode': result.get('returncode'),
             'path': result.get('path'),
             'existed': result.get('existed'),
@@ -843,6 +853,11 @@ class ProgrammingToolRegistry:
             safe_projection = _redact_tool_value(projected)
         ok = bool(result.get('ok'))
         if isinstance(safe_projection, dict):
+            if call.name == 'read_image' and self.offload_store is not None and isinstance(safe_projection.get('data'), dict):
+                metadata = safe_projection['data']
+                if 'data_url' in metadata and len(json.dumps(safe_projection, ensure_ascii=False).encode('utf-8')) > self.offload_store.threshold_bytes:
+                    metadata.pop('data_url')
+                    metadata['data_url_omitted'] = '图片超过工具返回预算，请使用视觉模型并通过输入框附图。'
             safe_projection = {
                 key: value for key, value in safe_projection.items()
                 if key in ('ok', 'tool', 'data') or value not in (None, '')
@@ -908,11 +923,11 @@ class ProgrammingToolRegistry:
                 data={'ok': False, 'tool': 'submit_plan', 'error': 'submit_plan 需要非空的 summary 与至少一条 steps'},
             )
         lines = [f'目标：{summary}', '', '执行步骤：']
-        for idx, step in enumerate(steps[:20], start=1):
+        for idx, step in enumerate(steps, start=1):
             lines.append(f'{idx}. {step}')
         if target_files:
             lines.append('')
-            lines.append('预计涉及文件：' + '、'.join(target_files[:20]))
+            lines.append(f'预计涉及文件（{len(target_files)}）：' + '、'.join(target_files))
         preview = '\n'.join(lines)
         req = ApprovalRequest(
             request_id=f'plan-{uuid.uuid4().hex[:10]}',
@@ -958,7 +973,7 @@ def _safe_status_text(result) -> str:
         return '模型重复请求相同工具调用，已停止以避免无效循环。'
     if status == 'cancelled':
         if result.error == 'USER_CANCELLED_PLAN':
-            return '用户取消执行计划，未执行工具。'
+            return '用户取消执行计划，未继续执行后续操作。'
         if result.error == 'USER_DECLINED_ACTION':
             text = '操作未获确认，任务已停止。'
         elif result.error == 'USER_DECLINED_FILE_CHANGE':
@@ -1720,6 +1735,7 @@ def _run_workbench_turn_body(
     runner_messages = []
     for item in prior_messages:
         copied = dict(item)
+        copied.pop('tool_run_id', None)
         if copied.get('role') in ('tool', 'assistant') and isinstance(copied.get('content'), str) and copied['content']:
             copied['content'] = redact_sensitive_text(copied['content'])
         runner_messages.append(copied)
@@ -1839,6 +1855,8 @@ def _run_workbench_turn_body(
             if item.get('role') == 'user' and str(item.get('content') or '').startswith('上一条只写了下一步打算'):
                 continue
             cleaned = dict(item)
+            if cleaned.get('tool_calls') or cleaned.get('role') == 'tool':
+                cleaned['tool_run_id'] = run_id
             if snapshot_block and cleaned.get('role') == 'user' and cleaned.get('content') == effective_user_message:
                 cleaned['content'] = str(user_message or '')
             generated.append(cleaned)
@@ -1872,20 +1890,24 @@ def _run_workbench_turn_body(
                 ):
                     item['perf_stats'] = terminal_perf_stats
                     break
+        # Provider call IDs are scoped to a run. Keep the wire ID intact for the next request.
+        call_arguments = {}
+        recorded = set()
         for event in result.events:
-            if event.event_type != AgentEventType.TOOL_RESULT.value or event.payload.get('reused'):
-                continue
-            payload = dict(event.payload)
-            arguments = {}
-            for candidate in result.events:
-                if candidate.event_type == AgentEventType.TOOL_CALL.value and candidate.payload.get('call_id') == payload.get('call_id'):
-                    arguments = dict(candidate.payload.get('arguments') or {})
-                    break
+            payload = event.payload
             call_id = str(payload.get('call_id') or '')
-            if call_id and not any(str(old.get('id') or '') == call_id for old in call_list):
+            if event.event_type == AgentEventType.TOOL_CALL.value:
+                call_arguments[call_id] = dict(payload.get('arguments') or {})
+                continue
+            if event.event_type != AgentEventType.TOOL_RESULT.value or payload.get('reused'):
+                continue
+            if call_id and call_id not in recorded:
+                recorded.add(call_id)
+                arguments = call_arguments.get(call_id, {})
                 data = payload.get('data')
                 call_list.append({
                     'id': call_id,
+                    'run_id': run_id,
                     'tool': str(payload.get('name') or ''),
                     'args': arguments,
                     'result': data if isinstance(data, str) else json.dumps(data, ensure_ascii=False),

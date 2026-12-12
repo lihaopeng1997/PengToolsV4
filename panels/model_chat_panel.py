@@ -329,6 +329,7 @@ class ModelChatPanel(QWidget):
         self._text_attachments: list[dict] = []
         self._image_attachments: list[dict] = []
         self._retry_image_input: tuple[str, str, list[dict]] | None = None
+        self._text_drafts: dict[str, str] = {}
         self._setup_ui()
         self.set_language(language)
         self._reload_models()
@@ -540,31 +541,12 @@ class ModelChatPanel(QWidget):
         self.open_model_settings.emit(str(model.get('id') or ''))
 
     def _switch_to_fallback_model(self, model_id: str):
-        target = str(model_id or '').strip()
-        if not target:
-            return
-        for idx in range(self.model_combo.count()):
-            data = self.model_combo.itemData(idx)
-            if isinstance(data, dict) and str(data.get('id') or '') == target:
-                self.model_combo.setCurrentIndex(idx)
-                if hasattr(self, 'model_pill'):
-                    self.model_pill.sync()
-                self.refresh_llm_health_banner()
-                return
+        from ui.llm_status_banner import switch_to_fallback_model
+        switch_to_fallback_model(self, model_id)
 
     def _import_connections_from_banner(self):
-        from ui.connection_transfer_dialog import open_import_connections_dialog
-        result = open_import_connections_dialog(
-            self,
-            language=self.language,
-            preferred_categories=('models',),
-        )
-        if result is not None and result.changed_categories:
-            if 'models' in result.changed_categories:
-                self._reload_models()
-            win = self.window()
-            if hasattr(win, '_on_connections_imported'):
-                win._on_connections_imported(result.changed_categories)
+        from ui.llm_status_banner import import_models_from_banner
+        import_models_from_banner(self)
 
     def refresh_llm_health_banner(self, *, explicit_diagnostic=None):
         banner = getattr(self, 'llm_banner', None)
@@ -1113,9 +1095,17 @@ class ModelChatPanel(QWidget):
         if sid:
             if self._is_running:
                 self._stop()
-            if sid != (self._session or {}).get('id'):
+            target = load_session(sid)
+            if not target:
+                return
+            previous = (self._session or {}).get('id')
+            if sid != previous:
+                if previous and self.input.toPlainText():
+                    self._text_drafts[previous] = self.input.toPlainText()
                 self._retry_image_input = None
-            self._session = load_session(sid)
+                self._clear_attachments()
+                self.input.setPlainText(self._text_drafts.pop(sid, ''))
+            self._session = target
             self._render_messages()
             self._sync_send_enabled()
 
@@ -1123,6 +1113,9 @@ class ModelChatPanel(QWidget):
         if self._is_running:
             self._stop()
         self._retry_image_input = None
+        previous = (self._session or {}).get('id')
+        if previous and self.input.toPlainText():
+            self._text_drafts[previous] = self.input.toPlainText()
         model = self._current_model()
         mid = str(model.get('id') or '') if model else ''
         mname = str(model.get('model') or '') if model else ''
@@ -1162,6 +1155,9 @@ class ModelChatPanel(QWidget):
             self._stop()
         sid = self._session.get('id')
         delete_session(sid)
+        self._text_drafts.pop(sid, None)
+        self._clear_attachments()
+        self.input.clear()
         self._retry_image_input = None
         self._session = None
         self._reload_sessions()
@@ -1293,8 +1289,31 @@ class ModelChatPanel(QWidget):
         if self._session is None:
             self._session = create_session(model_config_id=str(model.get('id') or ''), model=str(model.get('model') or ''))
 
-        self.input.clear()
         img_refs = list(self._image_attachments)
+        # 若带图片，只在当前向 LLM 发送的请求 payload 内存中组装 multi-modal blocks，
+        # 并按网关 1 MB 安全预算自动优化图片载荷（不修改用户本地原图与灯箱高清预览）。
+        if has_images:
+            from ui.chat_kit.attachments import prepare_vision_data_uris
+            import json as _json
+            try:
+                text_payload_bytes = len(_json.dumps(payload, ensure_ascii=False).encode('utf-8'))
+            except Exception:
+                text_payload_bytes = 0
+            prepared = prepare_vision_data_uris(
+                img_refs,
+                max_total_raw_bytes=MAX_VISION_WIRE_RAW_BYTES,
+                payload_text_bytes=text_payload_bytes,
+            )
+            if len(prepared) != len(img_refs):
+                show_warning(self, '图片发送失败' if zh else 'Cannot send images',
+                             '图片不可用或请求过大，请检查附件或缩短内容。' if zh else 'Check attachments or shorten the message.')
+                return
+            wire_img_refs = [
+                {**img, 'data_uri': encoded['data_uri'], 'mime': encoded['mime']}
+                for img, encoded in zip(img_refs, prepared)
+            ]
+            payload[-1]['content'] = _vision_content(full_text, wire_img_refs)
+        self.input.clear()
         file_refs = list(self._text_attachments)
         attachments_meta = []
         live_attachments = []
@@ -1343,25 +1362,7 @@ class ModelChatPanel(QWidget):
         )
         self._session = pending
         self._pending_id = str((pending.get('messages') or [{}])[-1].get('id') or '')
-        # 若带图片，只在当前向 LLM 发送的请求 payload 内存中组装 multi-modal blocks，
-        # 并按网关 1 MB 安全预算自动优化图片载荷（不修改用户本地原图与灯箱高清预览）。
         if has_images:
-            from ui.chat_kit.attachments import prepare_vision_data_uris
-            import json as _json
-            try:
-                text_payload_bytes = len(_json.dumps(payload, ensure_ascii=False).encode('utf-8'))
-            except Exception:
-                text_payload_bytes = 0
-            prepared = prepare_vision_data_uris(
-                img_refs,
-                max_total_raw_bytes=MAX_VISION_WIRE_RAW_BYTES,
-                payload_text_bytes=text_payload_bytes,
-            )
-            wire_img_refs = [
-                {**img_refs[idx], 'data_uri': prepared[idx]['data_uri'], 'mime': prepared[idx]['mime']}
-                for idx in range(min(len(img_refs), len(prepared)))
-            ] or img_refs
-            payload[-1]['content'] = _vision_content(full_text, wire_img_refs)
             self._retry_image_input = (user_id, full_text, wire_img_refs)
 
         self._show_chat()
@@ -1588,6 +1589,10 @@ class ModelChatPanel(QWidget):
         images = []
         if had_images:
             zh = self.language == 'zh'
+            if not model.get('supports_vision'):
+                show_warning(self, '请选择支持视觉的模型' if zh else 'Select a vision model',
+                             '重试原问题需要识别图片。' if zh else 'Retrying this question requires image input.')
+                return
             cached = self._retry_image_input
             if cached is not None and cached[0] == user_id:
                 _, prompt, images = cached
@@ -1595,20 +1600,15 @@ class ModelChatPanel(QWidget):
                 att_imgs = [
                     a for a in (user.get('attachments') or [])
                     if isinstance(a, dict) and a.get('kind') == 'image'
-                    and str(a.get('path') or '').strip() and os.path.isfile(str(a.get('path') or '').strip())
                 ]
                 if not att_imgs:
                     show_warning(self, '请重新附加原图片' if zh else 'Attach the original images again',
                                  '原图片当前不可用。请重新添加图片并发送原问题。' if zh else
                                  'The original images are unavailable. Attach them and send the question again.')
                     return
-                if not model.get('supports_vision'):
-                    show_warning(self, '请选择支持视觉的模型' if zh else 'Select a vision model',
-                                 '重试原问题需要识别图片。' if zh else 'Retrying this question requires image input.')
-                    return
                 from ui.chat_kit.attachments import prepare_vision_data_uris
                 prepared = prepare_vision_data_uris(
-                    [str(a['path']) for a in att_imgs],
+                    [str(a.get('path') or '') for a in att_imgs],
                     max_total_raw_bytes=MAX_VISION_WIRE_RAW_BYTES,
                 )
                 if len(prepared) != len(att_imgs):
@@ -1617,24 +1617,12 @@ class ModelChatPanel(QWidget):
                                  'Failed to read the original images. Attach them and send again.')
                     return
                 images = [
-                    {
-                        'name': str(att_imgs[i].get('name') or os.path.basename(str(att_imgs[i]['path']))),
-                        'path': str(att_imgs[i]['path']),
-                        'size': int(att_imgs[i].get('size') or 0),
-                        'data_uri': prepared[i]['data_uri'],
-                        'mime': prepared[i]['mime'],
-                    }
-                    for i in range(len(att_imgs))
+                    {**image, 'data_uri': encoded['data_uri'], 'mime': encoded['mime']}
+                    for image, encoded in zip(att_imgs, prepared)
                 ]
-                clean_disp = str(user.get('display_content') or '').strip()
-                if clean_disp:
-                    prompt = clean_disp
-                elif footer.startswith('(已附加图片: [') and footer.endswith('])'):
+                # Only remove the generated image footer, never the stored text attachments.
+                if footer.startswith('(已附加图片: [') and footer.endswith('])'):
                     prompt = prompt[:len(prompt) - len(footer)].rstrip()
-            if not model.get('supports_vision'):
-                show_warning(self, '请选择支持视觉的模型' if zh else 'Select a vision model',
-                             '重试原问题需要识别图片。' if zh else 'Retrying this question requires image input.')
-                return
         if not prompt and not images:
             return
         request = self._prepare_chat_request([*messages[:user_index], {**user, 'content': prompt}], regenerate=True)
@@ -1642,7 +1630,12 @@ class ModelChatPanel(QWidget):
             return
         payload, trimmed = request
         if images:
+            import json
             payload[-1]['content'] = _vision_content(prompt, images)
+            if len(json.dumps(payload, ensure_ascii=False).encode('utf-8')) > 920 * 1024:
+                show_warning(self, '图片请求过大' if zh else 'Request too large',
+                             '请缩短内容或减少图片后再发送。' if zh else 'Shorten the message or send fewer images.')
+                return
         pending_id = uuid.uuid4().hex
         pending = append_message(
             self._session.get('id'), 'assistant', '',
@@ -1760,6 +1753,12 @@ class ModelChatPanel(QWidget):
         if getattr(self, '_closing', False):
             return
         if worker is not None and self._ping_worker is not None and worker is not self._ping_worker:
+            return
+        if worker is not None and (worker is not self._ping_worker or worker.cfg != self._current_model()):
+            if hasattr(self, 'llm_banner'):
+                self.llm_banner.set_retrying(False)
+            self.ping_status.clear()
+            self._set_ping_state('idle', '测试连通性' if self.language == 'zh' else 'Test connection')
             return
         zh = self.language == 'zh'
         data = payload if isinstance(payload, dict) else {}

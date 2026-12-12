@@ -730,6 +730,7 @@ class MainWindow(QMainWindow):
         from panels.sql_panel import SqlToolPanel
         panel = SqlToolPanel()
         panel.task_completed.connect(self._record_success)
+        panel.release_saved.connect(self._after_home_action_change)
         self._mount_panel(2, panel)
         self.sql_panel = panel
         self._apply_panel_chrome(panel)
@@ -4065,7 +4066,8 @@ class MainWindow(QMainWindow):
         """Cancel agents on already-created panels and report whether every thread ended."""
         complete = True
         first_error = ''
-        for attr in ('agent_workbench_panel', 'model_chat_panel', _DATA_CENTER_ATTR) + DB_ATTRS:
+        for attr in ('agent_workbench_panel', 'model_chat_panel', 'interface_debug_panel',
+                     'ops_log_panel', _DATA_CENTER_ATTR) + DB_ATTRS:
             panel = getattr(self, attr, None)
             if panel is None:
                 continue

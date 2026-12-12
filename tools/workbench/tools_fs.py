@@ -112,6 +112,8 @@ def _find_files_impl(
     workspace_dir: str,
     relative_path: str = '',
     max_results: int = 60,
+    *,
+    cancel_cb=None,
 ) -> dict:
     """按文件名关键字或 glob 通配符在工作区内递归查找受控文本/代码/图片文件。"""
     raw_pattern = str(pattern or '').strip()
@@ -137,7 +139,11 @@ def _find_files_impl(
     try:
         for root, dirs, files in os.walk(resolved):
             dirs[:] = sorted(d for d in dirs if not d.startswith('.') and d not in IGNORED_DIR_NAMES)
+            if cancel_cb and cancel_cb():
+                return {'ok': False, 'code': 'CANCELLED', 'error': '查找已取消'}
             for fname in sorted(files):
+                if cancel_cb and cancel_cb():
+                    return {'ok': False, 'code': 'CANCELLED', 'error': '查找已取消'}
                 if fname.startswith('.'):
                     continue
                 ext = os.path.splitext(fname)[1].lower()
@@ -345,6 +351,12 @@ def _read_file_impl(
         for lineno in range(s_line, target_end + 1):
             formatted = f'{lineno}: {all_lines[lineno - 1]}'
             added_len = len(formatted) + (1 if numbered else 0)
+            if not numbered and added_len > limit:
+                offset = sum(len(part) for part in content.splitlines(keepends=True)[:lineno - 1])
+                return {
+                    'ok': False, 'code': 'LINE_TOO_LONG', 'start_offset': offset,
+                    'error': f'第 {lineno} 行超过字符预算，请改用 start_offset={offset} 和 char_count 分段读取。',
+                }
             if numbered and acc_chars + added_len > limit:
                 hit_char_cap = True
                 break
@@ -388,6 +400,7 @@ def _search_code_impl(
     file_pattern: str = '',
     *,
     offload_store=None,
+    cancel_cb=None,
     conv_id: str = '',
     call_id: str = '',
 ) -> dict:
@@ -411,18 +424,22 @@ def _search_code_impl(
     raw_lines_for_offload: list[str] = []
     raw_bytes_total = 0
     truncated_line_count = 0
+    limit_reached = False
     try:
         for root, dirs, files in os.walk(workspace_dir):
             dirs[:] = [d for d in dirs if not d.startswith('.') and d not in IGNORED_DIR_NAMES]
+            if cancel_cb and cancel_cb():
+                return {'ok': False, 'code': 'CANCELLED', 'error': '搜索已取消'}
             for fname in files:
+                if cancel_cb and cancel_cb():
+                    return {'ok': False, 'code': 'CANCELLED', 'error': '搜索已取消'}
                 ext = os.path.splitext(fname)[1].lower()
                 if ext in DOCUMENT_EXTENSIONS or ext in IMAGE_EXTENSIONS:
                     continue
                 if ext not in WHITELIST_EXTENSIONS and not fname.startswith('.'):
                     continue
-                if file_pattern:
-                    if not re.match(file_pattern.replace('*', '.*'), fname):
-                        continue
+                if file_pattern and not fnmatch.fnmatch(fname.lower(), file_pattern.lower()):
+                    continue
                 fpath = os.path.join(root, fname)
                 try:
                     rel_candidate = os.path.relpath(fpath, workspace_dir)
@@ -439,7 +456,12 @@ def _search_code_impl(
                         continue
                     text = decoded.get('text', '')
                     for lineno, line in enumerate(text.splitlines(), 1):
+                        if lineno % 128 == 0 and cancel_cb and cancel_cb():
+                            return {'ok': False, 'code': 'CANCELLED', 'error': '搜索已取消'}
                         if regex.search(line):
+                            if len(results) >= 200:
+                                limit_reached = True
+                                break
                             rel = os.path.relpath(fpath, workspace_dir)
                             raw_entry = f'{rel}:{lineno}: {line}'
                             raw_bytes_total += len(raw_entry.encode('utf-8', errors='ignore')) + 1
@@ -453,11 +475,11 @@ def _search_code_impl(
                                 'line': lineno,
                                 'text': capped_line,
                             })
-                            if len(results) >= 200:
-                                break
+                    if limit_reached:
+                        break
                 except OSError:
                     continue
-            if len(results) >= 200:
+            if limit_reached:
                 break
     except OSError as e:
         return {'ok': False, 'error': f'搜索失败: {e}'}
@@ -465,7 +487,8 @@ def _search_code_impl(
     payload: dict[str, Any] = {
         'ok': True,
         'pattern': pattern,
-        'matches': results[:200],
+        'matches': results,
+        'truncated': limit_reached or bool(truncated_line_count),
     }
     if truncated_line_count:
         payload['truncated_lines'] = truncated_line_count

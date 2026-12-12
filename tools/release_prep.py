@@ -3,6 +3,8 @@ import copy
 import datetime
 import os
 import re
+import shutil
+import tempfile
 from urllib.parse import unquote, urlsplit
 
 from openpyxl import load_workbook
@@ -206,3 +208,61 @@ def update_release_workbook(template_path, output_path, upgrade_date, rows):
     finally:
         workbook.close()
     return {'path': output_path, 'sheet_name': sheet_name, 'start_row': start_row, 'end_row': start_row + len(rows) - 1}
+
+
+def publish_release_materials(source, workbook, date_key, rows, packages, commit_ledger):
+    """Stage the whole batch before publishing. Restore replaced files on a failed save."""
+    root = os.path.dirname(os.path.abspath(workbook))
+    sql_root = os.path.realpath(os.path.join(root, '升级SQL'))
+    sql_paths = []
+    seen = set()
+    for artifact in packages:
+        path = os.path.realpath(os.path.join(sql_root, artifact['relative_path']))
+        if os.path.commonpath([sql_root, path]) != sql_root or os.path.normcase(path) in seen:
+            raise ValueError('SQL 输出路径重复或超出升级目录，请检查系统目录配置。')
+        sql_paths.append(path)
+        seen.add(os.path.normcase(path))
+
+    stage = tempfile.mkdtemp(prefix='.release-', dir=root)
+    published = []
+    keep_backups = False
+    try:
+        staged_book = os.path.join(stage, 'book.xlsx')
+        result = update_release_workbook(source, staged_book, date_key, rows)
+        ready = []
+        for i, (path, artifact) in enumerate(zip(sql_paths, packages)):
+            tmp = os.path.join(stage, f'{i}.sql')
+            with open(tmp, 'w', encoding='utf-8-sig', newline='\n') as stream:
+                stream.write(artifact['content'])
+            ready.append((tmp, path))
+        ready.append((staged_book, workbook))
+        for i, (tmp, dest) in enumerate(ready):
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            backup = None
+            if os.path.exists(dest):
+                backup = os.path.join(stage, f'{i}.previous')
+                shutil.copy2(dest, backup)
+            os.replace(tmp, dest)
+            published.append((dest, backup))
+        commit_ledger()
+        result['path'] = workbook
+        return result, sql_paths
+    except Exception as exc:
+        failed = []
+        for dest, backup in reversed(published):
+            try:
+                if backup is None:
+                    os.unlink(dest)
+                else:
+                    os.replace(backup, dest)
+            except OSError:
+                failed.append(os.path.basename(dest))
+        if failed:
+            keep_backups = True
+            raise OSError(f'以下文件未能恢复，请先核对再重试：{"、".join(failed)}。备份保留在 {stage}') from exc
+        if isinstance(exc, (ValueError, OSError)):
+            raise
+        raise OSError('发版材料生成失败，请检查工作簿格式及输出目录。') from exc
+    finally:
+        if not keep_backups:
+            shutil.rmtree(stage, ignore_errors=True)

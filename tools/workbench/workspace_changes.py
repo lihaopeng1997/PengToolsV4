@@ -102,10 +102,16 @@ class WorkspaceChangeSummary:
     total_removed: int = 0
     agent_file_count: int = 0
     error: str = ''
+    remaining_candidates: int = 0
 
 
 def _norm_rel(rel: str) -> str:
-    return str(rel or '').strip().replace('\\', '/').lstrip('./')
+    path = str(rel or '').replace('\\', '/')
+    while path.startswith('./'):
+        path = path[2:]
+    if os.path.splitdrive(path)[0] or path.startswith('/') or '..' in path.split('/'):
+        return ''
+    return path
 
 
 def _is_ignored_rel(rel: str) -> bool:
@@ -290,7 +296,8 @@ def build_file_change_entry(
             after_size=after_size,
             run_id=run_id,
             updated_at=updated_at,
-            note='文件超过 1 MB，已略过逐行差异展示',
+            note=('文件超过 1 MB，已略过逐行差异展示'
+                  if max(before_size, after_size) > _MAX_DIFF_FILE_BYTES else '无法读取完整文件，已略过逐行差异展示'),
         )
 
     before_text, b_bin = _decode_for_diff(before_bytes, norm)
@@ -390,12 +397,13 @@ def _collect_checkpoint_changes(
     return per_file
 
 
-def _run_readonly_cmd(args: list[str], cwd: str) -> tuple[int, bytes]:
+def _run_readonly_cmd(args: list[str], cwd: str, *, stdin: bytes | None = None) -> tuple[int, bytes]:
     creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
     try:
         proc = subprocess.run(
             args,
             cwd=cwd,
+            input=stdin,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=_VCS_TIMEOUT_SEC,
@@ -424,7 +432,7 @@ def _detect_vcs_root(workspace_dir: str) -> tuple[str, str]:
 def _collect_git_changes(workspace_dir: str, git_root: str) -> dict[str, dict]:
     if not shutil.which('git'):
         return {}
-    rc, out = _run_readonly_cmd(['git', 'status', '--porcelain=v1', '-uall', '--', '.'], workspace_dir)
+    rc, out = _run_readonly_cmd(['git', 'status', '--porcelain=v1', '-z', '-uall', '--', '.'], workspace_dir)
     if rc != 0:
         return {}
     ws_real = os.path.realpath(os.path.abspath(workspace_dir))
@@ -433,22 +441,19 @@ def _collect_git_changes(workspace_dir: str, git_root: str) -> dict[str, dict]:
     if prefix_rel == '.':
         prefix_rel = ''
     results: dict[str, dict] = {}
-    for raw_line in out.decode('utf-8', errors='replace').splitlines():
+    # In porcelain -z a rename is destination first, then a second NUL-delimited source.
+    paths = iter(out.decode('utf-8', errors='replace').split('\0'))
+    for raw_line in paths:
         if len(raw_line) < 4:
             continue
         xy = raw_line[:2]
-        path_part = raw_line[3:].strip()
-        if ' -> ' in path_part:
-            path_part = path_part.split(' -> ', 1)[1].strip()
-        if path_part.startswith('"') and path_part.endswith('"'):
-            path_part = path_part[1:-1]
-        git_rel = _norm_rel(path_part)
-        if prefix_rel:
-            if not (git_rel == prefix_rel or git_rel.startswith(prefix_rel + '/')):
-                continue
-            rel = _norm_rel(git_rel[len(prefix_rel):])
-        else:
-            rel = git_rel
+        git_rel = _norm_rel(raw_line[3:])
+        original = _norm_rel(next(paths, '')) if 'R' in xy or 'C' in xy else ''
+        if prefix_rel and not git_rel.startswith(prefix_rel + '/'):
+            continue
+        if prefix_rel and not original.startswith(prefix_rel + '/'):
+            original = ''
+        rel = git_rel[len(prefix_rel) + 1:] if prefix_rel else git_rel
         if not rel or _is_ignored_rel(rel):
             continue
         if xy == '??' or 'A' in xy:
@@ -459,20 +464,50 @@ def _collect_git_changes(workspace_dir: str, git_root: str) -> dict[str, dict]:
             status = 'M'
         results[os.path.normcase(rel)] = {
             'rel_path': rel,
-            'git_rel': git_rel,
+            'git_rel': original or git_rel,
             'status': status,
             'vcs': 'git',
         }
     return results
 
 
-def _git_head_bytes(git_root: str, git_rel: str) -> tuple[bytes | None, int]:
-    rc, out = _run_readonly_cmd(['git', 'show', f'HEAD:{git_rel}'], git_root)
-    if rc != 0:
-        return b'', 0
-    if len(out) > _MAX_DIFF_FILE_BYTES:
-        return None, len(out)
-    return out, len(out)
+def _git_head_batch(git_root: str, paths: list[str]) -> dict[str, tuple[bytes | None, int]]:
+    """Request sizes first. Fetch small blobs together without buffering oversized files."""
+    if not paths:
+        return {}
+    queries = b''.join(f'HEAD:{path}\n'.encode('utf-8') for path in paths)
+    rc, out = _run_readonly_cmd(['git', 'cat-file', '--batch-check'], git_root, stdin=queries)
+    if rc or len(out.splitlines()) != len(paths):
+        return {}
+    contents = {}
+    blobs = []
+    for path, header in zip(paths, out.splitlines()):
+        fields = header.split()
+        if len(fields) != 3 or fields[1] != b'blob' or not fields[2].isdigit():
+            continue
+        size = int(fields[2])
+        if size > _MAX_DIFF_FILE_BYTES:
+            contents[path] = (None, size)
+        else:
+            blobs.append((path, fields[0], size))
+    if not blobs:
+        return contents
+    rc, raw = _run_readonly_cmd(['git', 'cat-file', '--batch'], git_root,
+                                stdin=b''.join(oid + b'\n' for _, oid, _ in blobs))
+    if rc:
+        return contents
+    offset = 0
+    for path, oid, size in blobs:
+        header = oid + b' blob ' + str(size).encode('ascii') + b'\n'
+        if not raw.startswith(header, offset):
+            break
+        offset += len(header)
+        end = offset + size
+        if raw[end:end + 1] != b'\n':
+            break
+        contents[path] = (raw[offset:end], size)
+        offset = end + 1
+    return contents
 
 
 def _find_svn_exe() -> str:
@@ -535,6 +570,8 @@ def collect_workspace_changes(
     checkpoint_root: str | None = None,
     include_vcs: bool = True,
     max_files: int = 80,
+    select_rel: str = '',
+    cancel_cb=None,
 ) -> WorkspaceChangeSummary:
     """Collect unified Agent checkpoint + Git/SVN file changes and diffs for ``workspace_dir``."""
     ws_dir = str(workspace_dir or '').strip()
@@ -562,7 +599,17 @@ def collect_workspace_changes(
     total_removed = 0
     agent_count = 0
 
-    for key in all_keys[:max(1, int(max_files))]:
+    selected_key = os.path.normcase(_norm_rel(select_rel))
+    if selected_key in all_keys:
+        all_keys.remove(selected_key)
+        all_keys.insert(0, selected_key)
+    git_batch = {}
+    remaining = 0
+    limit = max(1, int(max_files))
+    for index, key in enumerate(all_keys):
+        if len(entries) >= limit or (cancel_cb and cancel_cb()):
+            remaining = len(all_keys) - index
+            break
         cp_info = cp_map.get(key)
         vcs_info = vcs_map.get(key)
         rel = (cp_info or vcs_info)['rel_path']
@@ -577,6 +624,8 @@ def collect_workspace_changes(
                 before_bytes, before_size, _b_exists = _read_bytes_safe(backup_path)
             else:
                 before_bytes, before_size = b'', 0
+            if not existed and not after_exists and vcs_info is None:
+                continue
             if not existed and after_exists:
                 status = 'A'
             elif existed and not after_exists:
@@ -612,7 +661,14 @@ def collect_workspace_changes(
             if status == 'A':
                 before_bytes, before_size = b'', 0
             elif source == 'git':
-                before_bytes, before_size = _git_head_bytes(vcs_root, vcs_info['git_rel'])
+                git_rel = vcs_info['git_rel']
+                if git_rel not in git_batch:
+                    candidates = all_keys[index:index + min(12, limit - len(entries))]
+                    paths = [vcs_map[k]['git_rel'] for k in candidates
+                             if k not in cp_map and vcs_map[k]['status'] != 'A'
+                             and '\n' not in vcs_map[k]['git_rel']]
+                    git_batch = _git_head_batch(vcs_root, paths)
+                before_bytes, before_size = git_batch.pop(git_rel, (None, 0))
             elif source == 'svn' and vcs_info.get('tracked'):
                 before_bytes, before_size = _svn_base_bytes(vcs_info['svn_exe'], ws_dir, rel)
             else:
@@ -638,6 +694,7 @@ def collect_workspace_changes(
         total_added=total_added,
         total_removed=total_removed,
         agent_file_count=agent_count,
+        remaining_candidates=remaining,
     )
 
 

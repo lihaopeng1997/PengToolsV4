@@ -81,7 +81,7 @@ def _clean_tool_records(raw) -> list[dict]:
     if not isinstance(raw, list):
         return []
     return [copy.deepcopy({key: row[key] for key in (
-        'id', 'tool', 'args', 'result', 'error', 'timestamp',
+        'id', 'run_id', 'tool', 'args', 'result', 'error', 'timestamp',
     ) if key in row}) for row in raw if isinstance(row, dict)][-TOOL_CALL_MAX:]
 
 
@@ -256,6 +256,8 @@ def _clean_message(raw) -> dict | None:
         'created_at': str(raw.get('created_at') or _now()),
         'tool_call_id': str(raw.get('tool_call_id') or ''),
     }
+    if role in ('assistant', 'tool') and isinstance(raw.get('tool_run_id'), str):
+        cleaned['tool_run_id'] = raw['tool_run_id'][:64]
     if role == 'user':
         for key in ('skill_id', 'skill_title', 'skill_version'):
             value = raw.get(key)
@@ -346,15 +348,36 @@ def _meta_from_session(session: dict) -> dict:
 
 # ─── 索引操作 ───────────────────────────────────────────────────────────────
 
-def load_index() -> list[dict]:
+def load_index(*, strict: bool = False) -> list[dict]:
     """返回所有工作台会话摘要列表，按 updated_at 倒序。"""
     try:
         with open(_index_path(), 'r', encoding='utf-8') as stream:
             data = json.load(stream)
+    except FileNotFoundError:
+        # A missing index does not imply an empty workspace directory.
+        rows = []
+        try:
+            for name in os.listdir(AGENT_WORKSPACES_DIR):
+                if not name.endswith('.json') or not name[:-5]:
+                    continue
+                if os.path.basename(_session_path(name[:-5])) != name:
+                    continue
+                workspace = load_workspace(name[:-5], strict=strict)
+                if workspace is not None and workspace['id'] == name[:-5]:
+                    rows.append(_meta_from_session(workspace))
+        except OSError:
+            if strict:
+                raise
+            return []
+        return sorted(rows, key=lambda row: row['updated_at'], reverse=True)
     except (OSError, ValueError, TypeError):
+        if strict:
+            raise OSError('工作区索引无法读取，已停止写入') from None
         return []
     items = data.get('sessions') if isinstance(data, dict) else data
-    if not isinstance(items, list):
+    if not isinstance(items, list) or any(not isinstance(row, dict) or not row.get('id') for row in items):
+        if strict:
+            raise OSError('工作区索引格式异常，已停止写入')
         return []
     result = []
     for item in items:
@@ -374,15 +397,17 @@ def _save_index(rows: list[dict]) -> None:
     _atomic_write(_index_path(), {'version': INDEX_VERSION, 'sessions': rows})
 
 
-def _touch_index(session: dict) -> None:
+def _touch_index(session: dict, index: list[dict] | None = None) -> None:
     meta = _meta_from_session(session)
-    rows = [row for row in load_index() if row.get('id') != meta['id']]
+    if index is None:
+        index = load_index(strict=True)
+    rows = [row for row in index if row.get('id') != meta['id']]
     rows.insert(0, meta)
     _save_index(rows)
 
 
 def _remove_from_index(session_id: str) -> None:
-    rows = [row for row in load_index() if row.get('id') != str(session_id)]
+    rows = [row for row in load_index(strict=True) if row.get('id') != str(session_id)]
     _save_index(rows)
 
 
@@ -453,15 +478,21 @@ def _normalize_conversations(data: dict) -> dict:
     return data
 
 
-def load_workspace(session_id: str) -> dict | None:
+def load_workspace(session_id: str, *, strict: bool = False) -> dict | None:
     """加载完整工作台会话（含对话列表和历史）。V1 数据自动迁移到 conversations。"""
     path = _session_path(session_id)
     try:
         with open(path, 'r', encoding='utf-8') as stream:
             data = json.load(stream)
+    except FileNotFoundError:
+        return None
     except (OSError, ValueError, TypeError):
+        if strict:
+            raise OSError('工作区读取失败，已停止写入') from None
         return None
     if not isinstance(data, dict) or data.get('type') != 'workspace':
+        if strict:
+            raise OSError('工作区格式异常，已停止写入')
         return None
     data['id'] = str(data.get('id') or session_id)
     data = _normalize_conversations(data)
@@ -473,7 +504,8 @@ def save_workspace(session: dict) -> None:
     with _STORE_LOCK:
         session['updated_at'] = _now()
         session = _normalize_conversations(session)
-        current = load_workspace(session['id'])
+        current = load_workspace(session['id'], strict=True)
+        index = load_index(strict=True)
         scope_changed = current is None or (
             str(current.get('workspace_dir') or '') != str(session.get('workspace_dir') or '')
             or bool(current.get('plan_confirm')) != bool(session.get('plan_confirm'))
@@ -488,7 +520,7 @@ def save_workspace(session: dict) -> None:
             # Keep the original transcript. Request planning owns model bounds;
             # a raw tail slice would erase user anchors and split tool exchanges.
         _atomic_write(_session_path(session['id']), session)
-        _touch_index(session)
+        _touch_index(session, index)
 
 
 def commit_conversation_result(
@@ -515,12 +547,20 @@ def commit_conversation_result(
             or type(base_tool_call_count) is not int or base_tool_call_count < 0):
         raise ValueError('INVALID_RESULT_REVISION')
     with _STORE_LOCK:
-        session = load_workspace(session_id)
+        session = load_workspace(session_id, strict=True)
         if session is None:
             return {'status': 'missing', 'workspace': None}
         conv = next((c for c in session.get('conversations') or [] if c['id'] == conversation_id), None)
         if conv is None:
             return {'status': 'missing', 'workspace': session}
+        # A previous save may have published the transcript before the index failed.
+        if run_id and conv.get('last_committed_run_id') == run_id:
+            _touch_index(session)
+            return {'status': 'committed', 'workspace': session}
+        if run_id and any(isinstance(item, dict) and item.get('run_id') == run_id
+                          for item in session.get('conflicted_runs') or ()):
+            _touch_index(session)
+            return {'status': 'stale', 'workspace': session}
         if (session['workspace_revision'] != expected_workspace_revision
                 or conv['conversation_revision'] != expected_conversation_revision):
             # Preserve only this run's newly generated complete public messages;
@@ -541,6 +581,8 @@ def commit_conversation_result(
             session['conflicted_runs'] = conflicts
             save_workspace(session)
             return {'status': 'stale', 'workspace': session}
+        if run_id:
+            conv['last_committed_run_id'] = run_id
         conv['messages'] = _clean_message_history(list(messages or []))
         conv['tool_calls'] = list(tool_calls or [])
         conv['context_memory'] = context_memory if isinstance(context_memory, dict) else None
@@ -553,6 +595,7 @@ def delete_workspace(session_id: str) -> bool:
     """删除工作台会话文件并从索引移除。"""
     path = _session_path(session_id)
     try:
+        load_index(strict=True)
         os.unlink(path)
     except OSError:
         return False
@@ -590,7 +633,7 @@ def _get_conv(session: dict, conv_id: str | None = None) -> dict | None:
     for c in convs:
         if c.get('id') == target:
             return c
-    return convs[0]
+    return None if conv_id else convs[0]
 
 
 @_store_transaction

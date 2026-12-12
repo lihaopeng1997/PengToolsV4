@@ -36,6 +36,7 @@ const titleDraft = ref('')
 const codeDraft = ref('')
 
 let loadSeq = 0
+let writeSeq = 0
 let loadSkeletonTimer = 0
 let savingHintTimer = 0
 
@@ -100,12 +101,21 @@ async function load(options: { silent?: boolean } = {}): Promise<void> {
   loading.value = false
 }
 
-async function run(payload: Record<string, unknown>): Promise<void> {
-  if (!detail.value) return
+async function run(payload: Record<string, unknown>): Promise<boolean> {
+  const id = detail.value?.id
+  if (!id || id !== props.id || !props.open) return false
+  const seq = ++writeSeq
+  ++loadSeq
   beginSavingHint()
-  const ok = apply(await props.act({ ...payload, id: detail.value.id }))
-  endSavingHint()
-  if (ok) savedTick.value += 1
+  try {
+    const result = await props.act({ ...payload, id })
+    if (seq !== writeSeq || props.id !== id || !props.open) return false
+    if (!apply(result)) return false
+    savedTick.value += 1
+    return true
+  } finally {
+    if (seq === writeSeq) endSavingHint()
+  }
 }
 
 function setGroup(key: StageKey): void {
@@ -128,8 +138,9 @@ function saveField(field: 'title' | 'code' | 'priority' | 'actual_release_date',
   run({ action: 'update_fields', fields: { [field]: value.trim() } })
 }
 
-function savePoints(points: TestPoint[]): void {
-  run({ action: 'save_test_points', points })
+function savePoints(points: TestPoint[]): Promise<boolean> {
+  if (saving.value || !detail.value) return Promise.resolve(false)
+  return run({ action: 'save_test_points', points, base_points: detail.value.test_points })
 }
 
 function togglePoint(point: TestPoint): void {
@@ -142,11 +153,11 @@ function removePoint(point: TestPoint): void {
   savePoints(detail.value.test_points.filter((p) => p.id !== point.id))
 }
 
-function addPoint(): void {
+async function addPoint(): Promise<void> {
   const text = newPoint.value.trim()
   if (!text || !detail.value) return
-  newPoint.value = ''
-  savePoints([...detail.value.test_points, { id: '', text, done: false }])
+  const saved = await savePoints([...detail.value.test_points, { id: '', text, done: false }])
+  if (saved && newPoint.value.trim() === text) newPoint.value = ''
 }
 
 async function openDir(): Promise<void> {
@@ -156,11 +167,13 @@ async function openDir(): Promise<void> {
 }
 
 async function submitCreate(): Promise<void> {
+  if (saving.value) return
   const form = createForm.value
   if (!form.title.trim()) {
     error.value = '请填写需求标题'
     return
   }
+  const seq = ++writeSeq
   beginSavingHint()
   const result = await props.act({
     action: 'create',
@@ -169,6 +182,7 @@ async function submitCreate(): Promise<void> {
     group: form.group,
     actual_release_date: form.date,
   })
+  if (seq !== writeSeq || !props.open || props.mode !== 'create') return
   endSavingHint()
   if (apply(result) && detail.value) emit('created', detail.value.id)
 }
@@ -176,6 +190,11 @@ async function submitCreate(): Promise<void> {
 watch(
   () => [props.open, props.mode, props.id] as const,
   async ([open, mode, id]) => {
+    ++loadSeq
+    ++writeSeq
+    endSavingHint()
+    newPoint.value = ''
+    savedTick.value = 0
     window.clearTimeout(loadSkeletonTimer)
     loading.value = false
     if (!open) return
@@ -194,6 +213,8 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  ++loadSeq
+  ++writeSeq
   window.clearTimeout(loadSkeletonTimer)
   window.clearTimeout(savingHintTimer)
 })
@@ -313,18 +334,18 @@ onBeforeUnmount(() => {
           <div v-if="detail.tp_total" class="tp-bar"><span :style="{ width: `${tpPercent}%` }" /></div>
           <ul class="points">
             <li v-for="p in detail.test_points" :key="p.id" :class="{ done: p.done }">
-              <button class="check" type="button" :aria-pressed="p.done" @click="togglePoint(p)">
+              <button class="check" type="button" :disabled="saving" :aria-pressed="p.done" @click="togglePoint(p)">
                 <PrismIcon v-if="p.done" name="check" :size="12" />
               </button>
               <span class="pt-text">{{ p.text }}</span>
-              <button class="pt-del" type="button" aria-label="删除测试点" @click="removePoint(p)">
+              <button class="pt-del" type="button" :disabled="saving" aria-label="删除测试点" @click="removePoint(p)">
                 <PrismIcon name="trash" :size="13" />
               </button>
             </li>
           </ul>
           <form class="add-point" @submit.prevent="addPoint">
             <PrismIcon name="plus" :size="14" />
-            <input v-model="newPoint" maxlength="160" placeholder="添加测试点，回车保存" />
+            <input v-model="newPoint" :disabled="saving" maxlength="160" placeholder="添加测试点，回车保存" />
           </form>
         </section>
 

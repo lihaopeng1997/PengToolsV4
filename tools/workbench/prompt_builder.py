@@ -12,6 +12,7 @@ from tools.agent_core.text_protocol import (
     TEXT_PROTOCOL_INSTRUCTION,
     TOOL_NAME_ALIASES,
     UnifiedTextProtocolAdapter,
+    _balanced_json_object,
     parse_qwen_tool_calls,
 )
 
@@ -170,7 +171,7 @@ TOOL_SCHEMAS = [
             'type': 'object',
             'properties': {
                 'path': {'type': 'string', 'description': '图片相对路径'},
-                'include_base64': {'type': 'boolean', 'description': '是否内联返回 Base64 data_url（仅限 256KB 以内小图，默认 false）'},
+                'include_base64': {'type': 'boolean', 'description': '是否内联返回 Base64 data_url（仅限 256KB 以内且编码后符合工具返回预算的小图，默认 false）'},
             },
             'required': ['path'],
         },
@@ -338,7 +339,7 @@ def parse_tool_calls(text: str) -> list[dict]:
         if results:
             return results
 
-    raw = strip_markdown_fence(visible).strip()
+    raw = _strip_markdown_fence(visible).strip()
     if not raw:
         return []
 
@@ -356,21 +357,11 @@ def parse_tool_calls(text: str) -> list[dict]:
             j = raw.find('{', i)
             if j < 0:
                 break
-            depth = 0
-            k = j
-            while k < n:
-                c = raw[k]
-                if c == '{':
-                    depth += 1
-                elif c == '}':
-                    depth -= 1
-                    if depth == 0:
-                        break
-                k += 1
-            else:
+            candidate = _balanced_json_object(raw, j)
+            if not candidate:
                 i = j + 1
                 continue
-            candidate = raw[j:k + 1]
+            k = j + len(candidate) - 1
             try:
                 obj = json.loads(candidate)
                 payloads.extend(_flatten_tool_payloads(obj))
@@ -391,33 +382,6 @@ _MARKED_TOOL_CALL_RE = re.compile(
     re.I,
 )
 _MAX_MARKED_TOOL_CALLS = 8
-
-
-def _balanced_json_object(text: str, start: int) -> str:
-    if start >= len(text) or text[start] != '{':
-        return ''
-    depth = 0
-    in_string = False
-    escaped = False
-    for index in range(start, len(text)):
-        ch = text[index]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == '\\':
-                escaped = True
-            elif ch == '"':
-                in_string = False
-            continue
-        if ch == '"':
-            in_string = True
-        elif ch == '{':
-            depth += 1
-        elif ch == '}':
-            depth -= 1
-            if depth == 0:
-                return text[start:index + 1]
-    return ''
 
 
 def _accept_known_tool(normalized) -> dict | None:

@@ -176,19 +176,39 @@ def _update_fields(rid: str, fields: Any, path=None) -> dict | None:
     return update_requirement_by_id(rid, _apply, path=path)
 
 
-def _save_points(rid: str, points: Any, path=None) -> dict | None:
+def _save_points(rid: str, points: Any, path=None, *, base_points=None) -> dict | None:
     if not isinstance(points, list):
         raise HomeActionError('测试点格式不正确')
-    cleaned = []
-    for point in points[:200]:
-        if isinstance(point, Mapping):
-            text = _clean_text(point.get('text'), _MAX_POINT)
-            if text:
-                cleaned.append({'id': str(point.get('id') or ''), 'text': text, 'done': bool(point.get('done'))})
-    normalized = normalize_test_points(cleaned)
 
     def _apply(item):
-        item['test_points'] = normalized
+        current = item.get('test_points') or []
+        if base_points is not None and current != base_points:
+            raise HomeActionError('测试点已在其他页面更新，请重新打开需求后再操作')
+        by_id = {p['id']: p for p in current}
+        seen = set()
+        cleaned = []
+        for point in points:
+            if not isinstance(point, Mapping) or not isinstance(point.get('text'), str):
+                raise HomeActionError('测试点格式不正确')
+            point_id = str(point.get('id') or '')
+            text = point['text'].strip()
+            done = point.get('done', False)
+            if not text or not isinstance(done, bool):
+                raise HomeActionError('请检查测试点内容和完成状态')
+            if point_id:
+                if point_id in seen or point_id not in by_id:
+                    raise HomeActionError('测试点已变化，请刷新后重试')
+                seen.add(point_id)
+                if text != by_id[point_id]['text']:
+                    raise HomeActionError('已有测试点正文已变化，请在需求管理中核对')
+                cleaned.append({**by_id[point_id], 'done': done})
+            else:
+                if len(text) > _MAX_POINT:
+                    raise HomeActionError(f'新增测试点最多 {_MAX_POINT} 字')
+                cleaned.append({'text': text, 'done': done})
+        if base_points is None and set(by_id) - seen:
+            raise HomeActionError('删除测试点前请重新加载需求详情')
+        item['test_points'] = normalize_test_points(cleaned)
 
     return update_requirement_by_id(rid, _apply, path=path)
 
@@ -219,7 +239,7 @@ def _create(action: Mapping[str, Any], path=None) -> dict:
         item['actual_release_date'] = day
     if status == ONLINE_STATUS and not day:
         item['actual_release_date'] = datetime.date.today().isoformat()
-    items = load_requirements(path)
+    items = load_requirements(path, strict=True)
     created = normalize_requirement(item)
     items.insert(0, created)
     save_requirements(items, path)
@@ -256,14 +276,14 @@ def _add_day_note(
     target_field = str(field_value or 'completed').strip()
     if target_field not in REPORT_FIELDS:
         target_field = 'completed'
-    reports = load_reports(reports_path)
+    reports = load_reports(reports_path, strict=True)
+    drafts = load_drafts(drafts_path, strict=True)
     entry = append_report_line(reports.get(day), target_field, text)
     entry['updated_at'] = datetime.datetime.now().isoformat(timespec='seconds')
     reports[day] = entry
     save_reports(reports, reports_path)
 
     # 若当天已有未保存草稿，同步追加到草稿，防止切到日报页时旧草稿遮住刚记的内容
-    drafts = load_drafts(drafts_path)
     if day in drafts:
         drafts[day] = append_report_line(drafts.get(day), target_field, text)
         save_drafts(drafts, drafts_path)
@@ -307,7 +327,7 @@ def _delete_day_note(
         save_drafts,
         save_reports,
     )
-    reports = load_reports(reports_path)
+    reports = load_reports(reports_path, strict=True)
     if day not in reports and not draft_source:
         raise HomeActionError('当天暂无可删除的记录')
     updated, removed = remove_report_line(
@@ -319,7 +339,7 @@ def _delete_day_note(
     if not removed and not draft_source:
         raise HomeActionError('未找到对应的记录，可能已被修改')
 
-    drafts = load_drafts(drafts_path) if exact_item else {}
+    drafts = load_drafts(drafts_path, strict=True) if exact_item else {}
     updated_draft, draft_removed = {}, False
     if exact_item and day in drafts:
         updated_draft, draft_removed = remove_report_line(
@@ -395,7 +415,7 @@ def handle(action: Any, path=None) -> dict[str, Any]:
         elif kind == 'update_fields':
             updated = _update_fields(rid, action.get('fields'), path)
         elif kind == 'save_test_points':
-            updated = _save_points(rid, action.get('points'), path)
+            updated = _save_points(rid, action.get('points'), path, base_points=action.get('base_points'))
         else:
             raise HomeActionError('不支持的操作')
         if updated is None:

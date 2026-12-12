@@ -1682,13 +1682,22 @@ class DailyReportTab(QWidget):
     def __init__(self, language='zh'):
         super().__init__()
         self.language = language
-        self._reports = load_reports()
+        self._draft_save_failed = False
+        self._storage_unavailable = False
+        try:
+            self._reports = load_reports(strict=True)
+            self._drafts = load_drafts(strict=True)
+        except OSError:
+            self._reports, self._drafts = {}, {}
+            self._storage_unavailable = True
         self._reminder = load_reminder_settings()
         self._loading = False
         self._loaded_key = ''
         # 未点保存的编辑缓存：内存 + 磁盘草稿
-        self._drafts: dict[str, dict] = load_drafts()
         self._setup_ui()
+        if self._storage_unavailable:
+            self.setEnabled(False)
+            self.unsaved_label.setText('日报或草稿读取失败，请检查文件后重新加载。')
         self._refresh_dates()
         self._load_date(QDate.currentDate())
         self._timer = QTimer(self)
@@ -2032,10 +2041,17 @@ class DailyReportTab(QWidget):
             self._draft_timer.start()
 
     def _persist_drafts_quiet(self):
+        if self._storage_unavailable:
+            return False
         try:
             save_drafts(self._drafts)
         except OSError:
-            pass
+            self._draft_save_failed = True
+            self._update_unsaved_hint()
+            return False
+        self._draft_save_failed = False
+        self._update_unsaved_hint()
+        return True
 
     def _autosave_tick(self):
         if self._loading or not self._loaded_key:
@@ -2049,8 +2065,15 @@ class DailyReportTab(QWidget):
         if not hasattr(self, 'unsaved_label'):
             return
         key = self._loaded_key or self._date_key()
-        if self._is_dirty(key):
-            self.unsaved_label.setText('● 未保存（草稿已自动缓存）')
+        if self._storage_unavailable:
+            self.unsaved_label.setText('日报或草稿读取失败，请检查文件后重新加载。')
+        elif self._draft_save_failed:
+            self.unsaved_label.setText('● 草稿同步失败，请检查磁盘后重试保存')
+        elif self._is_dirty(key):
+            self.unsaved_label.setText('● 未保存（草稿已自动缓存）' if key in self._drafts
+                                      and not is_report_dirty(self._drafts[key], self._current_values())
+                                      and (not hasattr(self, '_draft_timer') or not self._draft_timer.isActive())
+                                      else '● 未保存')
         else:
             self.unsaved_label.setText('')
 
@@ -2345,16 +2368,36 @@ class DailyReportTab(QWidget):
     def _save_report(self):
         key = self._date_key()
         self._sync_editors_date(key)
-        self._reports[key] = self._current_values()
+        if self._storage_unavailable:
+            return
+        values = self._current_values()
+        try:
+            latest = load_reports(strict=True)
+            if latest.get(key) != self._reports.get(key):
+                raise OSError('当前日期的日报已在其他入口更新，请先核对内容再保存。')
+            # Persist the same text as a recovery draft before publishing the report.
+            # Even if draft cleanup fails, the old draft cannot shadow newer content.
+            self._drafts[key] = self._fields_snapshot(values)
+            save_drafts(self._drafts)
+            latest[key] = values
+            save_reports(latest)
+        except OSError as exc:
+            self._draft_save_failed = True
+            self._update_unsaved_hint()
+            show_warning(self, '日报保存失败', str(exc))
+            return
+        self._reports = latest
         self._drafts.pop(key, None)
-        save_reports(self._reports)
-        self._persist_drafts_quiet()
+        draft_cleaned = self._persist_drafts_quiet()
         self._loaded_key = key
         self._refresh_dates()
         self.delete_btn.setEnabled(True)
         self._update_unsaved_hint()
         self.reports_changed.emit()
-        show_success(self, '日报', '日报已保存到本机。')
+        if draft_cleaned:
+            show_success(self, '日报', '日报已保存到本机。')
+        else:
+            show_warning(self, '日报已保存', '正文已保存，草稿清理未完成，请检查磁盘后重试保存。')
 
     def _copy_report(self):
         QApplication.clipboard().setText(report_markdown(self._date_key(), self._current_values()))
@@ -2452,10 +2495,20 @@ class DailyReportTab(QWidget):
             f'即将删除 {key} 的日报。\n\n将同时删除当日配图文件。\n删除后无法恢复，是否继续？',
         ):
             return
-        self._reports.pop(key, None)
+        remaining = dict(self._reports)
+        remaining.pop(key, None)
+        try:
+            if self._storage_unavailable or load_reports(strict=True) != self._reports:
+                raise OSError('日报已变化，请重新加载后再删除。')
+            save_reports(remaining)
+        except OSError as exc:
+            show_warning(self, '日报删除失败', str(exc))
+            return
+        self._reports = remaining
         self._drafts.pop(key, None)
-        save_reports(self._reports)
-        self._persist_drafts_quiet()
+        if not self._persist_drafts_quiet():
+            show_warning(self, '日报已删除', '未能删除草稿，已保留配图。')
+            return
         try:
             cleanup_day_assets(key)
         except OSError:
@@ -2503,8 +2556,16 @@ class DailyReportTab(QWidget):
         )
         current_snapshot = self._fields_snapshot(self._current_values()) if keep_current_editor else None
 
-        self._reports = load_reports()
-        disk_drafts = load_drafts()
+        try:
+            reports = load_reports(strict=True)
+            disk_drafts = load_drafts(strict=True)
+        except OSError:
+            self.unsaved_label.setText('日报或草稿读取失败，保留原内容。')
+            return
+        self._reports = reports
+        if self._storage_unavailable:
+            self._storage_unavailable = False
+            self.setEnabled(True)
         if keep_current_editor and current_snapshot is not None:
             disk_drafts[current_key] = current_snapshot
         self._drafts = disk_drafts

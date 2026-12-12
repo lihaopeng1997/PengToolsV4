@@ -782,21 +782,8 @@ class MongoDBWorkbenchPanel(QWidget):
                 pass
             self._stale_ai_workers.add(self._ai_worker)
             self._ai_worker = None
-        still_running = False
-        for worker in list(self._stale_ai_workers):
-            try:
-                worker.cancel()
-            except Exception:
-                pass
-            try:
-                if worker.isRunning():
-                    still_running = True
-                else:
-                    self._stale_ai_workers.discard(worker)
-                    worker.deleteLater()
-            except RuntimeError:
-                self._stale_ai_workers.discard(worker)
-        return host_ok and (not still_running)
+        from ui.data_center.agent_controller import finish_cancelled_workers
+        return finish_cancelled_workers(self._stale_ai_workers) and host_ok
 
     def _track_legacy_worker(self, worker):
         self._legacy_workers.add(worker)

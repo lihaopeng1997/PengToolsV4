@@ -1233,8 +1233,10 @@ class AiWorkbenchPanel(QWidget):
             multi = False
         if multi:
             self._put_data_center_agent_sql(text, select_inserted=False, cursor_at_start=True)
-        else:
-            self._put_data_center_agent_sql(text, select_inserted=True)
+            show_info(self, self._title(), '已放入多条 SQL，请选中要执行的一条再运行。'
+                      if self.language == 'zh' else 'Multiple statements inserted. Select one to run.')
+            return
+        self._put_data_center_agent_sql(text, select_inserted=True)
         host = getattr(self, 'manual_query_host', None)
         if host is not None and callable(getattr(host, 'run_current', None)):
             host.run_current(skip_readonly_confirm=True)
@@ -2480,43 +2482,53 @@ class AiWorkbenchPanel(QWidget):
         ref = str(table_ref or '').strip('"` ')
         if not ref:
             return
-        short = ref.rsplit('.', 1)[-1].upper()
-        owner = ref.rsplit('.', 1)[0].upper() if '.' in ref else ''
-        objs = (self._snapshot or {}).get('objects') or ()
-        matched = None
-        for obj in objs:
-            if not isinstance(obj, dict):
-                continue
-            name = str(obj.get('name') or '').strip().upper()
-            obj_owner = str(obj.get('owner') or '').strip().upper()
-            if name == short and (not owner or obj_owner == owner):
-                matched = obj
-                break
-        if matched is not None and hasattr(self, '_show_detail'):
-            if hasattr(self, 'side_tabs'):
-                self.side_tabs.setVisible(True)
-                self.side_tabs.setCurrentIndex(1)
-            try:
-                self._show_detail(matched)
-                return
-            except Exception:
-                pass
-        dialect = str((self._current_conn() or {}).get('dialect') or self._dialect or 'oracle').lower()
-        if dialect.endswith('mysql'):
+        conn = self._current_conn() or {}
+        dialect = str(conn.get('dialect') or self._dialect or 'oracle').lower()
+        mysql = dialect.endswith('mysql') or dialect == 'mariadb' or (
+            dialect == 'oceanbase' and normalize_oceanbase_mode(conn.get('mode')) == 'mysql'
+        )
+        parts = [part.strip('"` ') for part in ref.rsplit('.', 1)]
+        short = parts[-1]
+        owner = parts[0] if len(parts) == 2 else str(
+            (conn.get('database') if mysql else conn.get('schema')) or ''
+        ).strip()
+        if not mysql:
+            short, owner = short.upper(), owner.upper()
+        matches = []
+        if conn and conn == self._browse_conn():
+            for obj in (self._snapshot or {}).get('objects') or ():
+                if not isinstance(obj, dict):
+                    continue
+                name = str(obj.get('name') or '').strip()
+                schema = str(obj.get('owner') or '').strip()
+                if not mysql:
+                    name, schema = name.upper(), schema.upper()
+                if name == short and (not owner or schema == owner):
+                    matches.append(obj)
+        if len(matches) == 1 and matches[0].get('columns') and owner:
+            self._detail_object = matches[0]
+            self._field_page = 0
+            self.field_filter.clear()
+            self._fill_detail_fields()
+            self._set_compact_legacy_panels_visible(True)
+            self.side_tabs.setCurrentIndex(1)
+            return
+        table_literal = short.replace("'", "''")
+        schema_literal = "'" + owner.replace("'", "''") + "'" if owner else ''
+        if mysql:
             sql = (
-                f"SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_COMMENT\n"
-                f"FROM INFORMATION_SCHEMA.COLUMNS\n"
-                f"WHERE TABLE_NAME = '{short}'"
-                + (f" AND TABLE_SCHEMA = '{owner}'" if owner else '')
-                + "\nORDER BY ORDINAL_POSITION"
+                "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_COMMENT\n"
+                "FROM INFORMATION_SCHEMA.COLUMNS\n"
+                f"WHERE TABLE_NAME = '{table_literal}' AND TABLE_SCHEMA = {schema_literal or 'DATABASE()'}\n"
+                "ORDER BY ORDINAL_POSITION"
             )
         else:
+            schema_literal = schema_literal or "SYS_CONTEXT('USERENV','CURRENT_SCHEMA')"
             sql = (
-                f"SELECT COLUMN_NAME, DATA_TYPE, DATA_LENGTH, NULLABLE\n"
-                f"FROM ALL_TAB_COLUMNS\n"
-                f"WHERE TABLE_NAME = '{short}'"
-                + (f" AND OWNER = '{owner}'" if owner else '')
-                + "\nORDER BY COLUMN_ID"
+                "SELECT COLUMN_NAME, DATA_TYPE, DATA_LENGTH, NULLABLE\n"
+                "FROM ALL_TAB_COLUMNS\n"
+                f"WHERE TABLE_NAME = '{table_literal}' AND OWNER = {schema_literal}\n"
+                "ORDER BY COLUMN_ID"
             )
         self._new_sql_tab(sql, title=f'结构 · {short}')
         host = getattr(self, 'manual_query_host', None)

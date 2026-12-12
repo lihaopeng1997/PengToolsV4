@@ -1941,7 +1941,12 @@ class RequirementPanel(QWidget):
         super().__init__()
         self.language = language
         self._systems = load_systems()
-        self._requirements = load_requirements()
+        self._ledger_unavailable = False
+        try:
+            self._requirements = load_requirements(strict=True)
+        except OSError:
+            self._requirements = []
+            self._ledger_unavailable = True
         self._current = None
         self._active_worker = None
         self._pending_file_refresh = False
@@ -1955,6 +1960,9 @@ class RequirementPanel(QWidget):
         self._search_expand_snapshot = None
         self._sources_stamp = None
         self._setup_ui(); self.set_language(language); self._refresh()
+        if self._ledger_unavailable:
+            self.setEnabled(False)
+            QTimer.singleShot(0, lambda: show_warning(self, '需求台账', '读取失败，已暂停编辑。请检查文件后重新加载。'))
         self._clamp_file_library_action_heights()
         self._sources_stamp = self._current_sources_stamp()
         from ui.requirement_workflow_editor import workflow_events
@@ -3284,7 +3292,16 @@ class RequirementPanel(QWidget):
     def reload_requirements(self):
         """外部（如工作台标记上线）写过台账后，重新加载并刷新树。"""
         current_id = self._current.get('id') if isinstance(self._current, dict) else None
-        self._requirements = load_requirements()
+        try:
+            self._requirements = load_requirements(strict=True)
+        except OSError:
+            self._ledger_unavailable = True
+            self.setEnabled(False)
+            show_warning(self, '需求台账', '重新加载失败，已保留当前内容并暂停编辑。')
+            return
+        if self._ledger_unavailable:
+            self.setEnabled(True)
+            self._ledger_unavailable = False
         if current_id:
             self._current = next((item for item in self._requirements if item.get('id') == current_id), None)
         self._refresh()

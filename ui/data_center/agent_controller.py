@@ -167,6 +167,25 @@ class _RuntimeWorker(QObject):
         return AgentEvent(context.run_id, context.tab_id, sequence, event_type, payload)
 
 
+def finish_cancelled_workers(workers) -> bool:
+    """Keep ownership of cancelled NoSQL workers until their threads have exited."""
+    still_running = False
+    for worker in list(workers):
+        try:
+            worker.cancel()
+        except Exception:
+            pass
+        try:
+            if worker.isRunning():
+                still_running = True
+            else:
+                workers.discard(worker)
+                worker.deleteLater()
+        except RuntimeError:
+            workers.discard(worker)
+    return not still_running
+
+
 class DataCenterAgentController(QObject):
     """Run one injected Agent runtime at a time outside the Qt UI thread."""
 
