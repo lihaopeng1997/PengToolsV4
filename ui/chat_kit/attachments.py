@@ -709,6 +709,7 @@ def save_pasted_image(
     target_dir: str,
     *,
     max_bytes: int = 3 * 1024 * 1024,
+    cancel_cb=None,
 ) -> dict:
     """将剪贴板 QImage 保存为应用私有目录中的本地图片文件（不写入用户代码工作区）。
 
@@ -723,6 +724,8 @@ def save_pasted_image(
     mime = 'image/png'
     compressed = False
 
+    if cancel_cb and cancel_cb():
+        return {'ok': False, 'cancelled': True}
     if not raw or len(raw) > limit:
         base_rgb = _flatten_alpha_for_jpeg(image)
         best = b''
@@ -741,6 +744,8 @@ def save_pasted_image(
                 candidates.append((scaled, 82))
                 candidates.append((scaled, 72))
         for img_cand, quality in candidates:
+            if cancel_cb and cancel_cb():
+                return {'ok': False, 'cancelled': True}
             encoded = _encode_qimage_bytes(img_cand, 'JPEG', quality)
             if encoded and len(encoded) <= limit:
                 best = encoded
@@ -752,6 +757,8 @@ def save_pasted_image(
         mime = 'image/jpeg'
         compressed = True
 
+    if cancel_cb and cancel_cb():
+        return {'ok': False, 'cancelled': True}
     os.makedirs(target_dir, exist_ok=True)
     stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
     filename = f'screenshot_{stamp}_{uuid.uuid4().hex[:6]}{ext}'
@@ -779,7 +786,9 @@ def save_pasted_image(
     }
 
 
-def _compress_qimage_for_budget(raw: bytes, target_bytes: int, *, max_edge: int = 1600) -> tuple[bytes, str] | None:
+def _compress_qimage_for_budget(
+    raw: bytes, target_bytes: int, *, max_edge: int = 1600, cancel_cb=None,
+) -> tuple[bytes, str] | None:
     """使用 PyQt6 QImage 将大图等比缩放并转高质 JPEG，使其稳妥落在网关单次请求体积预算内。"""
     img = QImage()
     if not img.loadFromData(raw) or img.isNull():
@@ -800,6 +809,8 @@ def _compress_qimage_for_budget(raw: bytes, target_bytes: int, *, max_edge: int 
     ]
     smallest: bytes = b''
     for edge, quality in ladder:
+        if cancel_cb and cancel_cb():
+            return None
         cand = base_rgb
         if max(cand.width(), cand.height()) > edge:
             cand = base_rgb.scaled(
@@ -858,6 +869,7 @@ def prepare_vision_data_uris(
     max_total_raw_bytes: int = 540 * 1024,
     payload_text_bytes: int = 0,
     max_edge: int = 1600,
+    cancel_cb=None,
 ) -> list[dict]:
     """为即将发往多模态模型的图片列表构造 Nginx-safe Base64 Data URL。
 
@@ -879,6 +891,8 @@ def prepare_vision_data_uris(
 
     loaded: list[tuple[int, bytes, str]] = []
     for idx, item in enumerate(items):
+        if cancel_cb and cancel_cb():
+            return []
         raw, mime = _extract_raw_image_bytes(item)
         # Sending only a subset would break the mapping between image labels and bytes.
         if not raw or len(raw) > MAX_VISION_ATTACHMENT_BYTES or not has_valid_image_signature(raw[:16]):
@@ -905,12 +919,14 @@ def prepare_vision_data_uris(
         remaining = budget
         rem_count = len(ordered)
         for idx, raw, mime in ordered:
+            if cancel_cb and cancel_cb():
+                return []
             target = remaining // rem_count
             wire_raw = raw
             wire_mime = mime
             compressed = False
             if len(raw) > target:
-                comp = _compress_qimage_for_budget(raw, target, max_edge=max_edge)
+                comp = _compress_qimage_for_budget(raw, target, max_edge=max_edge, cancel_cb=cancel_cb)
                 if comp is None or len(comp[0]) > target:
                     return []
                 wire_raw, wire_mime = comp

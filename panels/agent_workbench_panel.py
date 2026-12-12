@@ -592,6 +592,105 @@ class _AgentPingWorker(QThread):
         self.completed.emit(ping_model(self.cfg))
 
 
+class _PasteWorker(QThread):
+    """Store clipboard images without accessing the clipboard or widgets from this thread."""
+
+    def __init__(self, images):
+        super().__init__()
+        self.images = images
+        self.saved = []
+
+    def run(self):
+        import config
+        from ui.chat_kit.attachments import save_pasted_image
+
+        paste_dir = os.path.join(config.AGENT_DIR, 'pasted_images')
+        for image in self.images:
+            if self.isInterruptionRequested():
+                return
+            try:
+                self.saved.append(save_pasted_image(
+                    image, paste_dir, max_bytes=MAX_VISION_ATTACHMENT_BYTES,
+                    cancel_cb=self.isInterruptionRequested,
+                ))
+            except Exception as exc:
+                self.saved.append({'ok': False, 'error': type(exc).__name__})
+
+
+class _VisionWorker(QThread):
+    """Encode a whole turn off the UI thread, before creating a run or persisting messages."""
+
+    def __init__(self, paths: list[str], text_bytes: int):
+        super().__init__()
+        self.paths = paths
+        self.text_bytes = text_bytes
+        self.urls = []
+
+    def run(self):
+        from ui.chat_kit.attachments import prepare_vision_data_uris
+        try:
+            prepared = prepare_vision_data_uris(
+                self.paths, max_total_raw_bytes=MAX_VISION_WIRE_RAW_BYTES,
+                payload_text_bytes=self.text_bytes, cancel_cb=self.isInterruptionRequested,
+            )
+            if not self.isInterruptionRequested() and len(prepared) == len(self.paths):
+                self.urls = [item['data_uri'] for item in prepared]
+        except Exception as exc:
+            from tools.agent_diag import log_agent_event
+            log_agent_event('wb_image_prepare_failed', error_type=type(exc).__name__)
+
+
+class _CheckpointWorker(QThread):
+    """Read history sequentially. Only the panel owns the target widgets."""
+
+    loaded = pyqtSignal(int, str, object, object, object)
+    interrupted_run = pyqtSignal(int, str, object, object)
+
+    def __init__(self, generation, ws_dir, runs, scan_interrupted, cache):
+        super().__init__()
+        self.generation = generation
+        self.ws_dir = ws_dir
+        self.runs = runs
+        self.scan_interrupted = scan_interrupted
+        self.cache = cache
+
+    def run(self):
+        from tools.agent_diag import log_agent_event
+        from tools.workbench.checkpoint import ShadowCheckpointManager
+        from tools.workbench.workspace_changes import load_run_diff_stats
+
+        pending = []
+        if self.scan_interrupted and not self.isInterruptionRequested():
+            try:
+                pending = [
+                    info['run_id'] for info in ShadowCheckpointManager.list_workspace_runs(self.ws_dir)
+                    if info['run_id'] not in self.runs and info.get('has_pending') and info.get('backup_intact')
+                ]
+            except Exception as exc:
+                log_agent_event('wb_checkpoint_list_failed', error_type=type(exc).__name__)
+        for rid in [*pending, *reversed(self.runs)]:
+            if self.isInterruptionRequested():
+                return
+            try:
+                cp = ShadowCheckpointManager.open_existing(rid, self.ws_dir)
+                if not cp or cp.run_id != rid or not cp.has_valid_backup(expected_workspace_dir=self.ws_dir):
+                    continue
+                # Accessors acquire the checkpoint directory lock. Keep them off the GUI thread too.
+                files = cp.touched_files
+                if not files or self.isInterruptionRequested():
+                    continue
+                if rid not in self.runs:
+                    if cp.pending_files:
+                        self.interrupted_run.emit(self.generation, rid, cp, files)
+                    continue
+                stats = load_run_diff_stats(
+                    self.ws_dir, rid, cache=self.cache, cancel_cb=self.isInterruptionRequested,
+                ) if self.runs[rid] else {}
+                self.loaded.emit(self.generation, rid, cp, files, stats)
+            except Exception as exc:
+                log_agent_event('wb_checkpoint_read_failed', error_type=type(exc).__name__)
+
+
 class _WorkspaceChangesWorker(QThread):
     """Scan workspace Agent checkpoints + Git/SVN file diffs off the GUI thread."""
 
@@ -646,6 +745,8 @@ class AgentWorkbenchPanel(QWidget):
         self._send_hint_resize_pending = False
         self._file_attachments: list[str] = []
         self._image_attachments: list[str] = []
+        self._vision_worker: _VisionWorker | _PasteWorker | None = None
+        self._pending_vision = None
         self._transient_holder = None
         self._transient_indicator = None
         self._live_perf_stats = None
@@ -653,6 +754,12 @@ class AgentWorkbenchPanel(QWidget):
         self._context_budget_state = None
         self._conflict_count = 0
         self._conflict_viewer = None
+        self._history_gen = 0
+        self._history_worker: _CheckpointWorker | None = None
+        self._history_targets = {}
+        self._history_pending = {}
+        self._scan_interrupted = False
+        self._line_count_cache = {}
         self._changes_scan_gen = 0
         self._changes_limit = 80
         self._changes_worker = None
@@ -1486,7 +1593,7 @@ class AgentWorkbenchPanel(QWidget):
             return False
 
     def _on_exec_mode_changed(self, index: int):
-        if self._closing or self._agent_worker is not None:
+        if self._closing or self._agent_worker is not None or self._vision_worker is not None:
             self.exec_mode_combo.blockSignals(True)
             self.exec_mode_combo.setCurrentIndex(int(self._plan_confirm))
             self.exec_mode_combo.blockSignals(False)
@@ -1528,7 +1635,7 @@ class AgentWorkbenchPanel(QWidget):
         pill.style().polish(pill)
 
     def _cycle_exec_mode(self):
-        if self._closing or self._agent_worker is not None:
+        if self._closing or self._agent_worker is not None or self._vision_worker is not None:
             return
         next_idx = 0 if self._plan_confirm else 1
         self.exec_mode_combo.setCurrentIndex(next_idx)
@@ -2667,6 +2774,13 @@ class AgentWorkbenchPanel(QWidget):
         previous_scroll = self.scroll.verticalScrollBar().value()
         follow_tail = key != previous_key or self._is_thread_at_bottom()
         self._rendered_conversation_key = key
+        self._history_gen += 1
+        self._history_targets.clear()
+        self._history_pending.clear()
+        self._scan_interrupted = False
+        self._run_checkpoints.clear()
+        if self._history_worker is not None:
+            self._history_worker.requestInterruption()
         self._rendering_conversation = True
         self._clear_stream_preview()
         self._clear_transient_status()
@@ -2769,7 +2883,6 @@ class AgentWorkbenchPanel(QWidget):
             pending.clear()
             pending_skill_title = ''
 
-        attached_run_ids: set[str] = set()
         for msg in conv.get('messages') or []:
             role = str(msg.get('role') or '')
             content = str(msg.get('content') or '')
@@ -2825,24 +2938,10 @@ class AgentWorkbenchPanel(QWidget):
                         bubble.set_perf_stats(msg.get('perf_stats'), zh=(self.language == 'zh'), live=False)
                 cp_run_id = str(msg.get('checkpoint_run_id') or '').strip()
                 if turn_artifacts:
-                    if cp_run_id and ws_dir:
-                        try:
-                            from tools.workbench.workspace_changes import load_run_diff_stats
-                            r_stats = load_run_diff_stats(ws_dir, cp_run_id)
-                            for art in turn_artifacts:
-                                st_c, a_n, d_n = r_stats.get(os.path.normcase(str(art.get('path') or '')), ('', 0, 0))
-                                if st_c:
-                                    art['status'] = st_c
-                                if a_n or d_n:
-                                    art['added'] = a_n
-                                    art['removed'] = d_n
-                        except Exception:
-                            pass
-                    bubble.set_artifacts(list(turn_artifacts), zh=(self.language == 'zh'))
-                    turn_artifacts.clear()
+                    bubble.set_artifacts(turn_artifacts, zh=(self.language == 'zh'))
                 if cp_run_id and ws_dir:
-                    attached_run_ids.add(cp_run_id)
-                    self._bind_bubble_checkpoint(bubble, cp_run_id, ws_dir)
+                    self._history_pending[cp_run_id] = (bubble, turn_artifacts, True)
+                turn_artifacts = []
         flush_steps(live=live_skill)
         if turn_artifacts:
             art_bubble = self._append_message(
@@ -2852,7 +2951,8 @@ class AgentWorkbenchPanel(QWidget):
             art_bubble.set_artifacts(list(turn_artifacts), zh=(self.language == 'zh'))
             turn_artifacts.clear()
         if ws_dir and os.path.isdir(ws_dir):
-            self._surface_unattached_interrupted_runs(ws_dir, attached_run_ids)
+            self._scan_interrupted = True
+            self._start_checkpoint_scan(ws_dir)
         self._rendering_conversation = False
         if self._context_budget_state is None:
             self._refresh_context_meter_preview()
@@ -3172,7 +3272,7 @@ class AgentWorkbenchPanel(QWidget):
         return added
 
     def _on_images_pasted(self, images: list):
-        if self._closing or self._agent_worker is not None:
+        if self._closing or self._agent_worker is not None or self._vision_worker is not None:
             return
         zh = self.language == 'zh'
         if len(self._image_attachments) >= MAX_VISION_ATTACHMENTS_PER_TURN:
@@ -3183,25 +3283,29 @@ class AgentWorkbenchPanel(QWidget):
                 if zh else f'Up to {MAX_VISION_ATTACHMENTS_PER_TURN} images per turn.',
             )
             return
-        import config
-        from ui.chat_kit.attachments import save_pasted_image
-        paste_dir = os.path.join(config.AGENT_DIR, 'pasted_images')
-        for img in images:
-            if len(self._image_attachments) >= MAX_VISION_ATTACHMENTS_PER_TURN:
-                break
-            saved = save_pasted_image(img, paste_dir, max_bytes=MAX_VISION_ATTACHMENT_BYTES)
+        remaining = MAX_VISION_ATTACHMENTS_PER_TURN - len(self._image_attachments)
+        if images:
+            scope = (getattr(self, '_rendered_workspace_scope', None), getattr(self, '_rendered_conversation_key', None))
+            self._start_vision_worker(_PasteWorker(images[:remaining]), scope)
+
+    def _finish_paste(self, saved_images: list, scope):
+        zh = self.language == 'zh'
+        for saved in saved_images:
+            current = (getattr(self, '_rendered_workspace_scope', None), getattr(self, '_rendered_conversation_key', None))
+            accept = not self._closing and scope == current
             if not saved.get('ok'):
-                show_warning(self, '粘贴截图失败' if zh else 'Paste screenshot failed', str(saved.get('error') or ''))
+                if accept:
+                    show_warning(self, '粘贴截图失败' if zh else 'Paste screenshot failed', str(saved.get('error') or ''))
                 continue
             saved_path = str(saved.get('path') or '')
-            if saved_path and not self._add_image_paths([saved_path]):
+            if saved_path and (not accept or not self._add_image_paths([saved_path])):
                 try:
                     os.remove(saved_path)
                 except OSError:
                     pass
 
     def _on_files_dropped(self, paths: list):
-        if self._closing or self._agent_worker is not None:
+        if self._closing or self._agent_worker is not None or self._vision_worker is not None:
             return
         img_paths = [p for p in paths if os.path.splitext(p)[1].lower() in IMAGE_EXTENSIONS]
         other_paths = [p for p in paths if os.path.splitext(p)[1].lower() not in IMAGE_EXTENSIONS]
@@ -3240,6 +3344,8 @@ class AgentWorkbenchPanel(QWidget):
         self._refresh_attachment_bar()
 
     def _clear_attachments(self):
+        if self._vision_worker is not None:
+            self._stop()
         self._file_attachments.clear()
         self._image_attachments.clear()
         self._refresh_attachment_bar()
@@ -3328,11 +3434,13 @@ class AgentWorkbenchPanel(QWidget):
 
     def _sync_running_state(self):
         zh = self.language == 'zh'
-        is_running = self._agent_worker is not None
+        preparing = self._vision_worker is not None
+        is_running = self._agent_worker is not None or preparing
         if is_running:
             self.send_btn.setText('停止' if zh else 'Stop')
             apply_button(self.send_btn, 'secondary', compact=True)
-            self.send_btn.setEnabled(not self._closing and not (self._active_task or {}).get('stop_requested'))
+            stopping = self._pending_vision is None if preparing else (self._active_task or {}).get('stop_requested')
+            self.send_btn.setEnabled(not self._closing and not stopping)
         else:
             self.send_btn.setText('发送' if zh else 'Send')
             apply_button(self.send_btn, 'primary', compact=True)
@@ -3344,11 +3452,13 @@ class AgentWorkbenchPanel(QWidget):
             self.model_pill.setEnabled(not is_running and not self._closing)
         self.exec_mode_combo.setEnabled(not is_running and not self._closing)
         self.exec_mode_pill.setEnabled(not is_running and not self._closing)
-        self.input.setEnabled(not self._closing)
+        self.input.setEnabled(not self._closing and not preparing)
+        self.attachment_strip.setEnabled(not preparing)
+        self.skill_chip.setEnabled(not preparing)
         self.add_attachment_btn.setEnabled(not is_running and not self._closing)
 
     def _on_action_clicked(self):
-        if self._agent_worker is not None:
+        if self._agent_worker is not None or self._vision_worker is not None:
             self._stop()
         else:
             self._send()
@@ -3380,9 +3490,43 @@ class AgentWorkbenchPanel(QWidget):
         from ui.skill_manager_dialog import SkillManagerDialog
         SkillManagerDialog(self, language=self.language).exec()
 
-    def _send(self):
-        """工作台发送：启动 ReAct 循环。"""
-        if self._closing or self._agent_worker is not None:
+    def _start_vision_worker(self, worker, snapshot):
+        self._vision_worker = worker
+        self._pending_vision = snapshot
+        worker.finished.connect(self._on_vision_finished, Qt.ConnectionType.QueuedConnection)
+        self._sync_running_state()
+        self._set_transient_status('正在处理图片…' if self.language == 'zh' else 'Preparing images…')
+        worker.start()
+
+    def _on_vision_finished(self):
+        worker = self.sender()
+        if self._vision_worker is not worker:
+            return
+        snapshot = self._pending_vision
+        self._vision_worker = self._pending_vision = None
+        self._clear_transient_status()
+        self._sync_running_state()
+        if isinstance(worker, _PasteWorker):
+            saved_images = worker.saved
+            worker.deleteLater()
+            self._finish_paste(saved_images, snapshot)
+            self._finish_shutdown_if_idle()
+            return
+        urls = worker.urls
+        worker.deleteLater()
+        if self._closing or snapshot is None:
+            self._finish_shutdown_if_idle()
+            return
+        if not urls:
+            show_warning(self, self._title(), '图片不可用或请求过大，请检查附件或缩短内容后重试。'
+                         if self.language == 'zh' else 'Images unavailable or over budget. Check attachments or shorten the message.')
+            return
+        # Revalidate the same submission before acquiring the gate or touching history.
+        self._send(prepared=(snapshot, urls))
+
+    def _send(self, *, prepared=None):
+        """工作台发送：先校验并准备附件，再启动 ReAct 循环。"""
+        if self._closing or self._agent_worker is not None or self._vision_worker is not None:
             return
         workspace_id = (self._workspace_session or {}).get('id')
         if any(item['session_id'] == workspace_id for item, _ in self._pending_saves.values()):
@@ -3395,6 +3539,10 @@ class AgentWorkbenchPanel(QWidget):
         model_cfg = dict(self._current_model() or {})
         if not model_cfg.get('enabled') or not model_cfg.get('base_url'):
             self.refresh_llm_health_banner()
+            return
+        if model_cfg.get('provider') == 'deepseek' and not str(model_cfg.get('token') or '').strip():
+            show_warning(self, self._title(), '请先在模型设置中填写并保存 DeepSeek API Key。草稿和附件已保留。'
+                         if self.language == 'zh' else 'Save a DeepSeek API key in model settings first. Your draft and attachments are unchanged.')
             return
         if self._image_attachments and not model_cfg.get('supports_vision'):
             show_warning(self, self._title(), '请切换到支持视觉的模型，或移除图片后再发送。'
@@ -3434,7 +3582,8 @@ class AgentWorkbenchPanel(QWidget):
             if not ok_img:
                 continue
             try:
-                img_size = os.path.getsize(resolved_img)
+                image_stat = os.stat(resolved_img)
+                img_size = image_stat.st_size
             except OSError:
                 continue
             if img_size <= 0 or img_size > MAX_VISION_ATTACHMENT_BYTES:
@@ -3454,6 +3603,7 @@ class AgentWorkbenchPanel(QWidget):
                 'rel': rel_label,
                 'inside_ws': inside_ws,
                 'size': img_size,
+                'stamp': (image_stat.st_mtime_ns, image_stat.st_ino),
             })
         if len(valid_attachments) != len(attachments) or len(valid_images) != len(image_attachments):
             show_warning(self, self._title(), '部分附件已失效或超过限制，请移除或重新选择后再发送。'
@@ -3518,18 +3668,22 @@ class AgentWorkbenchPanel(QWidget):
         from tools.workbench import ShadowCheckpointManager
 
         prepared_image_urls = []
-        if valid_image_records:
-            from ui.chat_kit.attachments import prepare_vision_data_uris
-            prepared = prepare_vision_data_uris(
-                [rec['path'] for rec in valid_image_records],
-                max_total_raw_bytes=MAX_VISION_WIRE_RAW_BYTES,
-                payload_text_bytes=len(text.encode('utf-8')),
+        if valid_image_records or prepared is not None:
+            snapshot = (
+                ws['id'], conv['id'], os.path.realpath(ws_dir), ws.get('workspace_revision'),
+                conv.get('conversation_revision'), self._plan_confirm, model_cfg, text,
+                getattr(skill_snapshot, 'id', None), getattr(skill_snapshot, 'version_hash', None),
+                valid_attachments, valid_image_records,
             )
-            if len(prepared) != len(valid_image_records):
-                show_warning(self, self._title(), '图片不可用或请求过大，请检查附件或缩短内容后重试。'
-                             if self.language == 'zh' else 'Images unavailable or over budget. Check attachments or shorten the message.')
+            if prepared is None:
+                worker = _VisionWorker([rec['path'] for rec in valid_image_records], len(text.encode('utf-8')))
+                self._start_vision_worker(worker, snapshot)
                 return
-            prepared_image_urls = [item['data_uri'] for item in prepared]
+            previous, prepared_image_urls = prepared
+            if previous != snapshot or len(prepared_image_urls) != len(valid_image_records):
+                show_warning(self, self._title(), '发送内容或配置已变化，请确认后重新发送。'
+                             if self.language == 'zh' else 'The message or settings changed. Review and resend.')
+                return
 
         task_id = uuid.uuid4().hex
         if not GLOBAL_WORKSPACE_GATE.try_acquire(ws_dir, task_id):
@@ -3838,6 +3992,12 @@ class AgentWorkbenchPanel(QWidget):
             self._sync_thread_empty()
 
     def _stop(self):
+        if self._vision_worker is not None:
+            self._pending_vision = None
+            self._vision_worker.requestInterruption()
+            self._clear_transient_status()
+            self._sync_running_state()
+            return
         task = self._active_task
         from tools.agent_diag import log_agent_event
         log_agent_event('wb_stop_requested', task=str((task or {}).get('id') or ''))
@@ -4071,14 +4231,7 @@ class AgentWorkbenchPanel(QWidget):
             except RuntimeError:
                 bubble = self._append_message('assistant', body)
 
-        # Attach workspace file artifact links produced during this turn (enriched with +/- line stats)
-        run_diff_stats: dict[str, tuple[str, int, int]] = {}
-        if run_id and ws_dir:
-            try:
-                from tools.workbench.workspace_changes import load_run_diff_stats
-                run_diff_stats = load_run_diff_stats(ws_dir, run_id)
-            except Exception:
-                run_diff_stats = {}
+        # Show file links immediately, then enrich them with line counts off-thread.
         artifacts: list[dict] = []
         seen_paths: set[str] = set()
         for call in new_tool_calls or ():
@@ -4100,17 +4253,17 @@ class AgentWorkbenchPanel(QWidget):
                 else ('已修改' if tool_name in {'edit_file', 'multi_edit'} else '已写入')
             ) if zh else ('Created' if tool_name == 'create_ppt' else 'Updated')
             exists = bool(ws_dir and self._resolve_safe_workspace_artifact(rel, ws_dir))
-            st_code, add_n, del_n = run_diff_stats.get(key, ('', 0, 0))
             artifacts.append({
                 'path': rel,
                 'action': action,
                 'exists': exists,
-                'status': st_code or ('A' if tool_name in {'create_ppt', 'write_file'} and not del_n else 'M'),
-                'added': add_n,
-                'removed': del_n,
+                'status': 'A' if tool_name == 'create_ppt' else 'M',
             })
         if artifacts:
             bubble.set_artifacts(artifacts, zh=zh)
+            if run_id and ws_dir:
+                self._history_pending[run_id] = (bubble, artifacts, False)
+                self._start_checkpoint_scan(ws_dir)
             self._refresh_workspace_changes(
                 force=True,
                 select_rel=artifacts[0]['path'],
@@ -4125,52 +4278,67 @@ class AgentWorkbenchPanel(QWidget):
             bubble.set_perf_stats(perf_stats, zh=zh, live=False)
         return bubble
 
-    def _bind_bubble_checkpoint(self, bubble, run_id: str, ws_dir: str) -> None:
-        from tools.workbench.checkpoint import ShadowCheckpointManager
-
-        rid = str(run_id or '').strip()
-        if not rid or not ws_dir:
+    def _start_checkpoint_scan(self, ws_dir: str) -> None:
+        # Collapse rapid switches into one pending batch. Only one thread uses the count cache.
+        if self._closing or self._history_worker is not None or not ws_dir:
             return
-        ws_real = os.path.normcase(os.path.realpath(os.path.abspath(ws_dir)))
-        entry = self._run_checkpoints.get(rid)
-        cp = None
-        if entry is not None:
-            cached_ws = os.path.normcase(os.path.realpath(os.path.abspath(str(entry[0] or '')))) if entry[0] else ''
-            if cached_ws == ws_real:
-                cp = entry[1]
-        if cp is None:
-            cp = ShadowCheckpointManager.open_existing(rid, ws_dir)
-        if cp is None or not cp.has_valid_backup(expected_workspace_dir=ws_dir) or not cp.touched_files:
+        if not self._history_pending and not self._scan_interrupted:
             return
-        self._run_checkpoints[rid] = (ws_dir, cp)
-        bubble.set_rollback_run(rid, zh=(self.language == 'zh'), file_count=len(cp.touched_files))
-        bubble.rollback_requested.connect(self._rollback_run_changes)
+        self._history_targets, self._history_pending = self._history_pending, {}
+        runs = {rid: bool(artifacts) for rid, (_, artifacts, _) in self._history_targets.items()}
+        worker = _CheckpointWorker(self._history_gen, ws_dir, runs, self._scan_interrupted, self._line_count_cache)
+        self._history_worker = worker
+        self._scan_interrupted = False
+        worker.loaded.connect(self._on_checkpoint_loaded)
+        worker.interrupted_run.connect(self._on_interrupted_run)
+        worker.finished.connect(self._on_checkpoint_finished, Qt.ConnectionType.QueuedConnection)
+        worker.start()
 
-    def _surface_unattached_interrupted_runs(self, ws_dir: str, attached_run_ids: set[str]) -> None:
-        from tools.workbench.checkpoint import ShadowCheckpointManager
+    def _on_checkpoint_finished(self):
+        worker = self.sender()
+        if self._history_worker is worker:
+            self._history_worker = None
+            self._history_targets.clear()
+            self._start_checkpoint_scan(str((self._workspace_session or {}).get('workspace_dir') or ''))
+        worker.deleteLater()
+        self._finish_shutdown_if_idle()
 
+    def _on_checkpoint_loaded(self, gen: int, rid: str, cp, files: tuple, stats: dict) -> None:
+        if self._closing or gen != self._history_gen or rid not in self._history_targets:
+            return
+        bubble, artifacts, bind_rollback = self._history_targets.pop(rid)
         zh = self.language == 'zh'
-        active_id = str((self._active_task or {}).get('id') or '')
-        for info in ShadowCheckpointManager.list_workspace_runs(ws_dir):
-            rid = str(info.get('run_id') or '')
-            if not rid or rid == active_id or rid in attached_run_ids:
-                continue
-            if not info.get('has_pending') or not info.get('backup_intact'):
-                continue
-            cp = ShadowCheckpointManager.open_existing(rid, ws_dir)
-            if cp is None or not cp.touched_files:
-                continue
-            self._run_checkpoints[rid] = (ws_dir, cp)
-            files_preview = ', '.join(cp.touched_files[:6])
-            more = '…' if len(cp.touched_files) > 6 else ''
-            msg_text = (
-                f'检测到上次进程中断前的未完成文件变更（轮次 `{rid[:12]}`，涉及：{files_preview}{more}），可安全撤销恢复原件。'
-                if zh else
-                f'Detected interrupted file changes from a previous run (`{rid[:12]}`, files: {files_preview}{more}). You can safely roll them back.'
-            )
-            bubble = self._append_message('assistant', msg_text)
-            bubble.set_rollback_run(rid, zh=zh, file_count=len(cp.touched_files))
+        follow_tail = self._is_thread_at_bottom()
+        if stats:
+            for item in artifacts:
+                counts = stats.get(os.path.normcase(item['path']))
+                if counts:
+                    item['status'], item['added'], item['removed'] = counts
+            bubble.set_artifacts(artifacts, zh=zh)
+        if bind_rollback:
+            self._run_checkpoints[rid] = (cp.workspace_dir, cp)
+            bubble.set_rollback_run(rid, zh=zh, file_count=len(files))
             bubble.rollback_requested.connect(self._rollback_run_changes)
+        if follow_tail:
+            self._scroll_to_bottom()
+
+    def _on_interrupted_run(self, gen: int, rid: str, cp, files: tuple) -> None:
+        if self._closing or gen != self._history_gen or rid in self._run_checkpoints:
+            return
+        if rid == (self._active_task or {}).get('id') or rid in self._history_pending:
+            return
+        zh = self.language == 'zh'
+        self._run_checkpoints[rid] = (cp.workspace_dir, cp)
+        files_preview = ', '.join(files[:6])
+        more = '…' if len(files) > 6 else ''
+        msg_text = (
+            f'检测到上次进程中断前的未完成文件变更（轮次 `{rid[:12]}`，涉及：{files_preview}{more}），可安全撤销恢复原件。'
+            if zh else
+            f'Detected interrupted file changes from a previous run (`{rid[:12]}`, files: {files_preview}{more}). You can safely roll them back.'
+        )
+        bubble = self._append_message('assistant', msg_text)
+        bubble.set_rollback_run(rid, zh=zh, file_count=len(files))
+        bubble.rollback_requested.connect(self._rollback_run_changes)
 
     def _rollback_run_changes(self, run_id: str) -> None:
         from tools.workbench.checkpoint import ShadowCheckpointManager
@@ -4326,6 +4494,8 @@ class AgentWorkbenchPanel(QWidget):
                 except RuntimeError:
                     pass
             self._run_checkpoints.pop(str(run_id or ''), None)
+            self._history_targets.pop(run_id, None)
+            self._history_pending.pop(run_id, None)
         current = str((self._workspace_session or {}).get('workspace_dir') or '')
         if self._closing or not current or os.path.normcase(os.path.realpath(current)) != os.path.normcase(os.path.realpath(ws_dir)):
             return
@@ -4431,6 +4601,7 @@ class AgentWorkbenchPanel(QWidget):
 
     def agent_is_running(self) -> bool:
         return bool(self._agent_worker is not None or self._stale_workers or self._rollback_workers
+                    or self._vision_worker is not None or self._history_worker is not None
                     or self._changes_worker is not None or self._stale_changes_workers
                     or self._ping_worker is not None or self._stale_ping_workers)
 
@@ -4459,7 +4630,8 @@ class AgentWorkbenchPanel(QWidget):
             if task and task.get('cancellation') is not None:
                 task['invalidated'] = True
                 task['cancellation'].cancel('application shutdown')
-            for worker in [self._changes_worker, *self._stale_changes_workers]:
+            self._pending_vision = None
+            for worker in [self._vision_worker, self._history_worker, self._changes_worker, *self._stale_changes_workers]:
                 if worker is not None:
                     worker.requestInterruption()
             for worker in [self._agent_worker, *self._stale_workers]:

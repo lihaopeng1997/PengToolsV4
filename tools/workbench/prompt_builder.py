@@ -9,6 +9,7 @@ import re
 
 from tools.agent_core.text_protocol import (
     EVIDENCE_CONTINUATION_INSTRUCTION,
+    MAX_TEXT_TOOL_CALLS,
     TEXT_PROTOCOL_INSTRUCTION,
     TOOL_NAME_ALIASES,
     UnifiedTextProtocolAdapter,
@@ -381,7 +382,6 @@ _MARKED_TOOL_CALL_RE = re.compile(
     r'(?:调用工具|工具调用|tool[ _]?call)\s*[:：]?\s*([A-Za-z_][A-Za-z0-9_]*)\s*[:：]?\s*',
     re.I,
 )
-_MAX_MARKED_TOOL_CALLS = 8
 
 
 def _accept_known_tool(normalized) -> dict | None:
@@ -428,7 +428,7 @@ def _recover_marked_tool_calls(raw: str) -> list[dict]:
         # Reject any trailing explanatory prose after the marked call(s).
         if not payloads or text[cursor:].strip():
             return []
-    if not payloads or len(payloads) > _MAX_MARKED_TOOL_CALLS:
+    if not payloads or len(payloads) > MAX_TEXT_TOOL_CALLS:
         return []
     calls = []
     for item in payloads:
@@ -440,7 +440,7 @@ def _recover_marked_tool_calls(raw: str) -> list[dict]:
 
 
 def recover_text_tool_calls(text: str) -> list[dict]:
-    """整段文本是工具调用 JSON，或正文带明确调用标记时返回 [{tool, args}]，否则返回 []。"""
+    """仅恢复独立的工具调用消息，带说明文字的示例不执行。"""
     from tools.llm_transport import strip_think_blocks
 
     visible, _reasoning, _unclosed = strip_think_blocks(str(text or ''))
@@ -454,7 +454,7 @@ def recover_text_tool_calls(text: str) -> list[dict]:
     except (TypeError, ValueError):
         return []
     payloads = _flatten_tool_payloads(data)
-    if not payloads:
+    if not payloads or len(payloads) > MAX_TEXT_TOOL_CALLS:
         return []
     calls = []
     for item in payloads:

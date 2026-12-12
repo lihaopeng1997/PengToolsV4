@@ -18,6 +18,7 @@ from .contracts import stable_json
 from .streaming import DEFAULT_MAX_TOOL_ARGUMENT_BYTES, ToolArgumentsError
 
 
+MAX_TEXT_TOOL_CALLS = 8
 _TOOL_CALL_BLOCK = re.compile(r"<(?P<wrapper>tool_call|function_call)>\s*(?P<payload>.*?)\s*</(?P=wrapper)>", re.I | re.S)
 _FUNCTION_BLOCK = re.compile(
     r"<(?P<tag>function|invoke)(?:=|\s+name=)\s*(?P<quote>[\"']?)(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?P=quote)\s*>"
@@ -508,6 +509,10 @@ def prepare_text_tool_calls(
         return None, None
     if not parsed:
         return None, "parse_failed"
+    # The runner also parses text returned unchanged by an adapter. Enforce
+    # the same whole-batch limit here so neither path dispatches a partial batch.
+    if len(parsed) > MAX_TEXT_TOOL_CALLS:
+        return None, "tool_rejected"
     prepared: list[dict[str, Any]] = []
     for item in parsed:
         name = resolve_tool_alias(str(item.get("name") or ""), allowed)
@@ -771,7 +776,7 @@ class UnifiedTextProtocolAdapter:
                     for item in extra
                 ]
 
-        if failure or (prepared is not None and len(prepared) > 8):
+        if failure or (prepared is not None and len(prepared) > MAX_TEXT_TOOL_CALLS):
             return turn
         if not prepared:
             if raw_text and on_delta is not None and getattr(turn, "response_complete", None) is not False:

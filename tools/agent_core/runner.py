@@ -22,7 +22,7 @@ from typing import Any, Callable
 from tools.agent_diag import log_agent_event
 from tools.app_logging import get_logger, log_failure
 from .budget import Budget, BudgetExceeded, BudgetLimits
-from .context import ContextPlanner
+from .context import ContextPlan, ContextPlanner
 from .contracts import (
     AgentEvent,
     AgentEventEmitter,
@@ -228,6 +228,71 @@ def _safe_error(prefix: str, error: BaseException | None = None) -> str:
     if error is None:
         return prefix
     return f"{prefix}:{type(error).__name__}"
+
+
+def _context_budget_payload(plan: ContextPlan, estimator: Any, *, actual: int | None = None) -> dict[str, Any]:
+    """Use the same budget fields for the estimate and the later usage correction."""
+    payload = {
+        "context_status": plan.status,
+        "estimate_kind": plan.estimate.kind,
+        "input_estimate": plan.estimate.tokens if actual is None else actual,
+        "context_window_known": plan.window_known,
+        "output_reserve": plan.output_reserve_tokens,
+        "messages_kept": plan.messages_kept,
+        "messages_dropped": plan.messages_dropped,
+        "reason": plan.reason,
+    }
+    if plan.context_window_tokens is not None or plan.instructions_tokens > 0 or plan.conversation_tokens > 0:
+        instructions = int(plan.instructions_tokens or 0)
+        conversation = int(plan.conversation_tokens or 0)
+        if actual is not None:
+            proportion = instructions / max(1, instructions + conversation)
+            instructions = min(actual, max(0, round(actual * proportion)))
+            conversation = actual - instructions
+            payload["actual_prompt_tokens"] = actual
+        payload.update({
+            "instructions_tokens": instructions,
+            "conversation_tokens": conversation,
+            "context_window_tokens": int(plan.context_window_tokens or 0),
+            "calibrated": actual is not None or getattr(estimator, "observations", 0) > 0,
+        })
+    return payload
+
+
+def _calibrate_context_budget(plan: ContextPlan | None, estimator: Any, usage: Mapping[str, Any]) -> dict | None:
+    calibrate = getattr(estimator, "calibrate", None)
+    if plan is None or plan.estimate.tokens <= 0 or not callable(calibrate):
+        return None
+    tokens = usage.get("prompt_tokens", usage.get("input_tokens"))
+    if tokens is None or isinstance(tokens, bool):
+        return None
+    try:
+        actual = int(tokens)
+        if actual <= 0:
+            return None
+        calibrate(plan.estimate.tokens, actual)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    payload = _context_budget_payload(plan, estimator, actual=actual)
+    return payload if "actual_prompt_tokens" in payload else None
+
+
+def _downshift_context(planner: ContextPlanner, plan: ContextPlan | None, error: ModelTransportError) -> int | None:
+    """Return the requested smaller window only when the planner accepted a retry."""
+    from .token_estimator import is_context_overflow_hint, parse_context_length_from_error
+
+    downshift = getattr(planner, "downshift_context_window", None)
+    hint = str(getattr(error, "gateway_hint", "") or "")
+    if not callable(downshift) or not is_context_overflow_hint(getattr(error, "status_code", None), str(error), hint):
+        return None
+    limits = getattr(planner, "limits", None)
+    current = (
+        getattr(plan, "context_window_tokens", None)
+        or getattr(limits, "context_window_tokens", None)
+        or getattr(limits, "input_token_limit", 65_536)
+    )
+    target = parse_context_length_from_error(f"{error} {hint}") or max(8_192, int(current * 0.5))
+    return target if downshift(target) else None
 
 
 def _validate_tool_batch(
@@ -774,22 +839,28 @@ class AgentRunner:
             tool_calls_executed_in_run = 0
 
             def repair_tool_format(
-                error: MalformedToolCallError,
+                error: MalformedToolCallError | str,
                 turn_index: int,
                 *,
                 raw_draft: str = "",
+                finish_reason: str | None = None,
             ) -> dict:
                 nonlocal tool_format_repairs
-                try:
-                    extra_hint = str(effective_hooks.format_repair_hint(error, frozenset(allowed_names)) or "")
-                except Exception:
-                    extra_hint = ""
-                details, feedback = _tool_format_feedback(error, allowed_names, extra_hint=extra_hint)
+                if isinstance(error, str):
+                    details = {"failure_kind": error, "finish_reason": finish_reason or None}
+                    feedback = _REPAIR_PARSE if error == "parse_failed" else _REPAIR_REJECTED
+                else:
+                    try:
+                        extra_hint = str(effective_hooks.format_repair_hint(error, frozenset(allowed_names)) or "")
+                    except Exception:
+                        extra_hint = ""
+                    details, feedback = _tool_format_feedback(error, allowed_names, extra_hint=extra_hint)
+                    feedback += "（请勿复述占位标记，直接重新调用工具或给出真实回答。）"
                 will_retry = tool_format_repairs < _MAX_TOOL_FORMAT_RETRIES
                 if will_retry:
                     tool_format_repairs += 1
                     append_transient("assistant", _bounded_assistant_draft(raw_draft), is_repair=True)
-                    append_transient("user", feedback + "（请勿复述占位标记，直接重新调用工具或给出真实回答。）", is_repair=True)
+                    append_transient("user", feedback, is_repair=True)
                 details.update(
                     code="MODEL_FAILED", turn_index=turn_index, retry=tool_format_repairs,
                     completed_steps=sum(result.ok for result in tool_results),
@@ -857,29 +928,8 @@ class AgentRunner:
                                     limit_bytes=plan.max_request_bytes,
                                     messages_kept=plan.messages_kept,
                                     messages_dropped=plan.messages_dropped)
-                    budget_event_payload: dict[str, Any] = {
-                        "context_status": plan.status,
-                        "estimate_kind": plan.estimate.kind,
-                        "input_estimate": plan.estimate.tokens,
-                        "context_window_known": plan.window_known,
-                        "output_reserve": plan.output_reserve_tokens,
-                        "messages_kept": plan.messages_kept,
-                        "messages_dropped": plan.messages_dropped,
-                        "reason": plan.reason,
-                    }
-                    if (
-                        plan.context_window_tokens is not None
-                        or plan.instructions_tokens > 0
-                        or plan.conversation_tokens > 0
-                    ):
-                        est_obj = getattr(self.context_planner, "estimator", None)
-                        budget_event_payload.update({
-                            "instructions_tokens": int(plan.instructions_tokens or 0),
-                            "conversation_tokens": int(plan.conversation_tokens or 0),
-                            "context_window_tokens": int(plan.context_window_tokens or 0),
-                            "calibrated": bool(getattr(est_obj, "observations", 0) > 0),
-                        })
-                    emit(AgentEventType.BUDGET, budget_event_payload)
+                    estimator = getattr(self.context_planner, "estimator", None)
+                    emit(AgentEventType.BUDGET, _context_budget_payload(plan, estimator))
                     if plan.messages_dropped > 0:
                         emit(AgentEventType.CONTEXT_COMPACTED, {
                             "turn_index": turn_index,
@@ -1053,29 +1103,15 @@ class AgentRunner:
                             and turn_text_parts):
                         return interrupted_response("".join(turn_text_parts))
                     if isinstance(error, ModelTransportError) and self.context_planner is not None and context_overflow_retries < 4:
-                        from .token_estimator import is_context_overflow_hint, parse_context_length_from_error
-                        gw_hint = str(getattr(error, "gateway_hint", "") or "")
-                        if is_context_overflow_hint(getattr(error, "status_code", None), str(error), gw_hint):
-                            parsed_limit = parse_context_length_from_error(f"{error} {gw_hint}")
-                            downshift_fn = getattr(self.context_planner, "downshift_context_window", None)
-                            if callable(downshift_fn):
-                                current_win = (
-                                    getattr(last_plan, "context_window_tokens", None)
-                                    or getattr(getattr(self.context_planner, "limits", None), "context_window_tokens", None)
-                                    or getattr(getattr(self.context_planner, "limits", None), "input_token_limit", 65_536)
-                                )
-                                target_win = parsed_limit if parsed_limit else max(8_192, int(current_win * 0.5))
-                                if downshift_fn(target_win):
-                                    context_overflow_retries += 1
-                                    log_agent_event(
-                                        'context_window_downshift',
-                                        run_id=context.run_id,
-                                        turn_index=turn_index,
-                                        retry=context_overflow_retries,
-                                        input_estimate=last_plan_estimate_tokens,
-                                        limit_bytes=target_win,
-                                    )
-                                    continue
+                        target_win = _downshift_context(self.context_planner, last_plan, error)
+                        if target_win is not None:
+                            context_overflow_retries += 1
+                            log_agent_event(
+                                'context_window_downshift', run_id=context.run_id, turn_index=turn_index,
+                                retry=context_overflow_retries, input_estimate=last_plan_estimate_tokens,
+                                limit_bytes=target_win,
+                            )
+                            continue
                     details = None
                     if isinstance(error, MalformedToolCallError):
                         argument_bytes = max(error.argument_bytes or 0, streamed_argument_bytes)
@@ -1169,44 +1205,11 @@ class AgentRunner:
                     fallback_tool_args_bytes=streamed_argument_bytes,
                 )
 
-                # Online calibration of WeightedCharTokenEstimator using gateway prompt_tokens.
-                prompt_tokens = turn.usage.get("prompt_tokens", turn.usage.get("input_tokens"))
-                if (
-                    self.context_planner is not None
-                    and last_plan_estimate_tokens > 0
-                    and prompt_tokens is not None
-                ):
-                    est_obj = getattr(self.context_planner, "estimator", None)
-                    calibrator = getattr(est_obj, "calibrate", None)
-                    if callable(calibrator):
-                        try:
-                            actual_pt = int(prompt_tokens)
-                            calibrator(last_plan_estimate_tokens, actual_pt)
-                            if actual_pt > 0 and last_plan is not None and (
-                                last_plan.context_window_tokens is not None
-                                or last_plan.instructions_tokens > 0
-                                or last_plan.conversation_tokens > 0
-                            ):
-                                est_total = max(1, int(last_plan.instructions_tokens) + int(last_plan.conversation_tokens))
-                                instr_real = min(actual_pt, max(0, int(round(actual_pt * (last_plan.instructions_tokens / est_total)))))
-                                conv_real = max(0, actual_pt - instr_real)
-                                emit(AgentEventType.BUDGET, {
-                                    "context_status": last_plan.status,
-                                    "estimate_kind": last_plan.estimate.kind,
-                                    "input_estimate": actual_pt,
-                                    "context_window_known": last_plan.window_known,
-                                    "output_reserve": last_plan.output_reserve_tokens,
-                                    "messages_kept": last_plan.messages_kept,
-                                    "messages_dropped": last_plan.messages_dropped,
-                                    "reason": last_plan.reason,
-                                    "instructions_tokens": instr_real,
-                                    "conversation_tokens": conv_real,
-                                    "context_window_tokens": int(last_plan.context_window_tokens or 0),
-                                    "calibrated": True,
-                                    "actual_prompt_tokens": actual_pt,
-                                })
-                        except (TypeError, ValueError):
-                            pass
+                correction = _calibrate_context_budget(
+                    last_plan, getattr(self.context_planner, "estimator", None), turn.usage,
+                )
+                if correction is not None:
+                    emit(AgentEventType.BUDGET, correction)
 
                 if run_budget.exhausted_reason() in {"bytes", "output_tokens", "input_chars"}:
                     return budget_result(run_budget.exhausted_reason())
@@ -1238,33 +1241,11 @@ class AgentRunner:
                     )
                 if not calls and enforce_closed_set:
                     if failure:
-                        will_retry = tool_format_repairs < _MAX_TOOL_FORMAT_RETRIES
-                        if will_retry:
-                            tool_format_repairs += 1
-                            append_transient("assistant", _bounded_assistant_draft(source), is_repair=True)
-                            repair = _REPAIR_PARSE if failure == "parse_failed" else _REPAIR_REJECTED
-                            append_transient("user", repair, is_repair=True)
-                            emit("tool_format_error", {
-                                "code": "MODEL_FAILED",
-                                "failure_kind": failure,
-                                "finish_reason": turn.finish_reason or None,
-                                "turn_index": turn_index,
-                                "retry": tool_format_repairs,
-                                "completed_steps": sum(result.ok for result in tool_results),
-                                "dispatched": False,
-                                "will_retry": True,
-                            })
+                        details = repair_tool_format(
+                            failure, turn_index, raw_draft=source, finish_reason=turn.finish_reason,
+                        )
+                        if details["will_retry"]:
                             continue
-                        emit("tool_format_error", {
-                            "code": "MODEL_FAILED",
-                            "failure_kind": failure,
-                            "finish_reason": turn.finish_reason or None,
-                            "turn_index": turn_index,
-                            "retry": tool_format_repairs,
-                            "completed_steps": sum(result.ok for result in tool_results),
-                            "dispatched": False,
-                            "will_retry": False,
-                        })
                         answer = _TOOL_FAILURE_TEXT.get(failure) or _TOOL_FAILURE_TEXT["parse_failed"]
                         return finish(
                             AgentStatus.FAILED,

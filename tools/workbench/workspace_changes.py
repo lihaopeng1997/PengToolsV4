@@ -13,14 +13,17 @@ character-level inline highlight spans, and exact +added/-removed line counts.
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 from dataclasses import dataclass, field
 
 from tools.text_file_codec import decode_text_bytes
 from tools.workbench.checkpoint import ShadowCheckpointManager, _default_checkpoints_root
+from tools.workbench.sandbox import _is_within_workspace
 
 
 _MAX_DIFF_FILE_BYTES = 1024 * 1024  # 1 MB ceiling for line-by-line diffing
@@ -238,17 +241,23 @@ def compute_text_diff(
 
 def _read_bytes_safe(path: str) -> tuple[bytes | None, int, bool]:
     """Return (bytes_or_None_if_oversized, file_size, exists)."""
-    if not path or not os.path.isfile(path):
+    if not path:
         return b'', 0, False
     try:
-        sz = os.path.getsize(path)
+        info = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return b'', 0, False
     except OSError:
         return None, 0, False
+    if not stat.S_ISREG(info.st_mode):
+        return b'', 0, False
+    sz = info.st_size
     if sz > _MAX_DIFF_FILE_BYTES:
         return None, sz, True
     try:
         with open(path, 'rb') as f:
-            return f.read(), sz, True
+            raw = f.read(sz + 1)
+            return (raw if len(raw) == sz else None), sz, True
     except OSError:
         return None, sz, True
 
@@ -339,6 +348,26 @@ def build_file_change_entry(
     )
 
 
+def _read_run_manifest(root: str, rid: str, workspace_dir: str) -> dict:
+    """Never attribute a checkpoint from another workspace to this conversation."""
+    if not rid or len(rid) > 64 or not all(ch.isalnum() or ch in '-_' for ch in rid):
+        return {}
+    path = os.path.join(root, rid, 'manifest.json')
+    if not _is_within_workspace(path, root):
+        return {}
+    try:
+        with open(path, 'r', encoding='utf-8') as stream:
+            data = json.load(stream)
+        if not isinstance(data, dict) or data.get('run_id') != rid or not isinstance(data.get('entries'), list):
+            return {}
+        bound = data.get('workspace_dir')
+        if not bound or os.path.normcase(os.path.realpath(bound)) != os.path.normcase(os.path.realpath(workspace_dir)):
+            return {}
+    except (OSError, ValueError, TypeError):
+        return {}
+    return data
+
+
 def _collect_checkpoint_changes(
     workspace_dir: str,
     *,
@@ -364,13 +393,8 @@ def _collect_checkpoint_changes(
     for run in reversed(runs):
         rid = str(run.get('run_id') or '')
         run_dir = os.path.join(root, rid)
-        manifest_path = os.path.join(run_dir, 'manifest.json')
-        if not os.path.isfile(manifest_path):
-            continue
-        try:
-            with open(manifest_path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-        except (OSError, ValueError, TypeError):
+        data = _read_run_manifest(root, rid, workspace_dir)
+        if not data:
             continue
         updated_at = str(data.get('updated_at') or run.get('updated_at') or '')
         for item in data.get('entries') or ():
@@ -383,6 +407,8 @@ def _collect_checkpoint_changes(
             existed = bool(item.get('existed'))
             backup_name = str(item.get('backup_file') or '')
             backup_path = os.path.join(run_dir, backup_name) if (existed and backup_name) else ''
+            if existed and (not backup_path or not _is_within_workspace(backup_path, run_dir)):
+                continue
             if key not in per_file:
                 per_file[key] = {
                     'rel_path': rel,
@@ -614,6 +640,8 @@ def collect_workspace_changes(
         vcs_info = vcs_map.get(key)
         rel = (cp_info or vcs_info)['rel_path']
         full_path = os.path.join(ws_dir, rel)
+        if not _is_within_workspace(full_path, ws_dir):
+            continue
         after_bytes, after_size, after_exists = _read_bytes_safe(full_path)
 
         if cp_info is not None:
@@ -698,11 +726,40 @@ def collect_workspace_changes(
     )
 
 
+def _count_changed_lines(rel: str, before: bytes | None, after: bytes | None, cache) -> tuple[int, int]:
+    """Match compute_text_diff without constructing display rows, inline spans or patches."""
+    if before is None or after is None or before == after:
+        return 0, 0
+    if cache is not None:
+        # Cache digests and counts only. A same-size edit with preserved mtime must invalidate the result.
+        key = (rel, hashlib.sha256(before).digest(), hashlib.sha256(after).digest())
+        if key in cache:
+            return cache[key]
+    old, _ = _decode_for_diff(before, rel)
+    new, _ = _decode_for_diff(after, rel)
+    if old is None or new is None:
+        return 0, 0
+    left = old.splitlines()[:_MAX_DIFF_LINES]
+    right = new.splitlines()[:_MAX_DIFF_LINES]
+    matched = 0
+    if left and right:
+        matcher = difflib.SequenceMatcher(None, left, right, autojunk=False)
+        matched = sum(block.size for block in matcher.get_matching_blocks())
+    counts = len(right) - matched, len(left) - matched
+    if cache is not None:
+        if len(cache) >= 256:
+            cache.pop(next(iter(cache)))
+        cache[key] = counts
+    return counts
+
+
 def load_run_diff_stats(
     workspace_dir: str,
     run_id: str,
     *,
     checkpoint_root: str | None = None,
+    cache: dict | None = None,
+    cancel_cb=None,
 ) -> dict[str, tuple[str, int, int]]:
     """Return {normcase_rel: (status, added, removed)} for one Agent checkpoint run."""
     ws_dir = str(workspace_dir or '').strip()
@@ -711,14 +768,7 @@ def load_run_diff_stats(
         return {}
     root = os.path.abspath(checkpoint_root or _default_checkpoints_root())
     run_dir = os.path.join(root, rid)
-    manifest_path = os.path.join(run_dir, 'manifest.json')
-    if not os.path.isfile(manifest_path):
-        return {}
-    try:
-        with open(manifest_path, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-    except (OSError, ValueError, TypeError):
-        return {}
+    data = _read_run_manifest(root, rid, ws_dir)
     stats: dict[str, tuple[str, int, int]] = {}
     for item in data.get('entries') or ():
         if not isinstance(item, dict) or item.get('restored'):
@@ -726,24 +776,22 @@ def load_run_diff_stats(
         rel = _norm_rel(item.get('rel_path') or '')
         if not rel:
             continue
+        if cancel_cb and cancel_cb():
+            break
         existed = bool(item.get('existed'))
-        backup_name = str(item.get('backup_file') or '')
-        before_bytes, before_size = (
-            _read_bytes_safe(os.path.join(run_dir, backup_name))[:2]
-            if (existed and backup_name)
-            else (b'', 0)
-        )
-        after_bytes, after_size, after_exists = _read_bytes_safe(os.path.join(ws_dir, rel))
+        full_path = os.path.join(ws_dir, rel)
+        if not _is_within_workspace(full_path, ws_dir):
+            continue
+        before = b''
+        if existed:
+            backup = os.path.join(run_dir, str(item.get('backup_file') or ''))
+            if not _is_within_workspace(backup, run_dir):
+                continue
+            before, _, found = _read_bytes_safe(backup)
+            if not found:
+                continue
+        after, _, after_exists = _read_bytes_safe(full_path)
         status = 'A' if (not existed and after_exists) else ('D' if (existed and not after_exists) else 'M')
-        entry = build_file_change_entry(
-            rel,
-            status=status,
-            source='agent',
-            before_bytes=before_bytes,
-            before_size=before_size,
-            after_bytes=after_bytes,
-            after_size=after_size,
-            run_id=rid,
-        )
-        stats[os.path.normcase(rel)] = (status, entry.added, entry.removed)
+        added, removed = _count_changed_lines(rel, before, after, cache)
+        stats[os.path.normcase(rel)] = (status, added, removed)
     return stats
