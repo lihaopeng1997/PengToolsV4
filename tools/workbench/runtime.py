@@ -1659,23 +1659,26 @@ def _run_workbench_turn_body(
             kind, content = 'assistant_delta', str(payload.get('text') or '')
         elif event_type == AgentEventType.MODEL_REASONING_DELTA.value:
             kind, content = 'reasoning_delta', str(payload.get('text') or '')
-        elif event_type == AgentEventType.TOOL_CALL.value:
-            kind, content = 'tool', f"调用工具：{payload.get('name') or ''}"
+        elif event_type in (AgentEventType.TOOL_CALL.value, AgentEventType.TOOL_RESULT.value):
+            name = str(payload.get('name') or '')
+            step = {'call_id': str(payload.get('call_id') or '')}
+            if event_type == AgentEventType.TOOL_CALL.value:
+                step_kind = 'step'
+                step.update(name=name, arguments=dict(payload.get('arguments') or {}))
+                kind, content = 'tool', f'调用工具：{name}'
+            else:
+                # Keep receipts out of UI progress. Only the identity and outcome are needed.
+                step_kind = 'step_result'
+                step['ok'] = bool(payload.get('ok'))
+                kind, content = 'tool', f"工具{'完成' if step['ok'] else '失败'}：{name}"
             try:
-                progress_cb('step', json.dumps({
-                    'name': str(payload.get('name') or ''),
-                    'arguments': dict(payload.get('arguments') or {}),
-                }, ensure_ascii=False))
+                progress_cb(step_kind, json.dumps(step, ensure_ascii=False))
             except Exception as exc:
                 if not event_cb_failure_logged:
                     event_cb_failure_logged = True
                     log_failure(logger, 'AGENT_EVENT_CB_FAILED', exc, level=logging.WARNING)
         elif event_type == AgentEventType.TOOL_STARTED.value:
             kind, content = 'tool', f"正在执行：{payload.get('name') or ''}"
-        elif event_type == AgentEventType.TOOL_RESULT.value:
-            failed = not bool(payload.get('ok'))
-            kind = 'tool'
-            content = f"工具{'失败' if failed else '完成'}：{payload.get('name') or ''}"
         elif event_type == 'tool_format_error' and payload.get('will_retry'):
             kind, content = 'tool_format_repair', json.dumps({
                 'completed_steps': payload['completed_steps'],

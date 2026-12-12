@@ -180,6 +180,7 @@ class _StepGroup(QFrame):
         self._zh = language == 'zh'
         self._skill_title = skill_title
         self._steps = 0
+        self._live_steps: dict[str, ToolStepLine] = {}
         self._notes = 0
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -199,12 +200,22 @@ class _StepGroup(QFrame):
         self.toggle.setChecked(live)
         self._set_expanded(live)
 
-    def add_step(self, name, arguments, state) -> None:
+    def add_step(self, name, arguments, state, *, call_id: str = '') -> None:
+        # A repeated ID in this task replays the cached result, not another operation.
+        if call_id and call_id in self._live_steps:
+            return
         row = ToolStepLine(name, _tool_step_target(name, arguments), state, seconds=None,
                            label=_STEP_LABELS.get(str(name or ''), ''))
         self.body_layout.addWidget(row)
+        if self._live:
+            self._live_steps[call_id or uuid.uuid4().hex] = row
         self._steps += 1
         self._refresh_title()
+
+    def resolve_step(self, call_id: str, ok: bool) -> None:
+        row = self._live_steps.get(call_id)
+        if row is not None and row.property('state') == 'running':
+            row.set_state('ok' if ok else 'failed')
 
     def add_note(self, text: str) -> None:
         """模型在调用工具前说的话：只保留一行，悬停看全文。"""
@@ -220,6 +231,11 @@ class _StepGroup(QFrame):
         self._refresh_title()
 
     def finish(self) -> None:
+        # Interrupted calls may have no receipt. Never leave a spinner or infer success.
+        for row in self._live_steps.values():
+            if row.property('state') == 'running':
+                row.set_state('recorded')
+        self._live_steps.clear()
         self._live = False
         self.toggle.setChecked(False)
         self._refresh_title()
@@ -2819,6 +2835,9 @@ class AgentWorkbenchPanel(QWidget):
             except (TypeError, ValueError):
                 continue
             if isinstance(receipt, dict) and isinstance(receipt.get('ok'), bool):
+                # Cancellation can close a message pair without a dispatched tool result.
+                if receipt.get('code') in ('CANCELLED', 'NOT_STARTED'):
+                    continue
                 call_records[receipt_key] = {'result': receipt.get('data'), 'error': not receipt['ok']}
         call_states = {cid: ('failed' if rec.get('error') else 'ok') for cid, rec in call_records.items()}
 
@@ -2883,6 +2902,7 @@ class AgentWorkbenchPanel(QWidget):
             pending.clear()
             pending_skill_title = ''
 
+        displayed_calls: set[tuple[str, str]] = set()
         for msg in conv.get('messages') or []:
             role = str(msg.get('role') or '')
             content = str(msg.get('content') or '')
@@ -2917,6 +2937,11 @@ class AgentWorkbenchPanel(QWidget):
                     except (TypeError, ValueError):
                         arguments = {}
                     cid = (msg.get('tool_run_id') or '', str(call.get('id') or ''))
+                    # Provider IDs are only unique inside a run. Preserve unscoped legacy rows.
+                    if cid[0] and cid[1]:
+                        if cid in displayed_calls:
+                            continue
+                        displayed_calls.add(cid)
                     state = call_states.get(cid, 'recorded')
                     tool_name = str(function.get('name') or '')
                     pending.append(('step', (tool_name, arguments, state)))
@@ -4152,13 +4177,6 @@ class AgentWorkbenchPanel(QWidget):
             )
             if committed['status'] != 'stale' and same_conv_key:
                 # In-place finalization: zero scroll.clear() full DOM rebuild!
-                live_group = getattr(self, '_live_step_group', None)
-                if live_group is not None:
-                    try:
-                        live_group.finish()
-                    except RuntimeError:
-                        pass
-                    self._live_step_group = None
                 bubble = self._finalize_stream_bubble_in_place(
                     final_answer,
                     reason=reason,
@@ -4592,6 +4610,10 @@ class AgentWorkbenchPanel(QWidget):
         if task_id:
             GLOBAL_WORKSPACE_GATE.release_owner(task_id)
         if was_current or self._agent_worker is None:
+            live_group = getattr(self, '_live_step_group', None)
+            if live_group is not None:
+                live_group.finish()
+                self._live_step_group = None
             if not getattr(self, '_save_error_persistent', False):
                 self._clear_transient_status()
             self._clear_stream_preview()
@@ -4669,7 +4691,7 @@ class AgentWorkbenchPanel(QWidget):
                 body_parts.clear()
 
         for task_id, kind, content in self._bridge.take_progress():
-            if not self._task_is_current(task_id):
+            if not self._task_is_current(task_id, allow_stopped=kind in ('step', 'step_result')):
                 continue
             if kind == 'context_budget':
                 flush_deltas()
@@ -4700,16 +4722,23 @@ class AgentWorkbenchPanel(QWidget):
                         except RuntimeError:
                             pass
                     self._tick_transient_status()
-            elif kind == 'step':
+            elif kind in ('step', 'step_result'):
                 flush_deltas()
-                self._live_perf_in_tool = True
-                self._reset_stream_preview()
                 try:
                     step = json.loads(content)
                 except (TypeError, ValueError):
-                    step = None
-                if isinstance(step, dict):
-                    self._append_step(step.get('name'), step.get('arguments'))
+                    continue
+                if not isinstance(step, dict):
+                    continue
+                call_id = str(step.get('call_id') or '')
+                if kind == 'step':
+                    self._live_perf_in_tool = True
+                    self._reset_stream_preview()
+                    self._append_step(step.get('name'), step.get('arguments'), call_id=call_id)
+                else:
+                    group = getattr(self, '_live_step_group', None)
+                    if group is not None and isinstance(step.get('ok'), bool):
+                        group.resolve_step(call_id, step['ok'])
             elif kind == 'reasoning_delta':
                 self._live_perf_in_tool = False
                 summary_parts.append(content)
@@ -4800,14 +4829,14 @@ class AgentWorkbenchPanel(QWidget):
     def _follow_scroll_if_at_bottom(self):
         self.scroll.note_activity()
 
-    def _append_step(self, name, arguments):
+    def _append_step(self, name, arguments, *, call_id: str = ''):
         """工具调用以一行步骤显示（如“读取 README.md”），运行中归入同一个「正在执行」组。"""
         group = getattr(self, '_live_step_group', None)
         if group is None:
             group = _StepGroup(live=True, language=self.language)
             self._live_step_group = group
             self._insert_thread_widget(group)
-        group.add_step(name, arguments, 'running')
+        group.add_step(name, arguments, 'running', call_id=call_id)
         self._follow_scroll_if_at_bottom()
 
     def _append_message(self, role: str, content: str, *, message=None, status='complete'):
