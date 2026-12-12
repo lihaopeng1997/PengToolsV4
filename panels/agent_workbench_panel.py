@@ -662,26 +662,31 @@ class _CheckpointWorker(QThread):
     loaded = pyqtSignal(int, str, object, object, object)
     interrupted_run = pyqtSignal(int, str, object, object)
 
-    def __init__(self, generation, ws_dir, runs, scan_interrupted, cache):
+    def __init__(self, generation, ws_dir, runs, scan_interrupted, cache, origins):
         super().__init__()
         self.generation = generation
         self.ws_dir = ws_dir
         self.runs = runs
         self.scan_interrupted = scan_interrupted
+        self.origins = origins
         self.cache = cache
 
     def run(self):
         from tools.agent_diag import log_agent_event
         from tools.workbench.checkpoint import ShadowCheckpointManager
         from tools.workbench.workspace_changes import load_run_diff_stats
+        from tools.workbench.sandbox import validate_path
 
         pending = []
         if self.scan_interrupted and not self.isInterruptionRequested():
             try:
-                pending = [
-                    info['run_id'] for info in ShadowCheckpointManager.list_workspace_runs(self.ws_dir)
-                    if info['run_id'] not in self.runs and info.get('has_pending') and info.get('backup_intact')
-                ]
+                for info in ShadowCheckpointManager.list_workspace_runs(self.ws_dir):
+                    rid = info['run_id']
+                    if rid in self.runs:
+                        continue
+                    origin = info.get('workbench_origin')
+                    if origin in self.origins or (origin is None and info.get('has_pending')):
+                        pending.append(rid)
             except Exception as exc:
                 log_agent_event('wb_checkpoint_list_failed', error_type=type(exc).__name__)
         for rid in [*pending, *reversed(self.runs)]:
@@ -689,15 +694,32 @@ class _CheckpointWorker(QThread):
                 return
             try:
                 cp = ShadowCheckpointManager.open_existing(rid, self.ws_dir)
-                if not cp or cp.run_id != rid or not cp.has_valid_backup(expected_workspace_dir=self.ws_dir):
+                if not cp or cp.run_id != rid:
+                    continue
+                valid = cp.has_valid_backup(expected_workspace_dir=self.ws_dir)
+                if cp.workbench_origin is not None and cp.workbench_origin not in self.origins:
                     continue
                 # Accessors acquire the checkpoint directory lock. Keep them off the GUI thread too.
                 files = cp.touched_files
                 if not files or self.isInterruptionRequested():
                     continue
                 if rid not in self.runs:
-                    if cp.pending_files:
-                        self.interrupted_run.emit(self.generation, rid, cp, files)
+                    # Older runs have no conversation binding. Only surface their original
+                    # pending-write warning, never guess ownership of completed edits.
+                    uncertain = set(cp.pending_files)
+                    if cp.workbench_origin is not None or (uncertain and valid):
+                        paths = {}
+                        for rel in files:
+                            if self.isInterruptionRequested():
+                                return
+                            ok, resolved, _ = validate_path(rel, self.ws_dir)
+                            if not ok:
+                                break
+                            paths[rel] = os.path.isfile(resolved)
+                        else:
+                            self.interrupted_run.emit(self.generation, rid, cp, (paths, uncertain, valid))
+                    continue
+                if not valid:
                     continue
                 stats = load_run_diff_stats(
                     self.ws_dir, rid, cache=self.cache, cancel_cb=self.isInterruptionRequested,
@@ -3778,7 +3800,9 @@ class AgentWorkbenchPanel(QWidget):
                 self._render_conversation(ws, conv, live_skill=skill_snapshot is not None)
             self._scroll_to_bottom()
 
-            checkpoint = ShadowCheckpointManager(task_id, workspace_dir=ws_dir)
+            checkpoint = ShadowCheckpointManager(
+                task_id, workspace_dir=ws_dir, workbench_origin=(ws['id'], conv['id'], user_message['id']),
+            )
             from tools.agent_diag import log_agent_event
             log_agent_event('wb_send', task=task_id,
                             capability=model_cfg.get('agent_capability'),
@@ -3804,7 +3828,7 @@ class AgentWorkbenchPanel(QWidget):
                 'conversation_revision': conv['conversation_revision'],
                 'base_message_count': len(messages),
                 'base_tool_call_count': len(tool_calls),
-                'user_message': text,
+                'user_message_id': user_message['id'],
                 'cancellation': cancellation,
                 'checkpoint': checkpoint,
                 'invalidated': False,
@@ -4099,12 +4123,12 @@ class AgentWorkbenchPanel(QWidget):
                 checkpoint.mark_completed()
             except Exception:
                 pass
-        touched_for_persist = tuple(getattr(checkpoint, 'touched_files', ()) or ()) if checkpoint is not None else ()
+        touched_files = tuple(getattr(checkpoint, 'touched_files', ()) or ())
         persisted_messages = list(messages or [])
-        user_turn = max((i for i, item in enumerate(persisted_messages)
-                         if isinstance(item, dict) and item.get('role') == 'user'
-                         and item.get('content') == self._active_task.get('user_message')),
-                        default=-1)
+        user_turn = next((i for i, item in enumerate(persisted_messages)
+                          if isinstance(item, dict) and item.get('role') == 'user'
+                          and item.get('id') == task.get('user_message_id')),
+                         len(persisted_messages))
         answer_message = next((item for item in reversed(persisted_messages[user_turn + 1:])
                                if isinstance(item, dict) and item.get('role') == 'assistant'
                                and not item.get('tool_calls') and item.get('content') == final_answer), None)
@@ -4112,9 +4136,9 @@ class AgentWorkbenchPanel(QWidget):
             answer_message = {'id': 'wb-final-' + uuid.uuid4().hex,
                               'role': 'assistant', 'content': str(final_answer)}
             persisted_messages.append(answer_message)
-        if answer_message is not None and touched_for_persist:
+        if answer_message is not None and touched_files:
             answer_message['checkpoint_run_id'] = task_id
-            answer_message['checkpoint_file_count'] = len(touched_for_persist)
+            answer_message['checkpoint_file_count'] = len(touched_files)
         worker_perf = getattr(self._agent_worker, 'perf_stats', None)
         if worker_perf is None and isinstance(answer_message, dict):
             worker_perf = answer_message.get('perf_stats')
@@ -4168,7 +4192,6 @@ class AgentWorkbenchPanel(QWidget):
         if self._task_is_current(task_id, allow_stopped=True):
             self._workspace_session = ws
             ws_dir = str(ws.get('workspace_dir') or '')
-            touched_files = tuple(getattr(checkpoint, 'touched_files', ()) or ()) if checkpoint is not None else ()
             if touched_files and ws_dir:
                 self._run_checkpoints[task_id] = (ws_dir, checkpoint)
             same_conv_key = (
@@ -4304,7 +4327,15 @@ class AgentWorkbenchPanel(QWidget):
             return
         self._history_targets, self._history_pending = self._history_pending, {}
         runs = {rid: bool(artifacts) for rid, (_, artifacts, _) in self._history_targets.items()}
-        worker = _CheckpointWorker(self._history_gen, ws_dir, runs, self._scan_interrupted, self._line_count_cache)
+        ws = self._workspace_session or {}
+        conv = self._active_conversation_of(ws) or {}
+        origins = {
+            (ws.get('id'), conv.get('id'), msg['id']) for msg in conv.get('messages') or ()
+            if msg.get('role') == 'user' and msg.get('id')
+        }
+        worker = _CheckpointWorker(
+            self._history_gen, ws_dir, runs, self._scan_interrupted, self._line_count_cache, origins,
+        )
         self._history_worker = worker
         self._scan_interrupted = False
         worker.loaded.connect(self._on_checkpoint_loaded)
@@ -4340,23 +4371,56 @@ class AgentWorkbenchPanel(QWidget):
         if follow_tail:
             self._scroll_to_bottom()
 
-    def _on_interrupted_run(self, gen: int, rid: str, cp, files: tuple) -> None:
+    def _on_interrupted_run(self, gen: int, rid: str, cp, details: tuple) -> None:
         if self._closing or gen != self._history_gen or rid in self._run_checkpoints:
             return
-        if rid == (self._active_task or {}).get('id') or rid in self._history_pending:
+        if (rid in self._history_pending or rid in self._pending_saves
+                or rid == (self._active_task or {}).get('id')
+                or rid == GLOBAL_WORKSPACE_GATE.active_owner(cp.workspace_dir)):
             return
+        notice_id = 'wb-recovery-' + rid
+        if self.scroll.bubble(notice_id) is not None:
+            return
+        # A rescan can run after the normal bubbles were already bound.
+        conv = self._active_conversation_of(self._workspace_session or {}) or {}
+        if any(msg.get('checkpoint_run_id') == rid for msg in conv.get('messages') or ()):
+            return
+        origin = cp.workbench_origin
+        anchor = origin[2] if origin else ''
+        if origin and (origin[:2] != self._rendered_conversation_key or self.scroll.bubble(anchor) is None):
+            return
+        paths, uncertain, valid = details
         zh = self.language == 'zh'
-        self._run_checkpoints[rid] = (cp.workspace_dir, cp)
-        files_preview = ', '.join(files[:6])
-        more = '…' if len(files) > 6 else ''
-        msg_text = (
-            f'检测到上次进程中断前的未完成文件变更（轮次 `{rid[:12]}`，涉及：{files_preview}{more}），可安全撤销恢复原件。'
-            if zh else
-            f'Detected interrupted file changes from a previous run (`{rid[:12]}`, files: {files_preview}{more}). You can safely roll them back.'
+        if origin:
+            text = ('本轮没有保存最终回复。' if zh else 'No final response was saved for this turn. ')
+        else:
+            text = ('此目录有旧任务未确认的写入，无法确定所属对话。' if zh else
+                    'An older task left unconfirmed writes in this folder. Its conversation is unknown. ')
+        confirmed = len(paths) - len(uncertain)
+        if confirmed:
+            text += (f'已记录 {confirmed} 个文件的变更。' if zh else f'Changes were recorded for {confirmed} file(s). ')
+        if uncertain:
+            text += (f'有 {len(uncertain)} 个文件的写入结果待核对。' if zh else
+                     f'Write status is uncertain for {len(uncertain)} file(s). ')
+        text += ('请先查看差异，再决定是否继续。' if zh else 'Review the current changes before continuing.')
+        if not valid:
+            text += (' 备份校验未通过，无法撤销。' if zh else ' Backup verification failed. Undo is unavailable.')
+        # Display only. Never add a synthetic answer or repeat a model request.
+        bubble = self.scroll.append_message(
+            {'id': notice_id, 'role': 'assistant', 'content': text},
+            after_id=anchor, follow=self._is_thread_at_bottom(),
         )
-        bubble = self._append_message('assistant', msg_text)
-        bubble.set_rollback_run(rid, zh=zh, file_count=len(files))
-        bubble.rollback_requested.connect(self._rollback_run_changes)
+        artifacts = []
+        for rel, exists in paths.items():
+            pending = rel in uncertain
+            action = ('待核对' if pending else '已记录') if zh else ('Check write' if pending else 'Recorded')
+            artifacts.append({'path': rel, 'action': action, 'exists': exists})
+        bubble.set_artifacts(artifacts, zh=zh)
+        self._sync_thread_empty()
+        if valid:
+            self._run_checkpoints[rid] = (cp.workspace_dir, cp)
+            bubble.set_rollback_run(rid, zh=zh, file_count=len(paths))
+            bubble.rollback_requested.connect(self._rollback_run_changes)
 
     def _rollback_run_changes(self, run_id: str) -> None:
         from tools.workbench.checkpoint import ShadowCheckpointManager
@@ -4364,6 +4428,7 @@ class AgentWorkbenchPanel(QWidget):
         zh = self.language == 'zh'
         rid = str(run_id or '')
         sender_bubble = self.sender()
+        generation = self._history_gen
         cur_ws_dir = str((self._workspace_session or {}).get('workspace_dir') or '')
         cur_ws_norm = os.path.normcase(os.path.realpath(os.path.abspath(cur_ws_dir))) if cur_ws_dir else ''
         entry = self._run_checkpoints.get(rid)
@@ -4433,7 +4498,8 @@ class AgentWorkbenchPanel(QWidget):
         ):
             return
         current = str((self._workspace_session or {}).get('workspace_dir') or '')
-        if not current or os.path.normcase(os.path.realpath(current)) != cur_ws_norm:
+        if (self._closing or generation != self._history_gen or not current
+                or os.path.normcase(os.path.realpath(current)) != cur_ws_norm):
             return
         created_files = tuple(getattr(checkpoint, 'created_files', ()) or ())
         remove_created = True
@@ -4458,7 +4524,8 @@ class AgentWorkbenchPanel(QWidget):
             ))
 
         current = str((self._workspace_session or {}).get('workspace_dir') or '')
-        if self._closing or not current or os.path.normcase(os.path.realpath(current)) != cur_ws_norm:
+        if (self._closing or generation != self._history_gen or not current
+                or os.path.normcase(os.path.realpath(current)) != cur_ws_norm):
             return
         rb_owner = f'rollback-{rid}-{uuid.uuid4().hex[:8]}'
         if not GLOBAL_WORKSPACE_GATE.try_acquire(ws_dir, rb_owner):
@@ -4514,12 +4581,20 @@ class AgentWorkbenchPanel(QWidget):
             self._run_checkpoints.pop(str(run_id or ''), None)
             self._history_targets.pop(run_id, None)
             self._history_pending.pop(run_id, None)
+            self.scroll.remove_message('wb-recovery-' + run_id)
         current = str((self._workspace_session or {}).get('workspace_dir') or '')
         if self._closing or not current or os.path.normcase(os.path.realpath(current)) != os.path.normcase(os.path.realpath(ws_dir)):
             return
         if os.path.isdir(ws_dir):
             self._refresh_tree(ws_dir)
             self._refresh_workspace_changes(force=True)
+            notice_id = 'wb-recovery-' + run_id
+            if not report.ok and self.scroll.bubble(notice_id) is not None:
+                # Rebuild from the remaining manifest entries after a partial undo.
+                self.scroll.remove_message(notice_id)
+                self._run_checkpoints.pop(run_id, None)
+                self._scan_interrupted = True
+                self._start_checkpoint_scan(ws_dir)
         parts: list[str] = []
         removed_created = tuple(getattr(report, 'removed_created', ()) or ())
         restored_existing = tuple(p for p in (report.restored or ()) if p not in removed_created)
@@ -4590,7 +4665,8 @@ class AgentWorkbenchPanel(QWidget):
             self._agent_worker is worker
             or (self._active_task is not None and self._active_task.get('id') == task_id)
         )
-        if worker in self._stale_workers:
+        was_stale = worker in self._stale_workers
+        if was_stale:
             self._stale_workers.remove(worker)
         if self._agent_worker is worker:
             self._agent_worker = None
@@ -4609,6 +4685,12 @@ class AgentWorkbenchPanel(QWidget):
             self._active_task = None
         if task_id:
             GLOBAL_WORKSPACE_GATE.release_owner(task_id)
+        # The user may have switched back before the cancelled worker drained.
+        if (was_stale and not self._closing
+                and (worker.workspace_id, worker.conversation_id) == self._rendered_conversation_key):
+            self._scan_interrupted = True
+            self._start_checkpoint_scan(str((self._workspace_session or {}).get('workspace_dir') or ''))
+            self._refresh_workspace_changes(force=True)
         if was_current or self._agent_worker is None:
             live_group = getattr(self, '_live_step_group', None)
             if live_group is not None:

@@ -116,7 +116,7 @@ class ChatView(QScrollArea):
     def set_sql_actions_enabled(self, enabled: bool) -> None:
         self._sql_actions = bool(enabled)
 
-    def append_message(self, message, follow=True) -> MessageBubble:
+    def append_message(self, message, follow=True, *, after_id: str = '') -> MessageBubble:
         if not message.get('id'):
             message = dict(message, id=uuid4().hex)
         bubble = MessageBubble(message, sql_actions=self._sql_actions)
@@ -131,15 +131,16 @@ class ChatView(QScrollArea):
             bubble.run_sql_requested.connect(self.run_sql_requested.emit)
             bubble.apply_sql_requested.connect(lambda sql, m=mid: self.bubble_apply_sql_requested.emit(m, sql))
             bubble.run_sql_requested.connect(lambda sql, m=mid: self.bubble_run_sql_requested.emit(m, sql))
-        self.append_widget(bubble, follow=follow)
+        self.append_widget(bubble, follow=follow, after_id=after_id)
         return bubble
 
-    def append_widget(self, widget: QWidget, *, follow=True) -> None:
+    def append_widget(self, widget: QWidget, *, follow=True, after_id: str = '') -> None:
         if isinstance(widget, MessageBubble):
             widget.set_viewport_width(self._effective_viewport_width())
             self._bubbles[widget.message_id] = widget
-        index = max(0, self._layout.count() - 1)
-        self._layout.insertWidget(index, widget)
+        anchor = self.bubble(after_id) if after_id else None
+        index = self._layout.indexOf(anchor) if anchor is not None else -1
+        self._layout.insertWidget(index + 1 if index >= 0 else max(0, self._layout.count() - 1), widget)
         if follow:
             QTimer.singleShot(0, self._after_append)
 

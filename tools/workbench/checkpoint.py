@@ -244,6 +244,17 @@ def _dir_size_and_mtime(path: str) -> tuple[int, float]:
     return size, mtime
 
 
+def _workbench_origin(data: dict) -> tuple[str, ...] | None:
+    """None denotes a legacy unscoped run. A malformed binding must never match one."""
+    if 'workbench_origin' not in data:
+        return None
+    origin = data['workbench_origin']
+    if (isinstance(origin, list) and len(origin) == 3
+            and all(isinstance(value, str) and value for value in origin)):
+        return tuple(origin)
+    return ()
+
+
 class ShadowCheckpointManager:
     """WAL-backed shadow checkpoints under ``<local_data_dir>/ai_local/checkpoints/<run_id>/``.
 
@@ -272,9 +283,12 @@ class ShadowCheckpointManager:
         max_total_runs: int = MAX_CHECKPOINT_TOTAL_RUNS,
         max_total_bytes: int = MAX_CHECKPOINT_TOTAL_BYTES,
         active: bool = True,
+        workbench_origin: tuple[str, str, str] | None = None,
     ) -> None:
         safe_id = ''.join(ch for ch in str(run_id or '') if ch.isalnum() or ch in ('-', '_'))[:64] or 'run'
         self.run_id = safe_id
+        # Local scope only: workspace ID, conversation ID and the original user message ID.
+        self.workbench_origin = workbench_origin
         requested_ws = (
             os.path.realpath(os.path.abspath(str(workspace_dir)))
             if workspace_dir else ''
@@ -292,6 +306,7 @@ class ShadowCheckpointManager:
         self._bytes_used = 0
         self._status: str = 'active' if active else 'completed'
         self._pinned = False
+        self._completion_saved = False
         self._manifest_loaded = False
         self._manifest_corrupt = False
         self._manifest_run_id = ''
@@ -312,6 +327,7 @@ class ShadowCheckpointManager:
     def mark_active(self) -> None:
         """Pin this run so global pruning from any workspace cannot delete its backups."""
         with self._lock:
+            self._completion_saved = False
             self._status = 'active'
             if not self._pinned:
                 _pin_run_dir(self.root_dir, self.run_dir)
@@ -323,8 +339,13 @@ class ShadowCheckpointManager:
                     pass
 
     def mark_completed(self) -> None:
-        """Release active-run protection once the turn finishes (still pinned during rollback)."""
+        """Publish completion once. Host cleanup can retry if the first write failed."""
+        # The worker normally finishes this before the UI receives the result.
+        if self._completion_saved:
+            return
         with self._lock:
+            if self._completion_saved:
+                return
             if self._status == 'active':
                 self._status = 'completed'
             if self._pinned:
@@ -334,7 +355,8 @@ class ShadowCheckpointManager:
                 try:
                     self._save_manifest()
                 except OSError:
-                    pass
+                    return
+            self._completion_saved = True
 
     @property
     def is_active(self) -> bool:
@@ -355,6 +377,7 @@ class ShadowCheckpointManager:
                 self._manifest_corrupt = True
                 return
             self._manifest_loaded = True
+            self.workbench_origin = _workbench_origin(data)
             self._manifest_run_id = str(data.get('run_id') or '').strip()
             raw_ws = str(data.get('workspace_dir') or '').strip()
             persisted_ws = os.path.realpath(os.path.abspath(raw_ws)) if raw_ws else ''
@@ -393,6 +416,8 @@ class ShadowCheckpointManager:
             'bytes_used': self._bytes_used,
             'entries': [self._entries[k] for k in self._order if k in self._entries],
         }
+        if self.workbench_origin is not None:
+            payload['workbench_origin'] = self.workbench_origin
         fd, tmp = tempfile.mkstemp(prefix='.manifest-', suffix='.tmp', dir=self.run_dir)
         try:
             with os.fdopen(fd, 'w', encoding='utf-8') as stream:
@@ -898,6 +923,7 @@ class ShadowCheckpointManager:
                 found.append({
                     'run_id': str(data.get('run_id') or name),
                     'workspace_dir': rec_ws,
+                    'workbench_origin': _workbench_origin(data),
                     'status': str(data.get('status') or 'completed'),
                     'updated_at': str(data.get('updated_at') or ''),
                     'has_pending': bool(pending_files),
