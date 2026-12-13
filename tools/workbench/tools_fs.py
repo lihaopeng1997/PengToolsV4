@@ -395,11 +395,45 @@ def _read_file_impl(
     }
 
 
+def _search_files(workspace_dir, file_pattern, cancel_cb, *, extensions=None):
+    """Share glob matching, path validation and credential exclusions across search modes."""
+    glob = str(file_pattern or '').replace('\\', '/').lower()
+    if glob.startswith('./'):
+        glob = glob[2:]
+    match_path = '/' in glob
+    for root, dirs, files in os.walk(workspace_dir):
+        if cancel_cb and cancel_cb():
+            raise InterruptedError
+        dirs[:] = sorted(d for d in dirs if not d.startswith('.') and d not in IGNORED_DIR_NAMES
+                         and not os.path.isjunction(os.path.join(root, d)))
+        relative_root = os.path.relpath(root, workspace_dir)
+        for fname in sorted(files):
+            if cancel_cb and cancel_cb():
+                raise InterruptedError
+            ext = os.path.splitext(fname)[1].lower()
+            if extensions is not None and (ext not in extensions or fname.startswith('.')):
+                continue
+            if ext in DOCUMENT_EXTENSIONS or ext in IMAGE_EXTENSIONS:
+                continue
+            if ext not in WHITELIST_EXTENSIONS and not fname.startswith('.'):
+                continue
+            rel = fname if relative_root == '.' else os.path.join(relative_root, fname)
+            subject = rel.replace('\\', '/') if match_path else fname
+            if glob and not fnmatch.fnmatchcase(subject.lower(), glob):
+                if not (glob.startswith('**/') and fnmatch.fnmatchcase(subject.lower(), glob[3:])):
+                    continue
+            safe, path, _ = validate_path(rel, workspace_dir)
+            if safe and not _is_sensitive_credential_file(rel, path):
+                yield rel, path
+
+
 def _search_code_impl(
     pattern: str,
     workspace_dir: str,
     file_pattern: str = '',
     *,
+    mode: str = 'text',
+    symbol_index=None,
     offload_store=None,
     cancel_cb=None,
     conv_id: str = '',
@@ -408,6 +442,15 @@ def _search_code_impl(
     """在工作文件夹内递归搜索含 pattern 的文本文件行（超长单行截断，超 24KB 自动落盘外部化）。"""
     if not pattern:
         return {'ok': False, 'error': '搜索关键字不能为空'}
+
+    if mode != 'text':
+        from .symbol_index import EXTENSIONS, SymbolIndex
+        index = symbol_index if symbol_index is not None else SymbolIndex()
+        candidates = _search_files(workspace_dir, file_pattern, cancel_cb, extensions=EXTENSIONS)
+        try:
+            return index.search(pattern, mode, candidates, cancel_cb)
+        except InterruptedError:
+            return {'ok': False, 'code': 'CANCELLED', 'error': '搜索已取消'}
 
     try:
         regex = re.compile(pattern, re.IGNORECASE)
@@ -422,74 +465,49 @@ def _search_code_impl(
     from tools.text_file_codec import decode_text_bytes, MAX_SEARCH_TEXT_FILE_SIZE
 
     results = []
-    glob = str(file_pattern or '').replace('\\', '/').lower()
-    if glob.startswith('./'):
-        glob = glob[2:]
-    match_path = '/' in glob
     raw_lines_for_offload: list[str] = []
     raw_bytes_total = 0
     truncated_line_count = 0
     limit_reached = False
     try:
-        for root, dirs, files in os.walk(workspace_dir):
-            dirs[:] = sorted(d for d in dirs if not d.startswith('.') and d not in IGNORED_DIR_NAMES)
-            relative_root = os.path.relpath(root, workspace_dir)
-            if cancel_cb and cancel_cb():
-                return {'ok': False, 'code': 'CANCELLED', 'error': '搜索已取消'}
-            for fname in sorted(files):
-                if cancel_cb and cancel_cb():
-                    return {'ok': False, 'code': 'CANCELLED', 'error': '搜索已取消'}
-                ext = os.path.splitext(fname)[1].lower()
-                if ext in DOCUMENT_EXTENSIONS or ext in IMAGE_EXTENSIONS:
+        for rel_candidate, resolved_candidate in _search_files(workspace_dir, file_pattern, cancel_cb):
+            try:
+                size = os.path.getsize(resolved_candidate)
+                if size > MAX_SEARCH_TEXT_FILE_SIZE:
                     continue
-                if ext not in WHITELIST_EXTENSIONS and not fname.startswith('.'):
+                with open(resolved_candidate, 'rb') as bf:
+                    raw = bf.read(size + 1)
+                if len(raw) != size:
                     continue
-                rel_candidate = fname if relative_root == '.' else os.path.join(relative_root, fname)
-                subject = rel_candidate.replace('\\', '/') if match_path else fname
-                if glob and not fnmatch.fnmatchcase(subject.lower(), glob):
-                    if not (glob.startswith('**/') and fnmatch.fnmatchcase(subject.lower(), glob[3:])):
-                        continue
-                try:
-                    safe, resolved_candidate, _ = validate_path(rel_candidate, workspace_dir)
-                    if not safe or _is_sensitive_credential_file(rel_candidate, resolved_candidate):
-                        continue
-                    size = os.path.getsize(resolved_candidate)
-                    if size > MAX_SEARCH_TEXT_FILE_SIZE:
-                        continue
-                    with open(resolved_candidate, 'rb') as bf:
-                        raw = bf.read(size + 1)
-                    if len(raw) != size:
-                        continue
-                    decoded = decode_text_bytes(raw, filename=fname, max_size=MAX_SEARCH_TEXT_FILE_SIZE)
-                    if not decoded.get('ok') or decoded.get('binary'):
-                        continue
-                    text = decoded.get('text', '')
-                    for lineno, line in enumerate(text.splitlines(), 1):
-                        if lineno % 128 == 0 and cancel_cb and cancel_cb():
-                            return {'ok': False, 'code': 'CANCELLED', 'error': '搜索已取消'}
-                        if regex.search(line):
-                            if len(results) >= 200:
-                                limit_reached = True
-                                break
-                            rel = rel_candidate
-                            raw_entry = f'{rel}:{lineno}: {line}'
-                            raw_bytes_total += len(raw_entry.encode('utf-8', errors='ignore')) + 1
-                            raw_lines_for_offload.append(raw_entry)
-                            capped_line, did_trunc = truncate_long_lines(
-                                line, max_line_chars=MAX_SINGLE_LINE_CHARS,
-                            )
-                            truncated_line_count += did_trunc
-                            results.append({
-                                'file': rel,
-                                'line': lineno,
-                                'text': capped_line,
-                            })
-                    if limit_reached:
-                        break
-                except OSError:
+                decoded = decode_text_bytes(raw, filename=os.path.basename(rel_candidate), max_size=MAX_SEARCH_TEXT_FILE_SIZE)
+                if not decoded.get('ok') or decoded.get('binary'):
                     continue
-            if limit_reached:
-                break
+                text = decoded.get('text', '')
+                for lineno, line in enumerate(text.splitlines(), 1):
+                    if lineno % 128 == 0 and cancel_cb and cancel_cb():
+                        return {'ok': False, 'code': 'CANCELLED', 'error': '搜索已取消'}
+                    if regex.search(line):
+                        if len(results) >= 200:
+                            limit_reached = True
+                            break
+                        raw_entry = f'{rel_candidate}:{lineno}: {line}'
+                        raw_bytes_total += len(raw_entry.encode('utf-8', errors='ignore')) + 1
+                        raw_lines_for_offload.append(raw_entry)
+                        capped_line, did_trunc = truncate_long_lines(
+                            line, max_line_chars=MAX_SINGLE_LINE_CHARS,
+                        )
+                        truncated_line_count += did_trunc
+                        results.append({
+                            'file': rel_candidate,
+                            'line': lineno,
+                            'text': capped_line,
+                        })
+                if limit_reached:
+                    break
+            except OSError:
+                continue
+    except InterruptedError:
+        return {'ok': False, 'code': 'CANCELLED', 'error': '搜索已取消'}
     except OSError as e:
         return {'ok': False, 'error': f'搜索失败: {e}'}
 

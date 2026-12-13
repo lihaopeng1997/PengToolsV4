@@ -71,11 +71,13 @@ TOOL_SCHEMAS = [
     },
     {
         'name': 'search_code',
-        'description': '在工作文件夹内按关键字或正则搜索文件内容',
+        'description': '搜索文件内容，或按标识符定位代码定义和引用候选，返回相对路径和行号',
         'parameters': {
             'type': 'object',
             'properties': {
-                'pattern': {'type': 'string', 'description': '搜索关键字或正则'},
+                'pattern': {'type': 'string', 'description': '文本模式用正则，符号模式用区分大小写的名称。definitions 还支持 类名.方法名 或 * 配合 file_pattern 查大纲'},
+                'mode': {'type': 'string', 'enum': ['text', 'definitions', 'references'],
+                         'description': '默认 text。definitions 查定义，references 查同名引用候选'},
                 'file_pattern': {'type': 'string', 'description': '文件名或工作区相对路径过滤，如 *.py 或 src/*.py（可选）'},
             },
             'required': ['pattern'],
@@ -577,6 +579,12 @@ def build_tool_system_prompt(
         else None
     )
     extra_rules: list[str] = []
+    if effective_allowed is None or 'search_code' in effective_allowed:
+        extra_rules.append(
+            '定位类、方法时优先 search_code(pattern="名称", mode="definitions")，查同名引用用 references。'
+            '支持 Python、Java、JS/TS、Vue 脚本和 MyBatis XML。候选需用 read_file 核对，不能据同名认定调用关系。'
+            '结果截断时用 file_pattern 缩小范围，查不到时可改用 text。'
+        )
     if effective_allowed is None or bool(effective_allowed & {'write_file', 'edit_file', 'multi_edit', 'delete_file', 'create_ppt', 'run_svn'}):
         extra_rules.append('写入、编辑（edit_file/multi_edit）、删除文件、生成 PPT（create_ppt）和 SVN 提交遵循用户预览确认；同任务获授权的同一文件可继续写入。')
     if effective_allowed is None or 'write_file' in effective_allowed:

@@ -90,8 +90,11 @@ def execute_tool(
     *,
     confirm_file_cb=None,
     checkpoint: ShadowCheckpointManager | None = None,
+    symbol_index=None,
+    source_review=None,
 ) -> dict:
     """执行单个工具，返回结果字典（始终含 ok 字段）。"""
+    prepare_review = source_review.prepare if source_review is not None else review_change
     if cancel_cb and cancel_cb():
         return {'ok': False, 'error': '任务已取消'}
     if tool == 'list_dir':
@@ -118,6 +121,8 @@ def execute_tool(
             args.get('pattern', ''),
             workspace_dir,
             args.get('file_pattern', ''),
+            mode=args.get('mode', 'text'),
+            symbol_index=symbol_index,
             cancel_cb=cancel_cb,
         )
     elif tool == 'write_file':
@@ -174,7 +179,7 @@ def execute_tool(
             diff = f'完整新内容：\n{updated_content}'
         title = f"确认{'追加' if append and existed else '写入'}文件: {path}"
         before = previous['_raw'] if existed else None
-        review = review_change(resolved, before, prepared_bytes, append=append)
+        review = prepare_review(resolved, before, prepared_bytes, append=append)
         if cancel_cb and cancel_cb():
             return {'ok': False, 'error': '任务已取消，未写入文件'}
         try:
@@ -246,7 +251,7 @@ def execute_tool(
             fromfile=f'a/{path}',
             tofile=f'b/{path}',
         ))
-        review = review_change(resolved, previous['_raw'], planned)
+        review = prepare_review(resolved, previous['_raw'], planned)
         diff = review.preview(diff)
         if cancel_cb and cancel_cb():
             return {'ok': False, 'error': '任务已取消，未编辑文件'}
@@ -318,7 +323,7 @@ def execute_tool(
             fromfile=f'a/{path}',
             tofile=f'b/{path}',
         ))
-        review = review_change(resolved, previous['_raw'], planned)
+        review = prepare_review(resolved, previous['_raw'], planned)
         diff = review.preview(diff)
         if cancel_cb and cancel_cb():
             return {'ok': False, 'error': '任务已取消，未编辑文件'}
@@ -358,7 +363,7 @@ def execute_tool(
             fingerprint = _file_fingerprint(resolved)
             if not fingerprint[0]:
                 return {'ok': False, 'error': f'文件不存在: {path}'}
-            previous = _read_complete_file_impl(path, workspace_dir)
+            previous = _read_complete_file_impl(path, workspace_dir, include_raw=source_review is not None)
             if previous.get('ok'):
                 old_content = str(previous.get('content') or '')
                 diff = ''.join(difflib.unified_diff(
@@ -383,6 +388,10 @@ def execute_tool(
                 diff = '\n'.join(meta_lines)
         except OSError:
             return {'ok': False, 'error': '无法验证目标文件状态'}
+        review = None
+        if source_review is not None and previous.get('ok'):
+            review = source_review.prepare(resolved, previous['_raw'], None)
+            diff = review.preview(diff)
         if cancel_cb and cancel_cb():
             return {'ok': False, 'error': '任务已取消，未删除文件'}
         try:
@@ -396,12 +405,13 @@ def execute_tool(
         ok, confirmed_path, err = validate_path(path, workspace_dir)
         if not ok or confirmed_path != resolved:
             return {'ok': False, 'error': err or '确认后目标路径已变化，拒绝删除'}
-        return _delete_file_impl(
+        result = _delete_file_impl(
             path, workspace_dir,
             expected_fingerprint=fingerprint,
             cancel_cb=cancel_cb,
             checkpoint=checkpoint,
         )
+        return review.attach(result, workspace_dir) if review else result
     elif tool == 'run_test':
         if confirm_cb is None:
             return {'ok': False, 'error': '运行测试可能新增或修改文件，需要用户确认'}
@@ -520,6 +530,9 @@ class ProgrammingToolRegistry:
             confirm_file_cb=confirm_file_cb,
         )
         self._path_grants = PathGrantMap()
+        self._symbol_index = None
+        self.java_review = None
+        self.web_review = None
         self.checkpoint = checkpoint
         self.offload_store = offload_store if offload_store is not None else OutputOffloadStore()
         self.cancellation = cancellation or CancellationToken()
@@ -564,6 +577,9 @@ class ProgrammingToolRegistry:
 
     def spec_for(self, name: str):
         return self._specs.get(str(name or '').strip())
+
+    def review_notes(self):
+        return ''.join(review.notes(self._symbol_index) for review in (self.java_review, self.web_review) if review)
 
     def specs(self):
         return tuple(self._specs.values())
@@ -788,6 +804,22 @@ class ProgrammingToolRegistry:
 
         try:
             options: dict[str, Any] = {'checkpoint': self.checkpoint}
+            if (changes_file or call.name == 'delete_file') and 'search_code' in self._allowed_tool_names:
+                if target_rel.lower().endswith(('.java', '.xml')):
+                    if self.java_review is None:
+                        from .java_review import JavaReview
+                        self.java_review = JavaReview(self.workspace_dir, cancellation.is_cancelled)
+                    options['source_review'] = self.java_review
+                elif target_rel.lower().endswith(('.vue', '.ts', '.tsx', '.js', '.jsx')):
+                    if self.web_review is None:
+                        from .web_review import WebReview
+                        self.web_review = WebReview(self.workspace_dir, cancellation.is_cancelled)
+                    options['source_review'] = self.web_review
+            if call.name == 'search_code' and args.get('mode', 'text') != 'text':
+                if self._symbol_index is None:
+                    from .symbol_index import SymbolIndex
+                    self._symbol_index = SymbolIndex()
+                options['symbol_index'] = self._symbol_index
             if confirm_file is not None:
                 options['confirm_file_cb'] = confirm_file
             for _ in range(2 if confirm_file is not None else 1):
@@ -814,6 +846,10 @@ class ProgrammingToolRegistry:
                 self._path_grants.advance_after_write(context.run_id, grant_key, result['after_sha256'])
             elif not result.get('ok'):
                 self._path_grants.clear(grant_key)
+        if self._symbol_index is not None and result.get('ok') and call.name in _WORKSPACE_FILE_CHANGES:
+            safe, path, _ = validate_path(result.get('path') or target_rel, self.workspace_dir)
+            if safe:
+                self._symbol_index.invalidate(path)
         output = result.get('output')
         if call.name == 'run_test':
             output = '\n'.join(part for part in (
@@ -837,7 +873,10 @@ class ProgrammingToolRegistry:
             'action': result.get('action'),
             'recovery_degraded': result.get('recovery_degraded'),
             'recovery_warning': result.get('recovery_warning'),
+            'symbol_search': result.get('symbol_search'),
             'python_review': result.get('python_review'),
+            'java_review': result.get('java_review'),
+            'web_review': result.get('web_review'),
             'match_stage': result.get('match_stage'),
             'match_stages': result.get('match_stages'),
             'nearest_candidates': result.get('nearest_candidates'),
@@ -1236,6 +1275,7 @@ class WorkbenchHooks:
         track_tasks: bool = True,
         prior_messages=(),
         checkpoint=None,
+        review_notes=None,
     ) -> None:
         from tools.agent_core import DefaultHarnessHooks
 
@@ -1246,6 +1286,7 @@ class WorkbenchHooks:
         self.html_targets = html_targets
         self.user_prompt = user_prompt
         self.tasks = TaskProgress.for_turn(user_prompt if track_tasks else '', prior_messages, checkpoint)
+        self.review_notes = review_notes
         self._failed_calls: dict[tuple[str, bytes], int] = {}
         self._failed_tests: set[bytes] = set()
         self.verifier_id = str(verifier_id or '').strip() or None
@@ -1360,6 +1401,10 @@ class WorkbenchHooks:
     def verify_completion(self, final_text: str, results, ctx, *, question: str = '', verification=None):
         from tools.agent_core import VerifyOutcome
 
+        def reviewed(text):
+            notes = self.review_notes() if self.review_notes else ''
+            return append_review_notes(text, results, self.workspace_dir) + notes
+
         review_summary = ''
         if self.tasks.items:
             done, details = self.tasks.summary(self.workspace_dir)
@@ -1368,7 +1413,7 @@ class WorkbenchHooks:
                 if not self.tasks.manual_answer(final_text, done):
                     return VerifyOutcome(
                         accepted=False,
-                        final_text=append_review_notes(review_summary, results, self.workspace_dir),
+                        final_text=reviewed(review_summary),
                         retry_feedback=review_summary + ' 请核对原始要求和实际回执，仅在授权范围内补齐遗漏。'
                                        '遇到阻碍请如实说明，不要重复已成功的操作。',
                         error_code='WORKBENCH_UNVERIFIED',
@@ -1380,27 +1425,26 @@ class WorkbenchHooks:
         if problem:
             return VerifyOutcome(
                 accepted=False,
-                final_text=append_review_notes('未能核实模型的完成声明。' + problem, results, self.workspace_dir),
+                final_text=reviewed('未能核实模型的完成声明。' + problem),
                 retry_feedback=problem + ' 请根据本轮实际回执更正回答。未执行或未通过的步骤请明确说明，不能声称完成。'
                                '不要重复已经成功的操作，不得扩大用户授权范围。',
                 error_code='WORKBENCH_UNVERIFIED',
             )
         if review_summary:
             final_text = review_summary + '\n\n' + final_text
-        final_text = append_review_notes(final_text, results, self.workspace_dir)
         if self.html_targets is None:
-            return VerifyOutcome(accepted=True, final_text=final_text)
+            return VerifyOutcome(accepted=True, final_text=reviewed(final_text))
         delivered, detail = _check_html_delivery(
             self.workspace_dir, self.html_targets, results, prior_writes=self.tasks.prior_writes,
         )
         if not delivered:
             return VerifyOutcome(
                 accepted=False,
-                final_text=append_review_notes(detail, results, self.workspace_dir),
+                final_text=reviewed(detail),
                 retry_feedback=detail + ' 请核对磁盘进度后完成交付，保留已经写入的内容。',
                 error_code='ARTIFACT_INCOMPLETE',
             )
-        return VerifyOutcome(accepted=True, final_text=(final_text + '\n\n' + detail).strip())
+        return VerifyOutcome(accepted=True, final_text=(reviewed(final_text) + '\n\n' + detail).strip())
 
 
 def run_agent_loop(
@@ -1877,6 +1921,7 @@ def _run_workbench_turn_body(
         track_tasks=tools_enabled,
         prior_messages=prior_messages,
         checkpoint=checkpoint,
+        review_notes=registry.review_notes,
     )
     inferred_window = 128_000
     if context_planner is None:

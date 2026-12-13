@@ -204,8 +204,13 @@ class _StepGroup(QFrame):
         # A repeated ID in this task replays the cached result, not another operation.
         if call_id and call_id in self._live_steps:
             return
-        row = ToolStepLine(name, _tool_step_target(name, arguments), state, seconds=None,
-                           label=_STEP_LABELS.get(str(name or ''), ''))
+        label = _STEP_LABELS.get(str(name or ''), '')
+        if name == 'search_code' and isinstance(arguments, dict):
+            if arguments.get('mode') == 'definitions':
+                label = '查找定义' if self._zh else 'Find definitions'
+            elif arguments.get('mode') == 'references':
+                label = '查找引用候选' if self._zh else 'Find possible references'
+        row = ToolStepLine(name, _tool_step_target(name, arguments), state, seconds=None, label=label)
         self.body_layout.addWidget(row)
         if self._live:
             self._live_steps[call_id or uuid.uuid4().hex] = row
