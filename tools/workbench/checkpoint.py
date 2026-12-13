@@ -818,6 +818,20 @@ class ShadowCheckpointManager:
                 and self._entries[k].get('state') == 'pending'
             )
 
+    def committed_changes(self, workspace_dir: str, origin: tuple[str, str, str]) -> tuple:
+        """Snapshot scoped, completed writes only. The caller must still verify current disk bytes."""
+        with self._lock:
+            if (not self.has_valid_backup(expected_workspace_dir=workspace_dir)
+                    or self.workbench_origin != origin or self._status != 'completed'):
+                return ()
+            return tuple(
+                (entry['rel_path'], entry['before_sha256'], entry['last_after_sha256'])
+                for entry in self._entries.values()
+                if entry.get('state') == 'committed' and entry.get('committed_once') is True
+                and not entry.get('restored') and isinstance(entry.get('rel_path'), str)
+                and 'before_sha256' in entry and 'last_after_sha256' in entry
+            )
+
     def has_valid_backup(self, *, expected_workspace_dir: str | None = None) -> bool:
         """Return True iff the manifest, workspace binding, and every unrestored backup are intact on disk."""
         with self._lock:

@@ -271,6 +271,9 @@ def _clean_message(raw) -> dict | None:
     if role == 'assistant':
         if raw.get('verification_failed') is True:
             cleaned['verification_failed'] = True
+        resume = raw.get('checklist_resume')
+        if isinstance(resume, str) and len(resume) == 64 and all(c in '0123456789abcdef' for c in resume):
+            cleaned['checklist_resume'] = resume
         cp_run_id = raw.get('checkpoint_run_id')
         if isinstance(cp_run_id, str) and cp_run_id.strip():
             cleaned['checkpoint_run_id'] = cp_run_id.strip()[:64]

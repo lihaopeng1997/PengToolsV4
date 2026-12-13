@@ -92,12 +92,18 @@ def _skill_uses_html_verifier(skill_snapshot) -> bool:
     )
 
 
+_CONTINUE = re.compile(
+    r'(?:请)?(?:继续(?:执行|处理|完成)?(?:上次|之前|刚才)?(?:未完成的?)?(?:任务|工作)?|接着做|续做|continue|resume)[吧。.!！\s]*',
+    re.I,
+)
+
+
 def _html_delivery_request(question, messages, skill_snapshot):
     """Return explicit output paths (possibly unnamed), or None for conversation."""
     candidates = [question, *(m.get('content') for m in reversed(messages) if m.get('role') == 'user')]
     for candidate in candidates:
         prompt = re.split(r'\n\n(?:以下是|The following are|Attached workspace images|<workspace_reference_context>|<project_reference_context>)', str(candidate or ''), maxsplit=1)[0].strip()
-        if prompt and not re.fullmatch(r'(?:请)?(?:继续|接着做|continue)[吧。.!！\s]*', prompt, re.I):
+        if prompt and not _CONTINUE.fullmatch(prompt):
             break
     else:
         return None
@@ -126,9 +132,10 @@ def _html_delivery_request(question, messages, skill_snapshot):
     return tuple(dict.fromkeys(quoted or bare for quoted, bare in paths))
 
 
-def _check_html_delivery(workspace, targets, results):
-    receipts = {}
+def _check_html_delivery(workspace, targets, results, *, prior_writes=None):
     expected = {os.path.normcase(os.path.normpath(path)): path for path in targets}
+    receipts = {key: (data['path'], data['after_sha256']) for key, data in (prior_writes or {}).items()
+                if key.endswith(('.html', '.htm')) and (not expected or key in expected)}
     for result in results:
         if not result.ok or not result.limits.get('file_change_committed') or not isinstance(result.data, dict):
             continue
@@ -187,14 +194,19 @@ _REFERENCE = re.compile(
     r'不是|并非|不代表|不表示|不能声称|不会声称|不一定|'
     r'\b(?:example|if|would|could|should|will|previously)\b', re.I,
 )
-_FILE_TOKEN = re.compile(r'[\x60"“]([^\x60"”\r\n]+?\.\w+)[\x60"”]|(?<![a-zA-Z0-9_./\\-])([a-zA-Z0-9_./\\-]+\.[a-zA-Z0-9]+)')
+_QUOTED_PATH = r'[\x60"“]([^\x60"”\r\n]+?\.\w+)[\x60"”]'
+_FILE_TOKEN = re.compile(_QUOTED_PATH + r'|(?<![a-zA-Z0-9_./\\-])([a-zA-Z0-9_./\\-]+\.[a-zA-Z0-9]+)')
+_COMMAND_PATH = re.compile(_QUOTED_PATH + r'|(?<![\w./\\-])([\w./\\-]+\.[a-zA-Z][a-zA-Z0-9]*)')
 
 
-def _named_files(clause: str) -> set[str]:
+def _named_files(clause: str, *, command: bool = False) -> set[str]:
+    # Explicit file commands can name Unicode paths and other source extensions.
+    # Keep prose completion claims restricted to known types to avoid incidental matches.
+    pattern = _COMMAND_PATH if command else _FILE_TOKEN
     paths = set()
-    for quoted, bare in _FILE_TOKEN.findall(clause):
+    for quoted, bare in pattern.findall(clause):
         path = quoted or bare
-        if os.path.splitext(path)[1].lower() in WHITELIST_EXTENSIONS | {'.pptx'}:
+        if command or os.path.splitext(path)[1].lower() in WHITELIST_EXTENSIONS | {'.pptx'}:
             paths.add(os.path.normcase(os.path.normpath(path)))
     return paths
 
@@ -236,13 +248,30 @@ def _completion_claims(question: str, answer: str) -> tuple[bool, set[str], bool
     return change, targets, passed, ran
 
 
-def _completion_problem(workspace, question, answer, results, *, unresolved_tests=False):
-    """Only host receipts are evidence. Historical messages and model text cannot attest success."""
+def _write_problem(workspace, data):
+    ok, path, _ = validate_path(data['path'], workspace)
+    if not ok or _is_sensitive_credential_file(data['path'], path):
+        return '文件路径已失效，无法核实变更。'
+    try:
+        if data['tool'] == 'delete_file':
+            if os.path.lexists(path):
+                return '已删除的文件再次出现，请重新核对。'
+        else:
+            expected = data.get('after_sha256')
+            if not expected or _file_fingerprint(path) != (True, expected):
+                return '文件已变化、已删除或无法核对，请重新读取。'
+    except OSError:
+        return '无法读取变更后的文件，请重新核对。'
+    return ''
+
+
+def _completion_problem(workspace, question, answer, results, *, unresolved_tests=False, prior_writes=None):
+    """Only host receipts and rechecked local checkpoints can attest success."""
     change, targets, passed, ran = _completion_claims(question, answer)
     if not (change or passed or ran):
         return ''
-    writes = {}
-    original = {}
+    writes = dict(prior_writes or {})
+    original = {key: data['before_sha256'] for key, data in writes.items()}
     last_write = -1
     last_test = None
     for index, result in enumerate(results):
@@ -279,19 +308,9 @@ def _completion_problem(workspace, question, answer, results, *, unresolved_test
             return '本轮只删除了文件，未核实所述的写入或更新。'
     if change or passed:
         for data in writes.values():
-            ok, path, _ = validate_path(data['path'], workspace)
-            if not ok or _is_sensitive_credential_file(data['path'], path):
-                return '文件路径已失效，无法核实变更。'
-            try:
-                if data['tool'] == 'delete_file':
-                    if os.path.lexists(path):
-                        return '已删除的文件再次出现，请重新核对。'
-                else:
-                    expected = data.get('after_sha256')
-                    if not expected or _file_fingerprint(path) != (True, expected):
-                        return '文件已变化、已删除或无法核对，请重新读取。'
-            except OSError:
-                return '无法读取变更后的文件，请重新核对。'
+            issue = _write_problem(workspace, data)
+            if issue:
+                return issue
     if passed or ran:
         if not last_test or type(last_test[2]) is not int:
             return '本轮没有可核对的测试退出码。'

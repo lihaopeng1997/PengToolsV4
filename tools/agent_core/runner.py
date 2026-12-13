@@ -920,6 +920,8 @@ class AgentRunner:
                     return budget_result(reason)
 
                 input_repr = self.system_prompt if system_prompt is None else str(system_prompt)
+                if isinstance(before, BeforeTurnOutcome) and before.prompt_suffix:
+                    input_repr += "\n\n" + before.prompt_suffix
                 output_limit = run_budget.limits.max_output_tokens
                 remaining_output = (
                     None if output_limit is None else max(0, output_limit - run_budget.output_tokens)

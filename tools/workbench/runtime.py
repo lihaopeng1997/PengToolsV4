@@ -17,6 +17,7 @@ from tools.agent_core.token_estimator import infer_context_window_tokens
 from tools.app_logging import get_logger, log_failure
 from tools.sql_guard import redact_error
 
+from .change_review import append_review_notes, review_change
 from .checkpoint import PathGrantMap, ShadowCheckpointManager
 from .edit_engine import apply_multi_edit, apply_single_edit
 from .prompt_builder import (
@@ -55,6 +56,7 @@ from .sandbox import (
     _now,
     validate_path,
 )
+from .task_progress import TaskProgress, resume_key
 from .tools_exec import _run_svn_impl, _run_test_impl
 from .tools_fs import (
     _delete_file_impl,
@@ -137,7 +139,7 @@ def execute_tool(
             encoding = 'utf-8'
             newline = os.linesep
             if existed:
-                previous = _read_complete_file_impl(path, workspace_dir, include_raw=append)
+                previous = _read_complete_file_impl(path, workspace_dir, include_raw=True)
                 if not previous.get('ok'):
                     return {'ok': False, 'error': '无法读取完整原文件，拒绝写入'}
                 if previous['sha256'] != fingerprint[1]:
@@ -171,10 +173,12 @@ def execute_tool(
         if not diff and old_content != updated_content:
             diff = f'完整新内容：\n{updated_content}'
         title = f"确认{'追加' if append and existed else '写入'}文件: {path}"
+        before = previous['_raw'] if existed else None
+        review = review_change(resolved, before, prepared_bytes, append=append)
         if cancel_cb and cancel_cb():
             return {'ok': False, 'error': '任务已取消，未写入文件'}
         try:
-            preview = diff or '文件内容没有变化。'
+            preview = review.preview(diff or '文件内容没有变化。')
             if confirm_file_cb is not None:
                 relative = os.path.normcase(os.path.relpath(resolved, os.path.realpath(workspace_dir)))
                 confirmed = bool(confirm_file_cb(title, preview, relative, fingerprint))
@@ -189,7 +193,7 @@ def execute_tool(
         ok, confirmed_path, err = validate_path(path, workspace_dir)
         if not ok or confirmed_path != resolved:
             return {'ok': False, 'error': err or '确认后目标路径已变化，拒绝写入'}
-        return _write_file_impl(
+        result = _write_file_impl(
             path, content, workspace_dir,
             expected_fingerprint=fingerprint,
             prepared_bytes=prepared_bytes,
@@ -197,6 +201,7 @@ def execute_tool(
             cancel_cb=cancel_cb,
             checkpoint=checkpoint,
         )
+        return review.attach(result, workspace_dir)
     elif tool == 'edit_file':
         path = str(args.get('path', '') or '')
         old_str = args.get('old_str', '')
@@ -212,7 +217,7 @@ def execute_tool(
             fingerprint = _file_fingerprint(resolved)
             if not fingerprint[0]:
                 return {'ok': False, 'error': f'文件不存在: {path}'}
-            previous = _read_complete_file_impl(path, workspace_dir)
+            previous = _read_complete_file_impl(path, workspace_dir, include_raw=True)
             if not previous.get('ok'):
                 return {'ok': False, 'error': '无法读取完整原文件，拒绝编辑'}
             if previous['sha256'] != fingerprint[1]:
@@ -230,10 +235,10 @@ def execute_tool(
                 out['nearest_candidates'] = list(attempt.nearest_candidates)
             return out
         try:
-            output_size = len(attempt.updated_source.encode(encoding, errors='strict'))
+            planned = attempt.updated_source.encode(encoding, errors='strict')
         except (UnicodeError, LookupError):
             return {'ok': False, 'error': '编辑内容无法用原文件编码安全保存'}
-        if output_size > MAX_FILE_SIZE:
+        if len(planned) > MAX_FILE_SIZE:
             return {'ok': False, 'error': f'编辑后文件超过 {MAX_FILE_SIZE // 1024}KB 限制'}
         diff = attempt.unified_diff or ''.join(difflib.unified_diff(
             old_content.splitlines(keepends=True),
@@ -241,6 +246,8 @@ def execute_tool(
             fromfile=f'a/{path}',
             tofile=f'b/{path}',
         ))
+        review = review_change(resolved, previous['_raw'], planned)
+        diff = review.preview(diff)
         if cancel_cb and cancel_cb():
             return {'ok': False, 'error': '任务已取消，未编辑文件'}
         try:
@@ -259,12 +266,13 @@ def execute_tool(
         ok, confirmed_path, err = validate_path(path, workspace_dir)
         if not ok or confirmed_path != resolved:
             return {'ok': False, 'error': err or '确认后目标路径已变化，拒绝编辑'}
-        return _edit_file_impl(
+        result = _edit_file_impl(
             path, old_str, new_str, workspace_dir,
             expected_fingerprint=fingerprint,
             cancel_cb=cancel_cb,
             checkpoint=checkpoint,
         )
+        return review.attach(result, workspace_dir)
     elif tool == 'multi_edit':
         path = str(args.get('path', '') or '')
         edits = args.get('edits')
@@ -279,7 +287,7 @@ def execute_tool(
             fingerprint = _file_fingerprint(resolved)
             if not fingerprint[0]:
                 return {'ok': False, 'error': f'文件不存在: {path}'}
-            previous = _read_complete_file_impl(path, workspace_dir)
+            previous = _read_complete_file_impl(path, workspace_dir, include_raw=True)
             if not previous.get('ok'):
                 return {'ok': False, 'error': '无法读取完整原文件，拒绝编辑'}
             if previous['sha256'] != fingerprint[1]:
@@ -299,10 +307,10 @@ def execute_tool(
                 out['nearest_candidates'] = list(attempt.nearest_candidates)
             return out
         try:
-            output_size = len(attempt.updated_source.encode(encoding, errors='strict'))
+            planned = attempt.updated_source.encode(encoding, errors='strict')
         except (UnicodeError, LookupError):
             return {'ok': False, 'error': '编辑内容无法用原文件编码安全保存'}
-        if output_size > MAX_FILE_SIZE:
+        if len(planned) > MAX_FILE_SIZE:
             return {'ok': False, 'error': f'编辑后文件超过 {MAX_FILE_SIZE // 1024}KB 限制'}
         diff = attempt.unified_diff or ''.join(difflib.unified_diff(
             old_content.splitlines(keepends=True),
@@ -310,6 +318,8 @@ def execute_tool(
             fromfile=f'a/{path}',
             tofile=f'b/{path}',
         ))
+        review = review_change(resolved, previous['_raw'], planned)
+        diff = review.preview(diff)
         if cancel_cb and cancel_cb():
             return {'ok': False, 'error': '任务已取消，未编辑文件'}
         try:
@@ -328,12 +338,13 @@ def execute_tool(
         ok, confirmed_path, err = validate_path(path, workspace_dir)
         if not ok or confirmed_path != resolved:
             return {'ok': False, 'error': err or '确认后目标路径已变化，拒绝编辑'}
-        return _multi_edit_impl(
+        result = _multi_edit_impl(
             path, edits, workspace_dir,
             expected_fingerprint=fingerprint,
             cancel_cb=cancel_cb,
             checkpoint=checkpoint,
         )
+        return review.attach(result, workspace_dir)
     elif tool == 'delete_file':
         path = str(args.get('path', '') or '')
         if confirm_cb is None:
@@ -826,6 +837,7 @@ class ProgrammingToolRegistry:
             'action': result.get('action'),
             'recovery_degraded': result.get('recovery_degraded'),
             'recovery_warning': result.get('recovery_warning'),
+            'python_review': result.get('python_review'),
             'match_stage': result.get('match_stage'),
             'match_stages': result.get('match_stages'),
             'nearest_candidates': result.get('nearest_candidates'),
@@ -836,6 +848,7 @@ class ProgrammingToolRegistry:
             'end_line': result.get('end_line'),
             'total_lines': result.get('total_lines'),
             'truncated': result.get('truncated'),
+            'document_truncated': result.get('document_truncated'),
             'next_offset': result.get('next_offset'),
             'next_line': result.get('next_line'),
         }
@@ -1220,6 +1233,9 @@ class WorkbenchHooks:
         html_targets: tuple[str, ...] | None = None,
         verifier_id: str | None = None,
         user_prompt: str = '',
+        track_tasks: bool = True,
+        prior_messages=(),
+        checkpoint=None,
     ) -> None:
         from tools.agent_core import DefaultHarnessHooks
 
@@ -1229,11 +1245,28 @@ class WorkbenchHooks:
         self.plan_approved = False
         self.html_targets = html_targets
         self.user_prompt = user_prompt
+        self.tasks = TaskProgress.for_turn(user_prompt if track_tasks else '', prior_messages, checkpoint)
         self._failed_calls: dict[tuple[str, bytes], int] = {}
         self._failed_tests: set[bytes] = set()
         self.verifier_id = str(verifier_id or '').strip() or None
 
     def before_turn(self, turn_index: int, ctx):
+        if self.tasks.items:
+            from tools.agent_core import BeforeTurnOutcome
+
+            done, details = self.tasks.summary()
+            manual_hint = (
+                '待人工核对的条目请按原序号逐条给出结果或说明限制，不可宣称全部完成。'
+                if self.tasks.manual else ''
+            )
+            resume_hint = (
+                '正在续做原清单。已核实的写入不要重复，重新修改前先读取当前内容。读取和测试需重新核实。'
+                if self.tasks.resumed else ''
+            )
+            return BeforeTurnOutcome(prompt_suffix=(
+                f'本轮清单操作回执 {done}/{self.tasks.total}（按用户列表序号）：{details}。'
+                '请逐项核对，未获授权的操作不可执行，有阻碍请说明。回执不代表内容质量。' + manual_hint + resume_hint
+            ))
         return None
 
     def format_repair_hint(self, error, allowed_tools: frozenset[str]) -> str:
@@ -1272,6 +1305,12 @@ class WorkbenchHooks:
                 _compact_tool_result(ok=False, code='REPEATED_TOOL_FAILURE', data=None),
                 payload={'stop_run': True, 'stop_error': 'REPEATED_TOOL_FAILURE'},
             )
+        if (self.tasks.resumed and call.name in _WORKSPACE_FILE_CHANGES
+                and self.tasks.needs_reread(call.arguments.get('path'), self.workspace_dir)):
+            return HookDecision.deny_with_result(_compact_tool_result(
+                ok=False, code='RESUME_READ_REQUIRED',
+                data={'ok': False, 'tool': call.name, 'error': '此文件需要重新核对。不要重复操作，如需改动请先读取当前内容。'},
+            ))
         return HookDecision.allow()
 
     @staticmethod
@@ -1296,6 +1335,9 @@ class WorkbenchHooks:
             else:
                 self._failed_tests.add(target)
 
+        if self.tasks.items:
+            self.tasks.record(call, result, unresolved_tests=bool(self._failed_tests))
+
         if call.name == 'submit_plan':
             if result.ok and isinstance(result.data, dict) and result.data.get('approved') is True:
                 self.plan_approved = True
@@ -1318,24 +1360,43 @@ class WorkbenchHooks:
     def verify_completion(self, final_text: str, results, ctx, *, question: str = '', verification=None):
         from tools.agent_core import VerifyOutcome
 
+        review_summary = ''
+        if self.tasks.items:
+            done, details = self.tasks.summary(self.workspace_dir)
+            if done < self.tasks.total:
+                review_summary = f'清单操作仅核实 {done}/{self.tasks.total}：{details}。'
+                if not self.tasks.manual_answer(final_text, done):
+                    return VerifyOutcome(
+                        accepted=False,
+                        final_text=append_review_notes(review_summary, results, self.workspace_dir),
+                        retry_feedback=review_summary + ' 请核对原始要求和实际回执，仅在授权范围内补齐遗漏。'
+                                       '遇到阻碍请如实说明，不要重复已成功的操作。',
+                        error_code='WORKBENCH_UNVERIFIED',
+                    )
         problem = _completion_problem(
             self.workspace_dir, self.user_prompt, final_text, results, unresolved_tests=bool(self._failed_tests),
+            prior_writes=self.tasks.prior_writes,
         )
         if problem:
             return VerifyOutcome(
                 accepted=False,
-                final_text='未能核实模型的完成声明。' + problem,
+                final_text=append_review_notes('未能核实模型的完成声明。' + problem, results, self.workspace_dir),
                 retry_feedback=problem + ' 请根据本轮实际回执更正回答。未执行或未通过的步骤请明确说明，不能声称完成。'
                                '不要重复已经成功的操作，不得扩大用户授权范围。',
                 error_code='WORKBENCH_UNVERIFIED',
             )
+        if review_summary:
+            final_text = review_summary + '\n\n' + final_text
+        final_text = append_review_notes(final_text, results, self.workspace_dir)
         if self.html_targets is None:
             return VerifyOutcome(accepted=True, final_text=final_text)
-        delivered, detail = _check_html_delivery(self.workspace_dir, self.html_targets, results)
+        delivered, detail = _check_html_delivery(
+            self.workspace_dir, self.html_targets, results, prior_writes=self.tasks.prior_writes,
+        )
         if not delivered:
             return VerifyOutcome(
                 accepted=False,
-                final_text=detail,
+                final_text=append_review_notes(detail, results, self.workspace_dir),
                 retry_feedback=detail + ' 请核对磁盘进度后完成交付，保留已经写入的内容。',
                 error_code='ARTIFACT_INCOMPLETE',
             )
@@ -1736,6 +1797,9 @@ def _run_workbench_turn_body(
         if kind is not None:
             try:
                 progress_cb(kind, content)
+                if event_type == AgentEventType.TURN_STARTED.value and wb_hooks.tasks.items:
+                    done, _ = wb_hooks.tasks.summary()
+                    progress_cb('task_progress', f'{done}/{wb_hooks.tasks.total}')
             except Exception as exc:
                 if not event_cb_failure_logged:
                     event_cb_failure_logged = True
@@ -1773,6 +1837,7 @@ def _run_workbench_turn_body(
         copied = dict(item)
         copied.pop('tool_run_id', None)
         copied.pop('verification_failed', None)
+        copied.pop('checklist_resume', None)
         if copied.get('role') in ('tool', 'assistant') and isinstance(copied.get('content'), str) and copied['content']:
             copied['content'] = redact_sensitive_text(copied['content'])
         runner_messages.append(copied)
@@ -1809,6 +1874,9 @@ def _run_workbench_turn_body(
         html_targets=html_target,
         verifier_id=skill_verifier_id,
         user_prompt=str(prompt_for_delivery or ''),
+        track_tasks=tools_enabled,
+        prior_messages=prior_messages,
+        checkpoint=checkpoint,
     )
     inferred_window = 128_000
     if context_planner is None:
@@ -1879,6 +1947,17 @@ def _run_workbench_turn_body(
         generated = []
     else:
         answer = _safe_status_text(result)
+        interrupted = bool(wb_hooks.tasks.items) and (
+            result.status == AgentStatus.TIMEOUT or result.error in {
+                'MODEL_RESPONSE_INTERRUPTED', 'MODEL_FAILED:ModelTransportError',
+                'MODEL_FAILED:ModelIdleTimeout', 'MODEL_FAILED:ModelDeadlineExceeded',
+            }
+        )
+        if interrupted:
+            done, details = wb_hooks.tasks.summary(workspace_dir)
+            answer += f'\n\n清单操作已核实 {done}/{wb_hooks.tasks.total}：{details}。'
+            if getattr(checkpoint, 'workbench_origin', None):
+                answer += '在本对话回复“继续”可重新核对已写入文件并续做。'
         if explicit_text_only and result.status not in {AgentStatus.CANCELLED, AgentStatus.TIMEOUT}:
             if result.status in {AgentStatus.COMPLETED, AgentStatus.NEEDS_CLARIFICATION}:
                 suggestion = str(result.final_text or '').strip()
@@ -1912,6 +1991,13 @@ def _run_workbench_turn_body(
             message_list.append({'id': _new_id(), 'role': 'assistant', 'content': answer, 'created_at': _now()})
         if result.error in {'WORKBENCH_UNVERIFIED', 'ARTIFACT_INCOMPLETE'} and message_list:
             message_list[-1]['verification_failed'] = True
+        if (interrupted or result.error == 'WORKBENCH_UNVERIFIED') and wb_hooks.tasks.items and message_list:
+            origin = getattr(checkpoint, 'workbench_origin', None)
+            if origin and len(origin) == 3 and prior_messages and prior_messages[-1].get('id') == origin[2]:
+                rid = checkpoint.run_id if checkpoint.touched_files else ''
+                if rid:
+                    message_list[-1]['checkpoint_run_id'] = rid
+                message_list[-1]['checklist_resume'] = resume_key(workspace_dir, origin, prompt_for_delivery, rid)
         terminal_perf_stats = None
         for event in reversed(result.events):
             raw_perf = event.payload.get('perf_stats') if isinstance(event.payload, dict) else None

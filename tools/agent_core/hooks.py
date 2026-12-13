@@ -112,10 +112,11 @@ def _intranet_soft_mode() -> bool:
 
 @dataclass(frozen=True, slots=True)
 class BeforeTurnOutcome:
-    """Optional deferral instruction returned by ``before_turn``."""
+    """Optional deferral or host-generated, budgeted prompt suffix returned by ``before_turn``."""
 
     defer_reason: str | None = None
     payload: Mapping[str, Any] = field(default_factory=dict)
+    prompt_suffix: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "payload", dict(self.payload or {}))

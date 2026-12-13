@@ -4793,6 +4793,12 @@ class AgentWorkbenchPanel(QWidget):
                 self._live_perf_in_tool = False
                 self._reset_stream_preview()
                 self._set_transient_status('正在生成回复…' if self.language == 'zh' else 'Generating response…')
+            elif kind == 'task_progress':
+                flush_deltas()
+                self._set_transient_status(
+                    f'清单操作回执 {content} · 正在生成回复…' if self.language == 'zh'
+                    else f'Checklist receipts {content} · Generating response…'
+                )
             elif kind == 'perf_stats':
                 flush_deltas()
                 try:
