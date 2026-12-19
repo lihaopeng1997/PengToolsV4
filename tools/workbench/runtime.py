@@ -92,6 +92,7 @@ def execute_tool(
     checkpoint: ShadowCheckpointManager | None = None,
     symbol_index=None,
     source_review=None,
+    api_repair=None,
 ) -> dict:
     """执行单个工具，返回结果字典（始终含 ok 字段）。"""
     prepare_review = source_review.prepare if source_review is not None else review_change
@@ -252,6 +253,8 @@ def execute_tool(
             tofile=f'b/{path}',
         ))
         review = prepare_review(resolved, previous['_raw'], planned)
+        if api_repair and not api_repair.preserves_fields(review, original_source, attempt.updated_source):
+            return {'ok': False, 'code': 'API_REPAIR_SCOPE', 'error': '接口同步不能更改业务字段或响应绑定，已停止编辑。'}
         diff = review.preview(diff)
         if cancel_cb and cancel_cb():
             return {'ok': False, 'error': '任务已取消，未编辑文件'}
@@ -324,6 +327,8 @@ def execute_tool(
             tofile=f'b/{path}',
         ))
         review = prepare_review(resolved, previous['_raw'], planned)
+        if api_repair and not api_repair.preserves_fields(review, original_source, attempt.updated_source):
+            return {'ok': False, 'code': 'API_REPAIR_SCOPE', 'error': '接口同步不能更改业务字段或响应绑定，已停止编辑。'}
         diff = review.preview(diff)
         if cancel_cb and cancel_cb():
             return {'ok': False, 'error': '任务已取消，未编辑文件'}
@@ -533,6 +538,8 @@ class ProgrammingToolRegistry:
         self._symbol_index = None
         self.java_review = None
         self.web_review = None
+        self.api_review = None
+        self.api_repair = None
         self.checkpoint = checkpoint
         self.offload_store = offload_store if offload_store is not None else OutputOffloadStore()
         self.cancellation = cancellation or CancellationToken()
@@ -579,7 +586,23 @@ class ProgrammingToolRegistry:
         return self._specs.get(str(name or '').strip())
 
     def review_notes(self):
-        return ''.join(review.notes(self._symbol_index) for review in (self.java_review, self.web_review) if review)
+        reviews = (self.java_review, self.web_review)
+        notes = ''.join(review.notes(self._symbol_index) for review in reviews if review)
+        self.api_review = None
+        if (getattr(self.java_review, 'api_models', None) or
+                any(getattr(c.before, 'routes', ()) != getattr(c.after, 'routes', ())
+                    for review in reviews if review for c in review.changes.values())):
+            from .api_review import ApiReview
+            self.api_review = ApiReview(self.workspace_dir, self.cancellation.is_cancelled, reviews)
+            notes += self.api_review.notes(self._symbol_index)
+        return notes
+
+    def api_correction(self, prompt):
+        if (self.api_review is not None and 'read_file' in self._allowed_tool_names
+                and self._allowed_tool_names & {'edit_file', 'multi_edit'}):
+            self.api_repair = self.api_review.correction(prompt)
+            return self.api_repair
+        return None
 
     def specs(self):
         return tuple(self._specs.values())
@@ -804,6 +827,8 @@ class ProgrammingToolRegistry:
 
         try:
             options: dict[str, Any] = {'checkpoint': self.checkpoint}
+            if self.api_repair and changes_file:
+                options['api_repair'] = self.api_repair
             if (changes_file or call.name == 'delete_file') and 'search_code' in self._allowed_tool_names:
                 if target_rel.lower().endswith(('.java', '.xml')):
                     if self.java_review is None:
@@ -1276,6 +1301,7 @@ class WorkbenchHooks:
         prior_messages=(),
         checkpoint=None,
         review_notes=None,
+        api_registry=None,
     ) -> None:
         from tools.agent_core import DefaultHarnessHooks
 
@@ -1287,6 +1313,9 @@ class WorkbenchHooks:
         self.user_prompt = user_prompt
         self.tasks = TaskProgress.for_turn(user_prompt if track_tasks else '', prior_messages, checkpoint)
         self.review_notes = review_notes
+        self.api_registry = api_registry
+        self.repair = None
+        self.repair_read = None
         self._failed_calls: dict[tuple[str, bytes], int] = {}
         self._failed_tests: set[bytes] = set()
         self.verifier_id = str(verifier_id or '').strip() or None
@@ -1322,6 +1351,11 @@ class WorkbenchHooks:
     def pre_tool_use(self, call, ctx):
         from tools.agent_core import HookDecision
 
+        if self.repair and not self.repair.allows(call, self.workspace_dir, self.repair_read):
+            return HookDecision.deny_with_result(_compact_tool_result(
+                ok=False, code='API_REPAIR_SCOPE',
+                data={'ok': False, 'tool': call.name, 'error': '请先读取待同步文件的相关行。仅可编辑指定文件，文件已变化时请停止并说明。'},
+            ))
         if self.plan_confirm and not self.plan_approved:
             if call.name == 'submit_plan':
                 return HookDecision.allow()
@@ -1360,6 +1394,14 @@ class WorkbenchHooks:
 
     def post_tool_use(self, call, result, ctx):
         from tools.agent_core import PostToolAction
+
+        if self.repair and call.name == 'read_file' and result.ok and isinstance(result.data, dict):
+            data = result.data
+            if (str(data.get('path') or '').replace('\\', '/') == self.repair.target
+                    and not data.get('offloaded') and not data.get('start_offset')
+                    and (not data.get('truncated') or data.get('end_line'))
+                    and data.get('start_line', 1) <= self.repair.line <= data.get('end_line', self.repair.line)):
+                self.repair_read = data.get('sha256')
 
         if result.ok and (call.name in _WORKSPACE_FILE_CHANGES or call.name == 'submit_plan'):
             self._failed_calls.clear()
@@ -1401,8 +1443,9 @@ class WorkbenchHooks:
     def verify_completion(self, final_text: str, results, ctx, *, question: str = '', verification=None):
         from tools.agent_core import VerifyOutcome
 
+        notes = self.review_notes() if self.review_notes else ''
+
         def reviewed(text):
-            notes = self.review_notes() if self.review_notes else ''
             return append_review_notes(text, results, self.workspace_dir) + notes
 
         review_summary = ''
@@ -1433,6 +1476,20 @@ class WorkbenchHooks:
         if review_summary:
             final_text = review_summary + '\n\n' + final_text
         if self.html_targets is None:
+            if self.api_registry and not self.plan_confirm and not review_summary:
+                if not self.repair:
+                    self.repair = self.api_registry.api_correction(self.user_prompt)
+                if self.repair:
+                    api = self.api_registry.api_review
+                    if not api or not api.resolved(self.repair):
+                        summary = '尚未核实前后端接口已同步。'
+                        return VerifyOutcome(
+                            accepted=False, error_code='WORKBENCH_UNVERIFIED',
+                            final_text=reviewed(summary) if notes else summary + self.repair.feedback,
+                            retry_feedback=summary + self.repair.feedback + f' 请核对原始需求，仅同步 {self.repair.target}。'
+                                           '先用 read_file 确认当前内容，按原权限使用 edit_file 或 multi_edit。'
+                                           '只修正请求路径、方式或必需查询参数，不要更改业务字段或响应绑定。无法确认时说明原因。',
+                        )
             return VerifyOutcome(accepted=True, final_text=reviewed(final_text))
         delivered, detail = _check_html_delivery(
             self.workspace_dir, self.html_targets, results, prior_writes=self.tasks.prior_writes,
@@ -1922,6 +1979,7 @@ def _run_workbench_turn_body(
         prior_messages=prior_messages,
         checkpoint=checkpoint,
         review_notes=registry.review_notes,
+        api_registry=registry,
     )
     inferred_window = 128_000
     if context_planner is None:

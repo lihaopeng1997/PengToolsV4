@@ -31,13 +31,57 @@ class _Unit:
     properties: dict[tuple[str, str, str, str], int] = field(default_factory=dict)
     accesses: dict[tuple[str, str, str], int] = field(default_factory=dict)
     inherited: bool = False
+    routes: tuple = ()
+    json_names: dict[str, str] = field(default_factory=dict)
+    json_aliases: dict[str, str] = field(default_factory=dict)
+    getters: set[str] = field(default_factory=set)
+    setters: set[str] = field(default_factory=set)
+    required: dict[str, str] = field(default_factory=dict)
+    defaults: set[str] = field(default_factory=set)
+    ignored: set[str] = field(default_factory=set)
+    custom_json: bool = False
+    copies: dict[tuple[str, str], int] = field(default_factory=dict)
+    mappings: dict[tuple[str, str, str, str], int] = field(default_factory=dict)
+
+
+def _model_shape(unit):
+    if unit and unit.kind == 'class' and not unit.routes:
+        return (unit.name, unit.fields, unit.getters, unit.setters, unit.json_names, unit.json_aliases,
+                unit.required, unit.defaults, unit.ignored, unit.custom_json, unit.inherited)
 
 
 def _contract(unit):
     if unit:
         return (unit.kind, unit.name, unit.methods.keys(), unit.implements, unit.annotated,
-                unit.parameters, unit.fields, unit.properties.keys())
-    return None
+                unit.parameters, unit.fields, unit.properties.keys(), _model_shape(unit),
+                unit.copies.keys(), unit.mappings.keys())
+
+
+def _json_property(unit, name, flags, annotations):
+    if 'JsonIgnore' in flags:
+        unit.ignored.add(name)
+    for tag, names in (('JsonProperty', unit.json_names), ('JsonAlias', unit.json_aliases)):
+        if tag in annotations:
+            if name in names and names[name] != annotations[tag]:
+                unit.custom_json = True
+            names[name] = annotations[tag]
+
+
+def _bean_property(unit, head, types, flags, annotations):
+    """Recognize public JavaBean properties even when there is no matching backing field."""
+    match = re.fullmatch(r'(get|set|is)([A-Z]\w*)', head[-1])
+    if not match or 'public' not in head:
+        return
+    prefix, suffix = match.groups()
+    name = suffix if suffix[1:2].isupper() else suffix[0].lower() + suffix[1:]
+    if prefix == 'set' and len(types) == 1:
+        unit.setters.add(name)
+    elif not types and ((prefix == 'get' and head[-2] != 'void')
+                        or (prefix == 'is' and head[-2] in {'boolean', 'Boolean'})):
+        unit.getters.add(name)
+    else:
+        return
+    _json_property(unit, name, flags, annotations)
 
 
 def _parameters(tokens, start, end, pairs, param_names, receivers):
@@ -140,11 +184,35 @@ def _bean_access(unit, tokens, lines, i, receivers, package, imports):
     unit.accesses.setdefault((target, member, 'method' if call else 'field'), lines[i])
 
 
+def _qualified(name, package, imports):
+    if not name or not _QUALIFIED.fullmatch(name):
+        return ''
+    return name if '.' in name else imports.get(name, package + name)
+
+
+def _copy_call(unit, tokens, lines, i, pairs, receivers, package, imports):
+    """Only two direct typed arguments and a known BeanUtils implementation are unambiguous."""
+    if tokens[i - 2:i] != ['BeanUtils', '.'] or pairs.get(i + 1) != i + 5 or tokens[i + 3] != ',':
+        return
+    owner = imports.get('BeanUtils')
+    source, target = tokens[i + 2], tokens[i + 4]
+    if owner == 'org.apache.commons.beanutils.BeanUtils':
+        source, target = target, source
+    elif owner != 'org.springframework.beans.BeanUtils':
+        return
+    src = _qualified(receivers.get(source), package, imports)
+    dst = _qualified(receivers.get(target), package, imports)
+    if src and dst and src != dst:
+        unit.copies.setdefault((src, dst), lines[i])
+
+
 def _java_unit(text):
     param_names = {}
     tokens, lines, pairs = _code_tokens(text, True, param_names=param_names)
     package, imports = '', {}
     flags = set()
+    annotations = {}
+    mappings = []
     head = []
     receivers = {}
     local_scopes = []
@@ -158,6 +226,7 @@ def _java_unit(text):
                     if unit is not None:
                         raise ValueError('multiple top-level types')
                     unit = _declared_type(head, package, imports)
+                    unit.custom_json = bool(flags & {'JsonNaming', 'JsonIgnoreProperties', 'JsonDeserialize', 'JsonSerialize'})
                 else:
                     local_scopes.append(set())
                 depth += 1
@@ -169,13 +238,25 @@ def _java_unit(text):
                 if depth == 1:
                     receivers.clear()
             elif depth == 1 and unit.kind == 'class':
-                unit.fields.update(_fields(head))
+                for name in _fields(head):
+                    unit.fields.add(name)
+                    _json_property(unit, name, flags, annotations)
+                    if 'transient' in head:
+                        unit.ignored.add(name)
+                    for constraint in ('NotBlank', 'NotEmpty', 'NotNull'):
+                        if constraint in flags:
+                            unit.required[name] = constraint
+                            if '=' in head or set(head) & {'boolean', 'byte', 'short', 'int', 'long', 'float', 'double', 'char'}:
+                                unit.defaults.add(name)
+                            break
             elif depth == 0 and head:
                 if head[0] == 'package':
                     package = ''.join(head[1:]) + '.'
                 elif head[0] == 'import' and head[-1] != '*' and 'static' not in head:
                     imports[head[-1]] = ''.join(head[1:])
             flags.clear()
+            annotations.clear()
+            mappings.clear()
             head.clear()
             if depth == 1 and token == ';':
                 receivers.clear()
@@ -187,14 +268,36 @@ def _java_unit(text):
                 local_scopes[-1].add(token)
             if tokens[i - 1] in {'.', ':'}:
                 _bean_access(unit, tokens, lines, i, receivers, package, imports)
+            if token == 'copyProperties':
+                _copy_call(unit, tokens, lines, i, pairs, receivers, package, imports)
         elif depth < 2:
             if token == '@':
                 i += 1
                 while i + 2 < len(tokens) and tokens[i + 1] == '.':
                     i += 2
-                flags.add(tokens[i])
+                annotation = tokens[i]
+                flags.add(annotation)
+                if unit and annotation in {'JsonAnyGetter', 'JsonAnySetter', 'JsonUnwrapped', 'JsonValue',
+                                           'JsonGetter', 'JsonSetter', 'JsonSerialize', 'JsonDeserialize'}:
+                    unit.custom_json = True
                 if i + 1 in pairs:
-                    i = pairs[i + 1]
+                    start, end = i + 1, pairs[i + 1]
+                    if annotation in {'NotNull', 'NotBlank', 'NotEmpty'} and 'groups' in tokens[start:end]:
+                        flags.discard(annotation)
+                    elif annotation == 'JsonIgnore' and 'false' in tokens[start:end]:
+                        flags.discard(annotation)
+                    elif annotation in {'JsonProperty', 'JsonAlias'} and unit:
+                        key = start + 2 if tokens[start + 1:start + 3] == ['value', '='] else start
+                        if key in param_names and end == key + 1:
+                            annotations[annotation] = param_names[key]
+                        else:
+                            unit.custom_json = True
+                    elif annotation == 'Mapping' and imports.get('Mapping') == 'org.mapstruct.Mapping':
+                        args = {tokens[p - 1]: param_names[p] for p in range(start + 1, end)
+                                if tokens[p] == '=' and p in param_names}
+                        if args.keys() == {'source', 'target'}:
+                            mappings.append((args['source'], args['target'], lines[i]))
+                    i = end
             elif token == '(' and depth == 1 and unit and len(head) >= 2 and '=' not in head:
                 end = pairs[i]
                 excluded = {'private', 'static', 'default'} & set(head)
@@ -202,8 +305,20 @@ def _java_unit(text):
                         and tokens[end + 1] in ('{', ';', 'throws')):
                     method = head[-1]
                     types, bindings = _parameters(tokens, i + 1, end, pairs, param_names, receivers)
+                    if mappings and len(types) == len(receivers) == 1:
+                        src = _qualified(next(iter(receivers.values())), package, imports)
+                        left = len(head) - 2
+                        while left >= 2 and head[left - 1] == '.':
+                            left -= 2
+                        dst = _qualified(''.join(head[left:-1]), package, imports)
+                        if src and dst:
+                            for source, target, line in mappings:
+                                if source not in receivers:
+                                    unit.mappings[src, dst, source, target] = line
                     if not excluded:
                         unit.methods[(method, types)] = lines[i - 1]
+                        if unit.kind == 'class':
+                            _bean_property(unit, head, types, flags, annotations)
                         # An overloaded name does not identify a unique XML statement signature.
                         unit.parameters[method] = None if method in unit.parameters else bindings
                         if flags & _SQL_ANNOTATIONS:
@@ -232,7 +347,11 @@ def _parse(path, raw, related=None):
         elif not any(word[0] in related for word in re.finditer(r'[\w$]+', text)):
             return None
     if path.lower().endswith('.java'):
-        return _java_unit(text)
+        unit = _java_unit(text)
+        if 'Mapping' in text and 'Controller' in text:
+            from .api_review import endpoints
+            unit.routes = endpoints(path, text)
+        return unit
     parameters, properties = {}, {}
     namespace, rows = _mapper_declarations(text, parameters=parameters, properties=properties)
     if namespace and _QUALIFIED.fullmatch(namespace):
@@ -294,6 +413,62 @@ def _classes(units):
     return classes
 
 
+def load_models(review, names, before, after):
+    """Resolve missing peers by declared FQN. Filenames only narrow the sandboxed candidates."""
+    if not names:
+        return
+    files = {name.rsplit('.', 1)[-1] + '.java' for name in names}
+    candidates = _search_files(review.workspace, '', review.cancel_cb, extensions={'.java'})
+    # A second module can declare the same FQN. Keep both so _classes can reject ambiguity.
+    candidates = ((rel, path) for rel, path in candidates
+                  if rel not in before and rel.replace('\\', '/').split('/')[-1] in files)
+    for rel, raw in review.sources(candidates, _MAX_FILES):
+        try:
+            unit = _parse(rel, raw)
+        except (ValueError, IndexError, KeyError):
+            review.partial = True
+            continue
+        if unit.name in names:
+            before[rel] = after[rel] = unit
+
+
+def _transfer_gaps(before, after):
+    old, current = _classes(before), _classes(after)
+    for path, unit in after.items():
+        if not unit or not (unit.copies or unit.mappings):
+            continue
+        previous = before.get(path)
+        for key, line in unit.mappings.items():
+            src, dst, source, target = key
+            for name, prop, side in ((src, source, 'source'), (dst, target, 'target')):
+                if not current.get(name):
+                    continue
+                model_path, model = current[name]
+                access = 'getters' if side == 'source' else 'setters'
+                if model.inherited or prop in model.fields or prop in getattr(model, access):
+                    continue
+                if previous and key in previous.mappings:
+                    if not old.get(name) or old[name][1].inherited:
+                        continue
+                    prior = old[name][1]
+                    if prop not in prior.fields and prop not in getattr(prior, access):
+                        continue
+                yield (f'{_display(path)}:{line} 的 MapStruct {side} 引用了 {prop}，'
+                       f'在 {_display(model_path)} 未找到对应字段。')
+        for (src, dst), line in unit.copies.items():
+            if not previous or (src, dst) not in previous.copies:
+                continue
+            if not all(group.get(name) and not group[name][1].inherited
+                       for group in (old, current) for name in (src, dst)):
+                continue
+            common = (old[src][1].fields | old[src][1].getters) & (old[dst][1].fields | old[dst][1].setters)
+            lost = common & ((current[src][1].fields | current[src][1].getters)
+                             ^ (current[dst][1].fields | current[dst][1].setters))
+            for prop in sorted(lost):
+                yield (f'{_display(path)}:{line} 的 BeanUtils.copyProperties 从 {src} 复制到 {dst}，'
+                       f'字段 {prop} 已失去同名对应，请核对赋值。')
+
+
 def _property_gaps(units):
     classes = _classes(units)
     for path, mapper in units.items():
@@ -349,6 +524,7 @@ def _removed_fields(before, after):
 
 
 def _compare(before, after):
+    yield from _transfer_gaps(before, after)
     yield from _removed_fields(before, after)
     existing = dict(_property_gaps(before))
     for key, note in _property_gaps(after):
@@ -400,6 +576,8 @@ class JavaReview(CrossFileReview):
 
     def compare(self, before, after, index):
         names = set()
+        models = set()
+        self.api_models = set()
         for path, old in before.items():
             new = after[path]
             if _contract(old) == _contract(new):
@@ -408,6 +586,11 @@ class JavaReview(CrossFileReview):
                 if unit:
                     names.update(unit.implements if unit.kind == 'class' else {unit.name})
                     names.update(key[0] for key in unit.properties)
+                    for key in (*unit.copies, *unit.mappings):
+                        names.update(key[:2])
+                    if unit.kind == 'class' and _model_shape(old) != _model_shape(new):
+                        models.add(unit.name)
+                        names.add(unit.name)
             if old and old.kind == 'class' and (
                     not new or old.name != new.name or old.fields - new.fields
                     or any(m.startswith(('get', 'is', 'set')) for m, _ in old.methods.keys() - new.methods.keys())):
@@ -424,6 +607,13 @@ class JavaReview(CrossFileReview):
                 continue
             if unit and (unit.name in names or unit.implements & names
                          or any(key[0] in names for key in unit.properties)
-                         or any(key[0] in names for key in unit.accesses)):
+                         or any(key[0] in names for key in unit.accesses)
+                         or any(names.intersection(key[:2]) for key in (*unit.copies, *unit.mappings))
+                         or unit.routes):
                 before[rel] = after[rel] = unit
+        peers = {name for unit in after.values() if unit for key in (*unit.copies, *unit.mappings)
+                 for name in key[:2]}
+        load_models(self, peers, before, after)
+        self.api_models = models.intersection(name for unit in after.values() if unit
+                                              for route in unit.routes for name in (route.body_type, route.return_type))
         yield from _compare(before, after)

@@ -20,10 +20,12 @@ _VOID = frozenset('area base br col embed hr img input link meta param source tr
 
 @dataclass
 class _Module:
+    routes: tuple = ()
     exports: set[str] = field(default_factory=set)
     imports: dict[tuple[str, str], int] = field(default_factory=dict)
     setup: set[str] = field(default_factory=set)
     uses: dict[str, int] = field(default_factory=dict)
+    members: dict[str, dict[tuple[str, ...], int]] = field(default_factory=dict)
     handlers: dict[str, int] = field(default_factory=dict)
     explicit_setup: bool = True
     wildcard: bool = False
@@ -121,6 +123,15 @@ class _Template(HTMLParser):
             if i + 1 < len(words) and words[i + 1] in {':', '=>'}:
                 continue
             self.unit.uses.setdefault(name, lines[i])
+            pos, chain = i + 1, []
+            while len(chain) < 2 and pos < len(words):
+                pos += int(words[pos] == '?')
+                if pos + 1 >= len(words) or words[pos] != '.' or not _IDENTIFIER.fullmatch(words[pos + 1]):
+                    break
+                chain.append(words[pos + 1])
+                if pos + 2 >= len(words) or words[pos + 2] != '(':
+                    self.unit.members.setdefault(name, {}).setdefault(tuple(chain), lines[pos + 1])
+                pos += 2
 
     def handle_starttag(self, tag, attrs):
         if not self.stack and tag != 'template':
@@ -161,6 +172,14 @@ class _Template(HTMLParser):
                 self.expression(match[1], line, self.stack[-1][1])
 
 
+def template_members(text, unit=None):
+    unit = unit or _Module()
+    parser = _Template(unit)
+    parser.feed(text)
+    parser.close()
+    return unit.members
+
+
 def _parse(path, raw, *, template=True):
     if raw is None:
         return None
@@ -179,11 +198,12 @@ def _parse(path, raw, *, template=True):
             start = block.start(1)
             _script(unit, block[1], line, setup)
         if template:
-            parser = _Template(unit)
-            parser.feed(text)
-            parser.close()
+            template_members(text, unit)
     else:
         _script(unit, text, 1, False)
+    if template:
+        from .api_review import endpoints
+        unit.routes = endpoints(path, text, members=unit.members)
     return unit
 
 

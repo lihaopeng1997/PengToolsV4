@@ -144,16 +144,20 @@ _MEMBER_PREFIX = {'{', '}', ';', ',', 'public', 'private', 'protected', 'static'
                   'async', 'get', 'set', 'override', 'readonly', '*'}
 
 
-def _code_tokens(text, java, first_line=1, *, param_names=None, module_paths=None):
+def _code_tokens(text, java, first_line=1, *, param_names=None, module_paths=None, include_literals=False):
     tokens, lines = [], []
     line, start = first_line, 0
     pairs, opens, angles = {}, [], []
     for match in _TOKEN.finditer(text):
-        if match.lastgroup:
-            # Keep only explicitly requested @Param identifiers and relative module specifiers.
-            if (param_names is not None and tokens[-2:] == ['Param', '(']
-                    and match[0].startswith('"') and _IDENTIFIER.fullmatch(match[0][1:-1])):
-                param_names[len(tokens) - 1] = match[0][1:-1]
+        if match.lastgroup and (not include_literals or match[0].startswith('/')):
+            # Keep only simple annotation identifiers and relative module specifiers.
+            if (param_names is not None and len(tokens) >= 2 and match[0].startswith('"')
+                    and re.fullmatch(r'[\w$-]{1,128}', match[0][1:-1])):
+                if tokens[-1] == '(' and tokens[-2] in {'Param', 'JsonProperty', 'JsonAlias'}:
+                    param_names[len(tokens) - 1] = match[0][1:-1]
+                elif (tokens[-1] == '=' and opens and opens[-1] > 0
+                      and tokens[opens[-1] - 1] in {'JsonProperty', 'JsonAlias', 'Mapping'}):
+                    param_names[len(tokens) - 1] = match[0][1:-1]
             if (module_paths is not None and tokens and tokens[-1] == 'from'
                     and match[0][:1] in ('"', "'") and match[0][-1] == match[0][0]
                     and re.fullmatch(r'\.\.?/[\w$./ -]{1,240}', match[0][1:-1])):

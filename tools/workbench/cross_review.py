@@ -68,6 +68,8 @@ class CrossFileReview:
             note = '写入内容无法完整解析或超过 256 KiB，请手动核对。'
         elif not before_ok:
             note = '修改前的文件无法完整解析，无法比较原始声明。'
+        elif getattr(old, 'routes', ()) != getattr(new, 'routes', ()):
+            note = '接口映射或请求已变化，请核对前后端路径、请求方式、必需查询参数和请求/响应字段。'
         elif self.contract(old) != self.contract(new):
             note = self.hint
         return _Change(self, path, old, new,
