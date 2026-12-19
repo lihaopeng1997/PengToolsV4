@@ -27,6 +27,10 @@ class _Unit:
     implements: set[str] = field(default_factory=set)
     annotated: set[str] = field(default_factory=set)
     parameters: dict[str, set[str] | None] = field(default_factory=dict)
+    inputs: dict[str, str] = field(default_factory=dict)
+    forwards: dict[str, tuple[str, str, int]] = field(default_factory=dict)
+    nested: set[tuple[str, str, str]] = field(default_factory=set)
+    columns: dict[tuple[str, str, str, str], str] = field(default_factory=dict)
     fields: set[str] = field(default_factory=set)
     properties: dict[tuple[str, str, str, str], int] = field(default_factory=dict)
     accesses: dict[tuple[str, str, str], int] = field(default_factory=dict)
@@ -53,7 +57,7 @@ def _model_shape(unit):
 def _contract(unit):
     if unit:
         return (unit.kind, unit.name, unit.methods.keys(), unit.implements, unit.annotated,
-                unit.parameters, unit.fields, unit.properties.keys(), _model_shape(unit),
+                unit.parameters, unit.inputs, unit.nested, unit.fields, unit.properties.keys(), _model_shape(unit),
                 unit.copies.keys(), unit.mappings.keys())
 
 
@@ -98,7 +102,7 @@ def _parameters(tokens, start, end, pairs, param_names, receivers):
             pos += 1
             while pos < end and tokens[pos] == '.':
                 pos += 2
-            if pos in param_names and pairs.get(pos) == pos + 1:
+            if tokens[pos - 1] == 'Param' and pos in param_names and pairs.get(pos) == pos + 1:
                 bindings.add(param_names[pos])
             if pos in pairs:
                 pos = pairs[pos] + 1
@@ -215,6 +219,7 @@ def _java_unit(text):
     mappings = []
     head = []
     receivers = {}
+    field_types = {}
     local_scopes = []
     unit = None
     depth = i = 0
@@ -240,6 +245,8 @@ def _java_unit(text):
             elif depth == 1 and unit.kind == 'class':
                 for name in _fields(head):
                     unit.fields.add(name)
+                    if head[-1] == name and head[-2][:1].isupper() and '.' not in head and ',' not in head:
+                        field_types[name] = _qualified(head[-2], package, imports)
                     _json_property(unit, name, flags, annotations)
                     if 'transient' in head:
                         unit.ignored.add(name)
@@ -319,6 +326,23 @@ def _java_unit(text):
                         unit.methods[(method, types)] = lines[i - 1]
                         if unit.kind == 'class':
                             _bean_property(unit, head, types, flags, annotations)
+                        if method in unit.parameters:
+                            unit.inputs.pop(method, None)
+                            unit.forwards.pop(method, None)
+                        elif len(types) == len(receivers) == 1:
+                            var, declared = next(iter(receivers.items()))
+                            if not bindings or imports.get('Param') in {None, 'org.apache.ibatis.annotations.Param'}:
+                                unit.inputs[method] = _qualified(declared, package, imports)
+                            # Follow only a whole method that forwards the same parameter unchanged.
+                            if tokens[end + 1] == '{':
+                                pos = end + 2
+                                pos += int(tokens[pos:pos + 1] == ['return'])
+                                if tokens[pos:pos + 2] == ['this', '.']:
+                                    pos += 2
+                                if (tokens[pos + 3:pos + 8] == ['(', var, ')', ';', '}']
+                                        and tokens[pos + 1] == '.' and tokens[pos] in field_types
+                                        and tokens[pos] != var):
+                                    unit.forwards[method] = field_types[tokens[pos]], tokens[pos + 2], lines[pos]
                         # An overloaded name does not identify a unique XML statement signature.
                         unit.parameters[method] = None if method in unit.parameters else bindings
                         if flags & _SQL_ANNOTATIONS:
@@ -352,10 +376,12 @@ def _parse(path, raw, related=None):
             from .api_review import endpoints
             unit.routes = endpoints(path, text)
         return unit
-    parameters, properties = {}, {}
-    namespace, rows = _mapper_declarations(text, parameters=parameters, properties=properties)
+    parameters, properties, nested, columns = {}, {}, set(), {}
+    namespace, rows = _mapper_declarations(text, parameters=parameters, properties=properties,
+                                          nested=nested, columns=columns)
     if namespace and _QUALIFIED.fullmatch(namespace):
-        unit = _Unit('mapper', namespace, parameters=parameters, properties=properties)
+        unit = _Unit('mapper', namespace, parameters=parameters, properties=properties,
+                     nested={key for key in nested if parameters.get(key[0])}, columns=columns)
         for name, line, kind, _ in rows:
             if kind in {'select', 'update', 'insert', 'delete'} and _IDENTIFIER.fullmatch(name):
                 unit.methods[(name, ())] = line
@@ -487,7 +513,8 @@ def _property_gaps(units):
                     continue
             elif ('get' + suffix, ()) in model.methods or ('is' + suffix, ()) in model.methods:
                 continue
-            yield (path, *key), (f'{_display(path)}:{line} 的 {kind} {entry} 引用了属性 {prop}，'
+            column = f'（列 {mapper.columns[key]}）' if mapper.columns.get(key) else ''
+            yield (path, *key), (f'{_display(path)}:{line} 的 {kind} {entry} 引用了属性 {prop}{column}，'
                                  f'在 {_display(java_path)} 未找到对应字段或访问方法。')
 
 
@@ -523,6 +550,69 @@ def _removed_fields(before, after):
                 break
 
 
+def _bound_properties(links):
+    """Join a single typed @Param to its own XML statement, never to a same-named method."""
+    for (name, kind, _), (ip, interface, path, mapper) in links.items():
+        if kind != 'mapper' or not mapper.nested:
+            continue
+        lines = {method: line for (method, _), line in interface.methods.items()}
+        for method, root, prop in sorted(mapper.nested):
+            target = interface.inputs.get(method)
+            if not target or interface.parameters.get(method) != {root} or method in interface.annotated:
+                continue
+            yield (name, method, root, prop), (target, ip, lines[method], path, mapper.methods[method, ()])
+
+
+def _forward_paths(units, links):
+    """Only direct Controller -> one service implementation -> mapper, with the same declared DTO."""
+    implementations = {}
+    for (interface, kind, _), (_, declaration, path, service) in links.items():
+        if kind == 'class':
+            implementations[interface] = None if interface in implementations else (declaration, path, service)
+    for path, controller in units.items():
+        if not controller:
+            continue
+        for route in controller.routes:
+            target = route.body_type
+            step = controller.forwards.get(route.handler)
+            if not step or not target or controller.inputs.get(route.handler) != target:
+                continue
+            service_name, method, line = step
+            if not implementations.get(service_name):
+                continue
+            declaration, service_path, service = implementations[service_name]
+            if declaration.inputs.get(method) != target or service.inputs.get(method) != target:
+                continue
+            if method in service.forwards:
+                mapper, statement, service_line = service.forwards[method]
+                yield (mapper, statement, target), (
+                    f'{_display(path)}:{line} → {_display(service_path)}:{service_line} → ')
+
+
+def _nested_gaps(before, after, old, current):
+    previous = dict(_bound_properties(old))
+    prior_types, types = _classes(before), _classes(after)
+    chains = {}
+    for key, trace in _forward_paths(after, current):
+        chains[key] = '' if key in chains else trace
+    for key, (target, ip, line, path, xml_line) in _bound_properties(current):
+        name, method, root, prop = key
+        if not types.get(target) or not prior_types.get(target):
+            continue
+        source, model = types[target]
+        prior = prior_types[target][1]
+        if model.inherited or prior.inherited or prop in model.fields or prop in model.getters:
+            continue
+        if key in previous:
+            if previous[key][0] != target or (prop not in prior.fields and prop not in prior.getters):
+                continue
+        elif not before.get(path) or (method, root, prop) in before[path].nested:
+            continue
+        trace = chains.get((name, method, target), '')
+        yield (f'{trace}{_display(ip)}:{line} → {_display(path)}:{xml_line} 的 {method} 引用了 '
+               f'{root}.{prop}，请核对 {_display(source)} 中的字段或读取方法。')
+
+
 def _compare(before, after):
     yield from _transfer_gaps(before, after)
     yield from _removed_fields(before, after)
@@ -531,6 +621,7 @@ def _compare(before, after):
         if key not in existing:
             yield note
     old, current = _links(before), _links(after)
+    yield from _nested_gaps(before, after, old, current)
     for key, link in current.items():
         previous = old.get(key)
         known = dict(_gaps(previous)) if previous else {}
@@ -606,13 +697,33 @@ class JavaReview(CrossFileReview):
                 self.partial = True
                 continue
             if unit and (unit.name in names or unit.implements & names
+                         or models.intersection(unit.inputs.values())
                          or any(key[0] in names for key in unit.properties)
                          or any(key[0] in names for key in unit.accesses)
                          or any(names.intersection(key[:2]) for key in (*unit.copies, *unit.mappings))
                          or unit.routes):
                 before[rel] = after[rel] = unit
+        # Mapper XML may contain only #{alias.property} with no reference to the DTO name.
+        namespaces = {unit.name for unit in after.values() if unit and unit.kind == 'interface'
+                      and any(t in models and unit.parameters.get(m) for m, t in unit.inputs.items())}
+        if namespaces:
+            candidates = _search_files(self.workspace, '', self.cancel_cb, extensions={'.xml'})
+            xml_names = {name.rsplit('.', 1)[-1] for name in namespaces}
+            for rel, raw in self.sources(candidates, _MAX_FILES, index=index, related=xml_names):
+                if rel in before:
+                    continue
+                try:
+                    mapper = _parse(rel, raw, xml_names)
+                except (ValueError, ExpatError, IndexError, KeyError):
+                    self.partial = True
+                    continue
+                if mapper and mapper.name in namespaces:
+                    before[rel] = after[rel] = mapper
         peers = {name for unit in after.values() if unit for key in (*unit.copies, *unit.mappings)
                  for name in key[:2]}
+        for units in (before, after):
+            if any(u and u.nested for u in units.values()):
+                peers.update(info[0] for _, info in _bound_properties(_links(units)) if info[0] not in models)
         load_models(self, peers, before, after)
         self.api_models = models.intersection(name for unit in after.values() if unit
                                               for route in unit.routes for name in (route.body_type, route.return_type))

@@ -76,7 +76,7 @@ from .tools_media import (
     inspect_image_metadata,
     resolve_vision_image_path,
 )
-from .verifiers import _check_html_delivery, _completion_problem, _html_delivery_request
+from .verifiers import _check_html_delivery, _completion_problem, _html_delivery_request, claims_alignment
 
 logger = get_logger(__name__)
 
@@ -185,6 +185,8 @@ def execute_tool(
             return {'ok': False, 'error': '任务已取消，未写入文件'}
         try:
             preview = review.preview(diff or '文件内容没有变化。')
+            if cancel_cb and cancel_cb():
+                return {'ok': False, 'error': '任务已取消，未写入文件'}
             if confirm_file_cb is not None:
                 relative = os.path.normcase(os.path.relpath(resolved, os.path.realpath(workspace_dir)))
                 confirmed = bool(confirm_file_cb(title, preview, relative, fingerprint))
@@ -540,6 +542,8 @@ class ProgrammingToolRegistry:
         self.web_review = None
         self.api_review = None
         self.api_repair = None
+        self._impact = None
+        self.review_count = 0
         self.checkpoint = checkpoint
         self.offload_store = offload_store if offload_store is not None else OutputOffloadStore()
         self.cancellation = cancellation or CancellationToken()
@@ -585,22 +589,59 @@ class ProgrammingToolRegistry:
     def spec_for(self, name: str):
         return self._specs.get(str(name or '').strip())
 
+    def _reviews(self):
+        return [review for review in (self.java_review, self.web_review) if review]
+
+    def _preview_impact(self, change):
+        from .cross_review import ReviewSummary
+        return ReviewSummary(self._reviews(), self._symbol_index, change)
+
+    def _record_impact(self, impact):
+        self._impact = impact
+        # A body-only edit invalidates the cache, but cannot clear earlier findings.
+        if impact:
+            self.review_count = impact.count
+
     def review_notes(self):
-        reviews = (self.java_review, self.web_review)
-        notes = ''.join(review.notes(self._symbol_index) for review in reviews if review)
+        reviews = self._reviews()
         self.api_review = None
-        if (getattr(self.java_review, 'api_models', None) or
-                any(getattr(c.before, 'routes', ()) != getattr(c.after, 'routes', ())
-                    for review in reviews if review for c in review.changes.values())):
-            from .api_review import ApiReview
-            self.api_review = ApiReview(self.workspace_dir, self.cancellation.is_cancelled, reviews)
-            notes += self.api_review.notes(self._symbol_index)
-        return notes
+        if not reviews:
+            return ''
+        from .cross_review import ReviewSummary
+
+        summary, self._impact = self._impact, None
+        if summary and not self.api_repair:
+            from .web_review import EXTENSIONS
+
+            changes = {key: c for review in reviews for key, c in review.changes.items()}
+            extensions = set(EXTENSIONS) if self.web_review or summary.api else set()
+            if self.java_review or summary.api:
+                extensions.add('.java')
+            if self.java_review:
+                extensions.add('.xml')
+            try:
+                if not summary.evidence.matches(self.workspace_dir, self.cancellation.is_cancelled, changes, extensions):
+                    summary = None
+            except Exception:
+                # The approved write stands. Let the normal review report any unreadable files.
+                summary = None
+        else:
+            summary = None
+        if summary is None:
+            summary = ReviewSummary(reviews, self._symbol_index)
+        self.api_review = summary.api
+        self.review_count = summary.count
+        return summary.notes
 
     def api_correction(self, prompt):
         if (self.api_review is not None and 'read_file' in self._allowed_tool_names
                 and self._allowed_tool_names & {'edit_file', 'multi_edit'}):
-            self.api_repair = self.api_review.correction(prompt)
+            repair = self.api_review.correction(prompt)
+            if repair and self.api_review.evidence:
+                # A preview can inform a user, but cannot grant a corrective edit.
+                self.review_notes()
+                repair = self.api_review.correction(prompt) if self.api_review else None
+            self.api_repair = repair
             return self.api_repair
         return None
 
@@ -833,12 +874,14 @@ class ProgrammingToolRegistry:
                 if target_rel.lower().endswith(('.java', '.xml')):
                     if self.java_review is None:
                         from .java_review import JavaReview
-                        self.java_review = JavaReview(self.workspace_dir, cancellation.is_cancelled)
+                        self.java_review = JavaReview(self.workspace_dir, cancellation.is_cancelled,
+                                                      preview_cb=self._preview_impact, issued_cb=self._record_impact)
                     options['source_review'] = self.java_review
                 elif target_rel.lower().endswith(('.vue', '.ts', '.tsx', '.js', '.jsx')):
                     if self.web_review is None:
                         from .web_review import WebReview
-                        self.web_review = WebReview(self.workspace_dir, cancellation.is_cancelled)
+                        self.web_review = WebReview(self.workspace_dir, cancellation.is_cancelled,
+                                                    preview_cb=self._preview_impact, issued_cb=self._record_impact)
                     options['source_review'] = self.web_review
             if call.name == 'search_code' and args.get('mode', 'text') != 'text':
                 if self._symbol_index is None:
@@ -1316,14 +1359,21 @@ class WorkbenchHooks:
         self.api_registry = api_registry
         self.repair = None
         self.repair_read = None
+        self.review_only_retry = False
         self._failed_calls: dict[tuple[str, bytes], int] = {}
         self._failed_tests: set[bytes] = set()
         self.verifier_id = str(verifier_id or '').strip() or None
 
     def before_turn(self, turn_index: int, ctx):
-        if self.tasks.items:
+        count = getattr(self.api_registry, 'review_count', 0)
+        if self.tasks.items or count:
             from tools.agent_core import BeforeTurnOutcome
 
+            # Only host-generated counts enter the model prompt. Peer paths and source stay local.
+            hint = (f'本轮最近一次静态检查有 {count} 项关联待核对，最终以文件复核为准。'
+                    '请区分已写入的文件和仍待核对的关联，不能据此扩大修改范围。') if count else ''
+            if not self.tasks.items:
+                return BeforeTurnOutcome(prompt_suffix=hint)
             done, details = self.tasks.summary()
             manual_hint = (
                 '待人工核对的条目请按原序号逐条给出结果或说明限制，不可宣称全部完成。'
@@ -1335,7 +1385,7 @@ class WorkbenchHooks:
             )
             return BeforeTurnOutcome(prompt_suffix=(
                 f'本轮清单操作回执 {done}/{self.tasks.total}（按用户列表序号）：{details}。'
-                '请逐项核对，未获授权的操作不可执行，有阻碍请说明。回执不代表内容质量。' + manual_hint + resume_hint
+                '请逐项核对，未获授权的操作不可执行，有阻碍请说明。回执不代表内容质量。' + manual_hint + resume_hint + hint
             ))
         return None
 
@@ -1351,6 +1401,11 @@ class WorkbenchHooks:
     def pre_tool_use(self, call, ctx):
         from tools.agent_core import HookDecision
 
+        if self.review_only_retry:
+            return HookDecision.deny_with_result(_compact_tool_result(
+                ok=False, code='REVIEW_SUMMARY_ONLY',
+                data={'ok': False, 'tool': call.name, 'error': '本次仅更正完成说明，不允许调用工具。'},
+            ))
         if self.repair and not self.repair.allows(call, self.workspace_dir, self.repair_read):
             return HookDecision.deny_with_result(_compact_tool_result(
                 ok=False, code='API_REPAIR_SCOPE',
@@ -1490,6 +1545,15 @@ class WorkbenchHooks:
                                            '先用 read_file 确认当前内容，按原权限使用 edit_file 或 multi_edit。'
                                            '只修正请求路径、方式或必需查询参数，不要更改业务字段或响应绑定。无法确认时说明原因。',
                         )
+            count = getattr(self.api_registry, 'review_count', 0)
+            if count and claims_alignment(self.user_prompt, final_text):
+                self.review_only_retry = True
+                summary = f'关联检查仍有 {count} 项待核对，尚不能确认已全部同步。'
+                return VerifyOutcome(
+                    accepted=False, error_code='WORKBENCH_UNVERIFIED', final_text=reviewed(summary),
+                    retry_feedback=summary + ' 本次仅更正完成说明，不调用工具。说明已执行的操作和核对限制，'
+                                   '不要把文件写入成功说成所有关联都已完成。',
+                )
             return VerifyOutcome(accepted=True, final_text=reviewed(final_text))
         delivered, detail = _check_html_delivery(
             self.workspace_dir, self.html_targets, results, prior_writes=self.tasks.prior_writes,

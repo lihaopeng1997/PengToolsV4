@@ -61,14 +61,13 @@ def controller_types(words, pairs, start, end, package, imports, *, response_bod
     return body, result, validated
 
 
-def response_reads(words, lines, start, end, *, fetch=False, members=None):
+def response_reads(words, lines, start, end, *, fetch=False, direct=False, members=None):
     """Follow a local awaited binding within its block. Never infer a wrapper's payload shape."""
     if start < 4 or words[start - 1] != 'await':
         return ()
     left = start - 2
     right = end + 1
-    direct = False
-    if words[left] == '(' and words[right:right + 3] == [')', '.', 'data'] and not fetch:
+    if words[left] == '(' and words[right:right + 3] == [')', '.', 'data'] and not fetch and not direct:
         direct = True
         left -= 1
         right += 3

@@ -21,6 +21,7 @@ _VOID = frozenset('area base br col embed hr img input link meta param source tr
 @dataclass
 class _Module:
     routes: tuple = ()
+    calls: tuple = ()
     exports: set[str] = field(default_factory=set)
     imports: dict[tuple[str, str], int] = field(default_factory=dict)
     setup: set[str] = field(default_factory=set)
@@ -33,6 +34,7 @@ class _Module:
 
 def _script(unit, text, line, setup):
     paths = {}
+    bindings = {}
     words, lines, _ = _code_tokens(text, False, line, module_paths=paths)
     words.extend([''] * 5)
     # Props, other component scripts and destructuring may supply additional template names.
@@ -82,8 +84,11 @@ def _script(unit, text, line, setup):
                             j += 2
                         if exporting:
                             unit.exports.add(local)
-                        elif setup and not (type_only or typed):
-                            unit.setup.add(local)
+                        elif not (type_only or typed):
+                            if setup:
+                                unit.setup.add(local)
+                            if source and _IDENTIFIER.fullmatch(local) and name != 'default':
+                                bindings[local] = (source, name) if local not in bindings else None
                         j += 1
                     i = end + 1
                     continue
@@ -96,6 +101,7 @@ def _script(unit, text, line, setup):
                     unit.exports.add(name)
                 if setup and kind not in {'interface', 'type'}:
                     unit.setup.add(name)
+    return {name: binding for name, binding in bindings.items() if binding}
 
 
 class _Template(HTMLParser):
@@ -186,24 +192,33 @@ def _parse(path, raw, *, template=True):
     decoded = decode_text_bytes(raw, max_size=_MAX_SOURCE)
     if not decoded.get('ok') or decoded.get('binary'):
         raise ValueError('unsupported source')
+    return parse_module(path, decoded['text'], template=template)
+
+
+def parse_module(path, text, *, template=True):
     unit = _Module()
-    text = decoded['text']
+    bindings = {}
     if path.lower().endswith('.vue'):
         line, start = 1, 0
+        scripts = 0
         for block in _SCRIPT.finditer(text):
             if block[1] is None:
                 continue
             setup = bool(re.search(r'\ssetup(?:\s|=|>)', block[0].split('>', 1)[0] + '>', re.I))
             line += text.count('\n', start, block.start(1))
             start = block.start(1)
-            _script(unit, block[1], line, setup)
+            scripts += 1
+            local = _script(unit, block[1], line, setup)
+            bindings = local if scripts == 1 else {}
         if template:
             template_members(text, unit)
     else:
-        _script(unit, text, 1, False)
+        bindings = _script(unit, text, 1, False)
     if template:
         from .api_review import endpoints
-        unit.routes = endpoints(path, text, members=unit.members)
+        calls = []
+        unit.routes = endpoints(path, text, members=unit.members, bindings=bindings, calls=calls)
+        unit.calls = tuple(calls)
     return unit
 
 
@@ -252,7 +267,7 @@ class WebReview(CrossFileReview):
     @staticmethod
     def contract(unit):
         if unit:
-            return unit.exports, unit.imports.keys(), unit.setup, unit.uses.keys(), unit.wildcard
+            return unit.exports, unit.imports.keys(), unit.setup, unit.uses.keys(), unit.wildcard, unit.calls
         return None
 
     def compare(self, before, after, index):

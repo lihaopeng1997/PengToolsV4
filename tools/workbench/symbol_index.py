@@ -45,7 +45,7 @@ def _python_symbols(text):
         pending.extend((child, owner, scope) for child in ast.iter_child_nodes(node))
 
 
-def _mapper_declarations(text, *, parameters=None, properties=None):
+def _mapper_declarations(text, *, parameters=None, properties=None, nested=None, columns=None):
     """Only index MyBatis mapper identifiers. Do not load DTDs or expand custom entities."""
     parser = expat.ParserCreate()
     rows = []
@@ -87,7 +87,11 @@ def _mapper_declarations(text, *, parameters=None, properties=None):
                 and tag in {'id', 'result', 'association', 'collection'}):
             prop = attrs.get('property', '')
             if _IDENTIFIER.fullmatch(prop):
-                properties[result_map[0], 'resultMap', result_map[1], prop] = parser.CurrentLineNumber
+                key = result_map[0], 'resultMap', result_map[1], prop
+                properties[key] = parser.CurrentLineNumber
+                column = attrs.get('column', '')
+                if columns is not None and tag in {'id', 'result'} and _IDENTIFIER.fullmatch(column):
+                    columns[key] = column if key not in columns else ''
         if tag in {'select', 'insert', 'update', 'delete', 'sql', 'resultMap'} and attrs.get('id'):
             rows.append((attrs['id'], parser.CurrentLineNumber, tag, owner))
             if parameters is not None and tag in {'select', 'insert', 'update', 'delete'}:
@@ -111,6 +115,9 @@ def _mapper_declarations(text, *, parameters=None, properties=None):
     def placeholders(chunk):
         if statement and parameters[statement] is not None:
             parameters[statement].update(re.findall(r'#\{\s*([^\W\d]\w{0,127})\s*(?=[.,}\[])', chunk))
+            if nested is not None:
+                for root, prop in re.findall(r'#\{\s*([^\W\d]\w{0,127})\.([^\W\d]\w{0,127})\s*(?=[,}])', chunk):
+                    nested.add((statement, root, prop))
 
     parser.EndElementHandler = end
     if parameters is not None:

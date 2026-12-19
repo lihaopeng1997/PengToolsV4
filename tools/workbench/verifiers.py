@@ -211,10 +211,47 @@ def _named_files(clause: str, *, command: bool = False) -> set[str]:
     return paths
 
 
+def _answer_body(answer):
+    body = re.sub(r'^\s*(?:\x60{3}|~{3}).*?(?:\x60{3}|~{3}|\Z)', '', answer, flags=re.M | re.S)
+    return re.sub(r'^\s*>[^\n]*', '', body, flags=re.M).replace('**', '')
+
+
+_ALIGNED = re.compile(
+    r'(?:前后端|接口|字段|映射|关联(?:文件|代码|修改|项)|各层|引用|调用方).{0,12}'
+    r'(?:均|都|已(?:经)?|全部|完全|保持).{0,5}(?:同步|一致|对齐|匹配)|'
+    r'(?:前后端|(?:所有|全部)(?:修改|关联|字段|接口|映射|引用|任务|问题))'
+    r'.{0,12}(?:均|都|已(?:经)?|全部).{0,5}(?:完成|修复|处理完|处理好)|'
+    r'(?:已(?:经)?|全部|均|都)(?:全部|完全|成功)?(?:同步|对齐)(?:了)?(?:所有|全部)?(?:前后端|接口|字段|映射|关联文件)|'
+    r'(?:没有|无|不存在)(?:任何|其他|剩余)?(?:遗漏|漏改|待处理项)|'
+    r'^(?:本次|本轮|任务|工作|需求)?(?:已(?:经)?)?(?:全部|全都|均|都)(?:已(?:经)?)?(?:完成|同步|搞定|处理完|修复)|'
+    r'\b(?:(?:all |everything is )(?:done|completed?|fixed)|(?:fields?|mappings?|frontend and backend|references?) '
+    r'(?:are |have been )?(?:fully |all )?(?:synced|synchronized|aligned|consistent)|nothing (?:left|missing))\b', re.I,
+)
+
+
+def claims_alignment(question, answer):
+    """Do not treat a receipt for one edit as a claim about every linked file."""
+    body = _answer_body(answer)
+    for clause in re.split(r'[。；;，,\n]|(?<=\.)\s+', body):
+        clause = clause.strip(' \t-*')
+        if _REFERENCE.search(clause) or re.search(
+                r'尚未|没有全部|还未|并未|未能|暂未|未完成|未全部|不保证|无法|不能|'
+                r'待确认|计划|准备|仍需|尚无证据|不确定|未确认|还没|'
+                r'\b(?:not|never|cannot|unable|pending)\b', clause, re.I):
+            continue
+        if re.search(r'(?:没有|无|不存在)(?:任何|其他|剩余)?(?:未同步|未对齐|不一致)', clause):
+            return True
+        if re.search(r'未同步|未对齐|不一致|未匹配|没有同步|没有对齐', clause):
+            continue
+        if _ALIGNED.search(clause):
+            return True
+    return bool(_DONE.fullmatch(body.strip()) and not _NON_ACTION.search(question)
+                and re.search(r'同步|联动|对齐|全部|所有|\b(?:sync|synchronize|align|all)\b', question, re.I))
+
+
 def _completion_claims(question: str, answer: str) -> tuple[bool, set[str], bool, bool]:
     """Only check claims of work done, with a narrow fallback for a bare 'done'."""
-    body = re.sub(r'^\s*(?:\x60{3}|~{3}).*?(?:\x60{3}|~{3}|\Z)', '', answer, flags=re.M | re.S)
-    body = re.sub(r'^\s*>[^\n]*', '', body, flags=re.M).replace('**', '')
+    body = _answer_body(answer)
     change = passed = ran = False
     targets = set()
     for clause in re.split(r'[。；;，,\n]|(?<=\.)\s+', body):
