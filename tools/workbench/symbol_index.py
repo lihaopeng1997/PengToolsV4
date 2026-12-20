@@ -157,7 +157,7 @@ def _code_tokens(text, java, first_line=1, *, param_names=None, module_paths=Non
     pairs, opens, angles = {}, [], []
     for match in _TOKEN.finditer(text):
         if match.lastgroup and (not include_literals or match[0].startswith('/')):
-            # Keep only simple annotation identifiers and relative module specifiers.
+            # Keep only simple annotation identifiers and static module specifiers.
             if (param_names is not None and len(tokens) >= 2 and match[0].startswith('"')
                     and re.fullmatch(r'[\w$-]{1,128}', match[0][1:-1])):
                 if tokens[-1] == '(' and tokens[-2] in {'Param', 'JsonProperty', 'JsonAlias'}:
@@ -167,7 +167,7 @@ def _code_tokens(text, java, first_line=1, *, param_names=None, module_paths=Non
                     param_names[len(tokens) - 1] = match[0][1:-1]
             if (module_paths is not None and tokens and tokens[-1] == 'from'
                     and match[0][:1] in ('"', "'") and match[0][-1] == match[0][0]
-                    and re.fullmatch(r'\.\.?/[\w$./ -]{1,240}', match[0][1:-1])):
+                    and re.fullmatch(r'\.\.?/[\w$./ -]{1,240}|[\w$@#~][\w$@#~./-]{0,239}', match[0][1:-1])):
                 module_paths[len(tokens) - 1] = match[0][1:-1]
             continue
         word = match[0]

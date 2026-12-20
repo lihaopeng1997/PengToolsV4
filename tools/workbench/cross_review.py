@@ -23,6 +23,7 @@ class PreviewEvidence:
     def __init__(self):
         self.deadline = time.monotonic() + 2
         self.files = {}
+        self.configs = {}
         self.complete = True
 
     def observe(self, path, info, raw=None):
@@ -41,6 +42,10 @@ class PreviewEvidence:
 
         if not self.complete or not self.files:
             return False
+        if self.configs:
+            from .module_paths import configs_unchanged
+            if not configs_unchanged(workspace, self.configs):
+                return False
         for change in changes.values():
             if not change.before_ok or not change.after_ok or change.disk_problem(workspace):
                 return False

@@ -14,6 +14,7 @@ from .api_fields import controller_types, field_notes, response_reads
 from .api_links import Wrapper, consumers, imported_calls, linked_calls, wrapper_for, wrapper_starts
 from .cross_review import CrossFileReview, _display
 from .java_review import _classes, load_models
+from .module_paths import PathAliases
 from .sandbox import _file_fingerprint, _is_sensitive_credential_file, validate_path
 from .symbol_index import _MAX_FILES, _MAX_SOURCE, _SCRIPT, _code_tokens
 from .tools_fs import _search_files
@@ -38,6 +39,7 @@ class _Endpoint:
     body_type: str = ''
     return_type: str = ''
     validated: bool = False
+    envelope: str = ''
     body: frozenset[str] | None = None
     nulls: frozenset[str] = frozenset()
     empty: frozenset[str] = frozenset()
@@ -51,7 +53,7 @@ class _Endpoint:
         return self.body, self.nulls, self.empty, self.blank
 
     def same_payload(self, other):
-        if (self.body_type != other.body_type or self.return_type != other.return_type
+        if (self.body_type != other.body_type or self.return_type != other.return_type or self.envelope != other.envelope
                 or self.validated != other.validated or self.reads != other.reads or self.wrapper != other.wrapper
                 or (self.wrapper and self.wrapper.name != other.wrapper.name)):
             return False
@@ -201,11 +203,11 @@ def _spring(text):
             combined = base.rstrip('/') + '/' + suffix.lstrip('/') if suffix else base
             path = _route('/' + combined.lstrip('/'), spring=True)
             if path:
-                body_type, return_type, validated = controller_types(
+                body_type, return_type, validated, envelope = controller_types(
                     words, pairs, i, pairs[i], package, imports, response_body=response_body or method_body,
                 )
                 yield _Endpoint(verb, path, _required(words, pairs, i + 1, pairs[i]), line,
-                                words[i - 1], body_type, return_type, validated)
+                                words[i - 1], body_type, return_type, validated, envelope)
             mapping = None
             method_body = False
             i = pairs[i]
@@ -470,12 +472,13 @@ class ApiReview(CrossFileReview):
         if page_only and not calls_changed:
             return
         # A page-only change needs its explicit imports, not every other consumer.
+        aliases = PathAliases(self)
         targets = set()
         if page_only:
             for pages in (old_calls, new_calls):
                 for path, calls in pages.items():
                     for call in calls:
-                        targets.update(_targets(path, call.spec))
+                        targets.update(_targets(path, call.spec, aliases))
             if not targets:
                 return
         old_paths = {os.path.normcase(p): p for p, u in before.items() if u}
@@ -506,7 +509,8 @@ class ApiReview(CrossFileReview):
             changed_routes = None
             if self.model_changes and previous == current:
                 changed_routes = {key for key, servers in _servers(current).items()
-                                  if any({s.body_type, s.return_type} & self.model_changes for _, s in servers)}
+                                  if any({s.body_type, s.return_type, s.envelope} & self.model_changes
+                                         for _, s in servers)}
             names = {c.wrapper.name for clients in current.values() for c in clients if c.wrapper
                      and (changed_routes is None or (c.verb, c.path) in changed_routes)}
             if not names:
@@ -528,8 +532,7 @@ class ApiReview(CrossFileReview):
                 continue
             try:
                 text = decoded['text']
-                if (not page_only and not rel.lower().endswith('.java')
-                        and 'import' in text and 'from' in text and './' in text):
+                if not page_only and not rel.lower().endswith('.java') and 'import' in text and 'from' in text:
                     module = parse_module(rel, text)
                     found = module.routes
                     if module.calls:
@@ -544,8 +547,8 @@ class ApiReview(CrossFileReview):
                 digests[rel] = hashlib.sha256(raw).hexdigest()
 
         old_routes, new_routes = _servers(previous), _servers(current)
-        prior = linked_calls(old_calls, old_paths)
-        latest = linked_calls(new_calls, new_paths)
+        prior = linked_calls(old_calls, old_paths, aliases)
+        latest = linked_calls(new_calls, new_paths, aliases)
         models, field_pairs = set(), []
         replacements = {path: _replacements(old, current[path]) for path, old in previous.items()}
         callers = Counter((client.verb, client.path) for path, clients in previous.items()
@@ -609,7 +612,7 @@ class ApiReview(CrossFileReview):
                         or callers[old_client.verb, old_client.path] != 1
                         or server.handler != old_server.handler
                         or not server.same_payload(old_server) or not client.same_payload(old_client)
-                        or {server.body_type, server.return_type} & self.model_changes):
+                        or {server.body_type, server.return_type, server.envelope} & self.model_changes):
                     continue
                 fix_client = server != old_server
                 source, target = (controller, caller) if fix_client else (caller, controller)
@@ -640,8 +643,10 @@ class ApiReview(CrossFileReview):
                      or old_server.validated != server.validated or old_client.request_fields != client.request_fields)):
             names.update(body)
         if (all(result) and client.reads and
-                (result[0] != result[1] or result[1] in self.model_changes or old_client.reads != client.reads)):
+                (result[0] != result[1] or old_server.envelope != server.envelope
+                 or {result[1], server.envelope} & self.model_changes or old_client.reads != client.reads)):
             names.update(result)
+            names.update(name for name in (old_server.envelope, server.envelope) if name)
         return names
 
     def correction(self, prompt):

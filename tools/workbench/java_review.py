@@ -44,6 +44,8 @@ class _Unit:
     defaults: set[str] = field(default_factory=set)
     ignored: set[str] = field(default_factory=set)
     custom_json: bool = False
+    type_parameter: str = ''
+    payload_properties: set[str] = field(default_factory=set)
     copies: dict[tuple[str, str], int] = field(default_factory=dict)
     mappings: dict[tuple[str, str, str, str], int] = field(default_factory=dict)
 
@@ -51,7 +53,8 @@ class _Unit:
 def _model_shape(unit):
     if unit and unit.kind == 'class' and not unit.routes:
         return (unit.name, unit.fields, unit.getters, unit.setters, unit.json_names, unit.json_aliases,
-                unit.required, unit.defaults, unit.ignored, unit.custom_json, unit.inherited)
+                unit.required, unit.defaults, unit.ignored, unit.custom_json, unit.inherited,
+                unit.type_parameter, unit.payload_properties)
 
 
 def _contract(unit):
@@ -83,6 +86,8 @@ def _bean_property(unit, head, types, flags, annotations):
     elif not types and ((prefix == 'get' and head[-2] != 'void')
                         or (prefix == 'is' and head[-2] in {'boolean', 'Boolean'})):
         unit.getters.add(name)
+        if prefix == 'get' and head[-2] == unit.type_parameter and '<' not in head:
+            unit.payload_properties.add(name)
     else:
         return
     _json_property(unit, name, flags, annotations)
@@ -133,6 +138,10 @@ def _declared_type(head, package, imports):
         raise ValueError('unsupported top-level type')
     unit = _Unit(kind, package + head[head.index(kind) + 1])
     unit.inherited = 'extends' in head
+    start = head.index(kind) + 2
+    if (kind == 'class' and head[start:start + 1] == ['<'] and head[start + 2:start + 3] == ['>']
+            and _IDENTIFIER.fullmatch(head[start + 1])):
+        unit.type_parameter = head[start + 1]
     if kind == 'class' and 'implements' in head and 'abstract' not in head:
         # Strip generic arguments before splitting the list of direct interfaces.
         parents = []
@@ -245,6 +254,10 @@ def _java_unit(text):
             elif depth == 1 and unit.kind == 'class':
                 for name in _fields(head):
                     unit.fields.add(name)
+                    if unit.type_parameter:
+                        declaration = head[:head.index('=')] if '=' in head else head
+                        if declaration[-2:] == [unit.type_parameter, name] and ',' not in declaration:
+                            unit.payload_properties.add(name)
                     if head[-1] == name and head[-2][:1].isupper() and '.' not in head and ',' not in head:
                         field_types[name] = _qualified(head[-2], package, imports)
                     _json_property(unit, name, flags, annotations)
@@ -726,5 +739,6 @@ class JavaReview(CrossFileReview):
                 peers.update(info[0] for _, info in _bound_properties(_links(units)) if info[0] not in models)
         load_models(self, peers, before, after)
         self.api_models = models.intersection(name for unit in after.values() if unit
-                                              for route in unit.routes for name in (route.body_type, route.return_type))
+                                              for route in unit.routes
+                                              for name in (route.body_type, route.return_type, route.envelope))
         yield from _compare(before, after)

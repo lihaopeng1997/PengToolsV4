@@ -16,23 +16,39 @@ def _type(words, package, imports):
     return _qualified(''.join(words), package, imports) if words[-1][:1].isupper() else ''
 
 
-def controller_types(words, pairs, start, end, package, imports, *, response_body):
-    """Only direct request types and direct or ResponseEntity-wrapped return types."""
-    stop = start - 1
-    if words[stop - 1] == '>':
-        # Skip unknown wrappers. A custom envelope may change the field path.
-        left = stop - 2
-        while left > 0 and (_IDENTIFIER.fullmatch(words[left]) or words[left] == '.'):
-            left -= 1
-        result = (_type(words[left + 1:stop - 1], package, imports)
-                  if words[left - 1:left + 1] == ['ResponseEntity', '<'] else '')
-    elif response_body:
+def _response_types(words, stop, package, imports, response_body):
+    """Read a direct type or one application envelope, optionally inside Spring ResponseEntity."""
+    depth = 0
+    while stop and words[stop - 1] == '>':
+        depth += 1
+        stop -= 1
+    if depth > 2:
+        return '', ''
+    names = []
+    for i in range(depth + 1):
         left = stop - 1
         while left > 1 and words[left - 1] == '.':
             left -= 2
-        result = _type(words[left:stop], package, imports)
-    else:
-        result = ''  # A plain MVC controller may return a view model.
+        if left < 1 or (i < depth and words[left - 1] != '<'):
+            return '', ''
+        names.append(words[left:stop])
+        stop = left - 1
+    outer = ''.join(names[-1])
+    spring = 'org.springframework.http.ResponseEntity'
+    if depth and (outer == spring or (outer == 'ResponseEntity' and imports.get(outer, spring) == spring)):
+        names.pop()
+    elif not response_body:
+        return '', ''
+    if len(names) > 2:
+        return '', ''
+    envelope = _type(names[1], package, imports) if len(names) == 2 else ''
+    if len(names) == 2 and not envelope:
+        return '', ''
+    return _type(names[0], package, imports), envelope
+
+
+def controller_types(words, pairs, start, end, package, imports, *, response_body):
+    result, envelope = _response_types(words, start - 1, package, imports, response_body)
     body, validated = '', False
     pos = start + 1
     while pos < end:
@@ -58,7 +74,7 @@ def controller_types(words, pairs, start, end, package, imports, *, response_bod
             validated = required
             break
         pos += 1
-    return body, result, validated
+    return body, result, validated, envelope
 
 
 def response_reads(words, lines, start, end, *, fetch=False, direct=False, members=None):
@@ -86,7 +102,7 @@ def response_reads(words, lines, start, end, *, fetch=False, direct=False, membe
         return ()
     if words[declaration] != 'const':
         members = None  # A mutable binding may have another value when Vue renders.
-    fields = {}
+    fields, replaced = {}, set()
     # A variable may be rebound or shadowed. Stay inside the straight-line portion of the scope.
     for i in range(right, min(len(lines), right + 512)):
         if words[i] in {'}', 'function', '=>'}:
@@ -116,21 +132,54 @@ def response_reads(words, lines, start, end, *, fetch=False, direct=False, membe
             if words[pos] == '=' and words[pos + 1] != '=':
                 members = None
                 break
-        if words[pos] == '?':
-            pos += 1
-        if (words[pos] == '.' and _IDENTIFIER.fullmatch(words[pos + 1])
-                and words[pos + 2] != '(' and (words[pos + 2] != '=' or words[pos + 3] == '=')):
-            fields.setdefault(words[pos + 1], lines[pos + 1])
+        chain = []
+        for _ in range(2):
+            pos += int(words[pos] == '?')
+            if (words[pos] != '.' or not _IDENTIFIER.fullmatch(words[pos + 1])
+                    or words[pos + 2] == '('):
+                break
+            member = words[pos + 1]
+            if not chain and member in replaced:
+                break
+            if words[pos + 2] == '=' and words[pos + 3] != '=':
+                if not chain:
+                    # Do not associate later reads of a replaced property with the response.
+                    replaced.add(member)
+                break
+            chain.append(member)
+            fields.setdefault('.'.join(chain), lines[pos + 1])
+            pos += 2
     if members and (not fetch or direct):
         prefix = () if direct else ('data',)
         for chain, line in members.get(variable, {}).items():
-            if chain[:-1] == prefix:
-                fields.setdefault(chain[-1], line)
+            if (chain[:len(prefix)] == prefix and 1 <= len(chain) - len(prefix) <= 2
+                    and chain[len(prefix)] not in replaced):
+                fields.setdefault('.'.join(chain[len(prefix):]), line)
     return tuple(fields.items())
 
 
-def _field_issues(server, client, models):
-    for direction, type_name in [('请求体', server.body_type), ('返回值', server.return_type)]:
+def _payload_path(server, models):
+    """An empty prefix denotes an unwrapped DTO. None means the wire shape is unknown."""
+    if not server.envelope:
+        return ''
+    entry = models.get(server.envelope)
+    if not entry:
+        return None
+    model = entry[1]
+    props = model.payload_properties - model.ignored
+    if model.inherited or model.custom_json or len(props) != 1:
+        return None
+    prop = next(iter(props))
+    name = model.json_names.get(prop, prop)
+    others = (model.fields | model.getters) - model.ignored - props
+    return None if any(model.json_names.get(p, p) == name for p in others) else name
+
+
+def _field_issues(server, client, models, payload):
+    for direction, type_name in [('请求体', server.body_type), ('响应包装', server.envelope),
+                                 ('返回值', server.return_type)]:
+        if direction != '请求体' and payload is None:
+            continue
         entry = models.get(type_name)
         if not entry:
             continue
@@ -159,8 +208,10 @@ def _field_issues(server, client, models):
                     elif model.required[prop] == 'NotBlank' and keys <= client.blank:
                         yield (direction, name, 'blank'), (client.line, path, f'请求体必填字段 {name} 为空白')
             used = {key: client.line for key in sorted(client.body)}
+        elif direction == '返回值' and payload:
+            used = {key.split('.', 1)[1]: line for key, line in client.read_lines if key.startswith(payload + '.')}
         else:
-            used = dict(client.read_lines)
+            used = {key: line for key, line in client.read_lines if '.' not in key}
         for key, line in used.items():
             if key not in accepted:
                 yield (direction, key, 'unknown'), (line, path, f'{direction}字段 {key} 未找到对应属性')
@@ -168,9 +219,15 @@ def _field_issues(server, client, models):
 
 def field_notes(old_server, old_client, server, client, before, after, caller):
     """A missing type or dynamic body is not evidence of a newly broken binding."""
-    previous = dict(_field_issues(old_server, old_client, before))
-    for key, (line, path, problem) in _field_issues(server, client, after):
+    prior_payload = _payload_path(old_server, before)
+    payload = _payload_path(server, after)
+    previous = dict(_field_issues(old_server, old_client, before, prior_payload))
+    for key, (line, path, problem) in _field_issues(server, client, after, payload):
+        if key[0] != '请求体' and prior_payload is None:
+            continue
         old_type = old_server.body_type if key[0] == '请求体' else old_server.return_type
+        if key[0] == '响应包装' and old_server.envelope:
+            old_type = old_server.envelope
         if key in previous or not before.get(old_type):
             continue
         old_model = before[old_type][1]
@@ -178,4 +235,6 @@ def field_notes(old_server, old_client, server, client, before, after, caller):
             continue
         if key[0] == '请求体' and old_client.body is None:
             continue
+        if key[0] == '返回值' and payload:
+            problem += f'（经 {_display(after[server.envelope][0])} 的 {payload}）'
         yield f'{_display(caller)}:{line} {problem}，请核对 {_display(path)}。'

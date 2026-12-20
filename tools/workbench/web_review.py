@@ -11,6 +11,7 @@ from html.parser import HTMLParser
 from tools.text_file_codec import decode_text_bytes
 
 from .cross_review import CrossFileReview, _display
+from .module_paths import PathAliases
 from .symbol_index import _IDENTIFIER, _MAX_FILES, _MAX_SOURCE, _SCRIPT, _code_tokens
 from .tools_fs import _search_files
 
@@ -130,7 +131,8 @@ class _Template(HTMLParser):
                 continue
             self.unit.uses.setdefault(name, lines[i])
             pos, chain = i + 1, []
-            while len(chain) < 2 and pos < len(words):
+            # Axios response.data, one confirmed Java envelope property, then the DTO field.
+            while len(chain) < 3 and pos < len(words):
                 pos += int(words[pos] == '?')
                 if pos + 1 >= len(words) or words[pos] != '.' or not _IDENTIFIER.fullmatch(words[pos + 1]):
                     break
@@ -222,11 +224,15 @@ def parse_module(path, text, *, template=True):
     return unit
 
 
-def _targets(importer, spec):
+def _targets(importer, spec, aliases):
     """Return candidate keys only. A specifier from source is never opened directly."""
-    base = os.path.normcase(os.path.normpath(os.path.join(os.path.dirname(importer), spec)))
-    if base == '..' or base.startswith('..' + os.sep) or os.path.isabs(base):
+    if spec.startswith(('./', '../')):
+        base = os.path.normpath(os.path.join(os.path.dirname(importer), spec))
+    else:
+        base = aliases.resolve(importer, spec)
+    if not base or base == '..' or base.startswith('..' + os.sep) or os.path.isabs(base):
         return set()
+    base = os.path.normcase(base)
     stem, ext = os.path.splitext(base)
     if ext in {'.js', '.jsx'}:
         return {base, stem + ('.ts' if ext == '.js' else '.tsx')}
@@ -235,7 +241,7 @@ def _targets(importer, spec):
     return {prefix + suffix for prefix in (base, os.path.join(base, 'index')) for suffix in EXTENSIONS}
 
 
-def _imports(before, after):
+def _imports(before, after, aliases, unparsed):
     empty = _Module()
     paths = {os.path.normcase(p): p for p in before.keys() | after.keys()}
     for path, module in after.items():
@@ -243,7 +249,10 @@ def _imports(before, after):
             continue
         importer_before = before.get(path) or empty
         for (spec, name), line in module.imports.items():
-            candidates = [paths[k] for k in _targets(path, spec) if k in paths]
+            keys = _targets(path, spec, aliases)
+            if not keys.isdisjoint(unparsed):
+                continue  # An unparsed sibling may win module resolution.
+            candidates = [paths[k] for k in keys if k in paths]
             current = [key for key in candidates if after.get(key)]
             prior = [key for key in candidates if before.get(key)]
             if len(current) > 1 or len(prior) > 1:
@@ -271,6 +280,7 @@ class WebReview(CrossFileReview):
         return None
 
     def compare(self, before, after, index):
+        aliases = PathAliases(self)
         removed, targets = set(), set()
         empty = _Module()
         for path, original in before.items():
@@ -287,19 +297,27 @@ class WebReview(CrossFileReview):
                            '未找到对应的 script setup 声明，请核对事件绑定。')
             removed.update(old.exports - new.exports)
             for spec, _ in new.imports.keys() - old.imports.keys():
-                targets.update(_targets(path, spec))
+                targets.update(_targets(path, spec, aliases))
         if not removed and not targets:
             return
 
         # An export removal needs its consumers. An import-only edit needs just its targets.
-        files = _search_files(self.workspace, '', self.cancel_cb, extensions=EXTENSIONS)
-        if not removed:
-            files = ((rel, path) for rel, path in files if os.path.normcase(rel) in targets)
-        for rel, raw in self.sources(files, _MAX_FILES, index=index, related=removed if not targets else None):
+        unparsed = set()
+
+        def candidates():
+            for rel, path in _search_files(self.workspace, '', self.cancel_cb, extensions=EXTENSIONS):
+                key = os.path.normcase(rel)
+                if removed or key in targets:
+                    if key not in self.changes:
+                        unparsed.add(key)
+                    yield rel, path
+
+        for rel, raw in self.sources(candidates(), _MAX_FILES, index=index, related=removed if not targets else None):
             try:
                 module = _parse(rel, raw, template=False)
             except (ValueError, IndexError):
                 self.partial = True
                 continue
             before[rel] = after[rel] = module
-        yield from _imports(before, after)
+            unparsed.discard(os.path.normcase(rel))
+        yield from _imports(before, after, aliases, unparsed)

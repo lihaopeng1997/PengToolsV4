@@ -162,11 +162,11 @@ def imported_calls(words, lines, pairs, bindings, members, parts, payload_fields
             yield ImportedCall(spec, name, lines[i], args, reads, locations)
 
 
-def linked_calls(pages, paths):
+def linked_calls(pages, paths, aliases):
     result = defaultdict(lambda: defaultdict(list))
     for page, calls in pages.items():
         for call in calls:
-            matches = _targets(page, call.spec) & paths.keys()
+            matches = _targets(page, call.spec, aliases) & paths.keys()
             if len(matches) == 1:
                 key = paths[matches.pop()], call.name
                 result[key][page].append(call)
