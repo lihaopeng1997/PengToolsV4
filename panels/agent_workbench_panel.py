@@ -2203,10 +2203,11 @@ class AgentWorkbenchPanel(QWidget):
         except OSError:
             return
         from tools.document_reader import MAX_DOCUMENT_FILE_SIZE, is_document_file
+        from tools.workbench.sandbox import MAX_FILE_SIZE as _WB_MAX_TEXT_SIZE
         is_doc = is_document_file(full)
-        size_cap = MAX_DOCUMENT_FILE_SIZE if is_doc else 200 * 1024
+        size_cap = MAX_DOCUMENT_FILE_SIZE if is_doc else _WB_MAX_TEXT_SIZE
         if size > size_cap:
-            limit_label = f'{size_cap // (1024 * 1024)}MB' if is_doc else '200KB'
+            limit_label = f'{size_cap // (1024 * 1024)}MB'
             self.preview.setPlainText(
                 f'文件超过 {limit_label} 限制（{size // 1024}KB），拒绝读取。' if self.language == 'zh'
                 else f'File exceeds the {limit_label} limit ({size // 1024}KB); read denied.'

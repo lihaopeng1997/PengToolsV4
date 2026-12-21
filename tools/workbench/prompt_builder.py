@@ -56,7 +56,7 @@ TOOL_SCHEMAS = [
     },
     {
         'name': 'read_file',
-        'description': '读取工作区文本文件（代码/.sql/.md/.json/.csv等）及只读提取办公文档（.xlsx/.xls/.docx/.pptx/.pdf）。支持按行号范围（start_line/end_line，带行号输出）或按字符偏移（start_offset/char_count，默认最多 12000 字符）分段读取。',
+        'description': '读取工作区文本文件（代码/.sql/.md/.json/.csv等）及只读提取办公文档（.xlsx/.xls/.docx/.doc/.pptx/.pdf）。支持按行号范围（start_line/end_line，带行号输出）或按字符偏移（start_offset/char_count，默认最多 12000 字符）分段读取。',
         'parameters': {
             'type': 'object',
             'properties': {
@@ -583,6 +583,7 @@ def build_tool_system_prompt(
         extra_rules.append(
             '定位类、方法时优先 search_code(pattern="名称", mode="definitions")，查同名引用用 references。'
             '支持 Python、Java、JS/TS、Vue 脚本和 MyBatis XML。候选需用 read_file 核对，不能据同名认定调用关系。'
+            '修改公开类、接口方法、DTO 字段、导出符号或 Controller 接口路径前，先用 references 摸清调用方与前端 API 影响范围再动手。'
             '结果截断时用 file_pattern 缩小范围，查不到时可改用 text。'
         )
     if effective_allowed is None or bool(effective_allowed & {'write_file', 'edit_file', 'multi_edit', 'delete_file', 'create_ppt', 'run_svn'}):

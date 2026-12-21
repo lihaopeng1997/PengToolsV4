@@ -49,7 +49,7 @@ from tools.workbench.sandbox import (
 )
 from tools.workbench.tools_media import _detect_image_mime, has_valid_image_signature
 
-MAX_TEXT_FILE_SIZE = 256 * 1024  # 256 KB
+MAX_TEXT_FILE_SIZE = 5 * 1024 * 1024  # 5 MB（自动按上下文预算截断）
 # MAX_TEXT_ATTACHMENT_CHARS imported from tools.model_chat_store (single source of truth)
 MAX_IMAGE_FILE_SIZE = MAX_VISION_ATTACHMENT_BYTES        # 3 MB（推荐：均衡最稳）
 MAX_IMAGE_ATTACHMENTS = MAX_VISION_ATTACHMENTS_PER_TURN  # 单轮最多 4 张
@@ -658,9 +658,9 @@ class ModelChatPanel(QWidget):
             '选择文档或文本文件' if zh else 'Pick documents or text files',
             start,
             (
-                '文档与文本 (*.txt *.sql *.py *.json *.md *.csv *.log *.yaml *.yml *.xml *.sh *.conf *.env *.xlsx *.xlsm *.xls *.docx *.pptx *.pdf);;所有文件 (*.*)'
+                '文档与文本 (*.txt *.sql *.py *.json *.md *.csv *.log *.yaml *.yml *.xml *.sh *.conf *.env *.xlsx *.xlsm *.xls *.docx *.doc *.pptx *.pdf);;所有文件 (*.*)'
                 if zh else
-                'Documents & Text (*.txt *.sql *.py *.json *.md *.csv *.log *.yaml *.yml *.xml *.sh *.conf *.env *.xlsx *.xlsm *.xls *.docx *.pptx *.pdf);;All Files (*)'
+                'Documents & Text (*.txt *.sql *.py *.json *.md *.csv *.log *.yaml *.yml *.xml *.sh *.conf *.env *.xlsx *.xlsm *.xls *.docx *.doc *.pptx *.pdf);;All Files (*)'
             ),
             language=self.language,
         )
@@ -699,12 +699,17 @@ class ModelChatPanel(QWidget):
                     continue
                 sz = os.path.getsize(p)
                 if sz > MAX_TEXT_FILE_SIZE:
-                    show_warning(self, '文件过大', f'文件「{fname}」超过 {MAX_TEXT_FILE_SIZE // 1024} KB 限制。')
+                    limit_label = (
+                        f'{MAX_TEXT_FILE_SIZE // (1024 * 1024)} MB'
+                        if MAX_TEXT_FILE_SIZE >= 1024 * 1024
+                        else f'{MAX_TEXT_FILE_SIZE // 1024} KB'
+                    )
+                    show_warning(self, '文件过大', f'文件「{fname}」超过 {limit_label} 限制。')
                     continue
                 with open(p, 'rb') as f:
                     raw_bytes = f.read()
                 from tools.text_file_codec import decode_text_bytes
-                res = decode_text_bytes(raw_bytes, filename=fname)
+                res = decode_text_bytes(raw_bytes, filename=fname, max_size=MAX_TEXT_FILE_SIZE)
                 if not res.get('ok') or res.get('binary'):
                     show_warning(
                         self,

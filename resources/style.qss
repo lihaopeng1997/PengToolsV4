@@ -5449,3 +5449,59 @@ QPushButton#ops-compact-btn[primaryCompact="true"]:hover {
     border-color: __PRIMARY__;
     color: #FFFFFF;
 }
+
+/* ── 自我学习工作台（搜索框 / 分类徽标 / 单元格预览栏 / 页内查找 / 表格底栏 / Word 阅读区） ── */
+QLineEdit#learn-search {
+    background: __SURFACE__;
+    color: __TEXT_STRONG__;
+    border: 1.5px solid __BORDER__;
+    border-radius: 8px;
+    padding: 3px 10px;
+    font-size: 13px;
+}
+QLineEdit#learn-search:focus {
+    border: 2px solid __FOCUS_RING__;
+    outline: none;
+}
+QLabel#learn-category-badge {
+    color: __PRIMARY_ACTIVE__;
+    background: __PRIMARY_SOFT__;
+    border: 1px solid #DDD6FE;
+    border-radius: 9px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QFrame#learn-formula-bar,
+QFrame#learn-find-bar,
+QFrame#learn-sheet-footer {
+    background: __SURFACE__;
+    border: 1px solid __BORDER__;
+    border-radius: 8px;
+}
+QLabel#learn-cell-ref {
+    background: __PRIMARY_SOFT__;
+    color: __PRIMARY_ACTIVE__;
+    border: 1px solid __BORDER__;
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-family: 'Cascadia Mono', 'Consolas', monospace;
+    font-size: 12px;
+    font-weight: 600;
+}
+QTextEdit#private-word-view {
+    background: __SURFACE__;
+    color: __TEXT_STRONG__;
+    border: 1px solid __BORDER__;
+    border-radius: 10px;
+    padding: 12px 16px;
+    selection-background-color: __PRIMARY_SOFT__;
+    selection-color: __TEXT_STRONG__;
+}
+QPushButton[toggleChip="true"]:checked,
+QPushButton[activeSort="true"] {
+    background: __PRIMARY_SOFT__;
+    color: __PRIMARY_ACTIVE__;
+    border-color: __PRIMARY__;
+    font-weight: 600;
+}

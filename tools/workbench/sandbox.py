@@ -32,7 +32,7 @@ _BUDGET_REASON_TEXT = {
 }
 _BUDGET_NEXT_STEP = '已完成的步骤都保留着：发送「继续」可接着做，或把范围缩小到具体目录/文件再问。'
 
-MAX_FILE_SIZE = 2 * 1024 * 1024
+MAX_FILE_SIZE = 5 * 1024 * 1024
 _WORKSPACE_FILE_CHANGES = frozenset({'write_file', 'edit_file', 'multi_edit', 'delete_file', 'create_ppt'})
 MAX_READ_FILE_CHARS = 12_000
 MAX_CONTEXT_INPUT_ESTIMATE = DEFAULT_CONTEXT_INPUT_BYTES
@@ -41,7 +41,7 @@ TOOL_ID_PREFIX = 'call_'
 INVALID_TOOL_ARGUMENTS = 'INVALID_TOOL_ARGUMENTS'
 UNKNOWN_TOOL = 'UNKNOWN_TOOL'
 
-DOCUMENT_EXTENSIONS = frozenset({'.xlsx', '.xlsm', '.xls', '.docx', '.pptx', '.pdf'})
+DOCUMENT_EXTENSIONS = frozenset({'.xlsx', '.xlsm', '.xls', '.docx', '.doc', '.pptx', '.pdf'})
 IMAGE_EXTENSIONS = frozenset({'.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'})
 WHITELIST_EXTENSIONS = frozenset(
     '.py .js .jsx .ts .tsx .vue .html .css .scss .less .md .json .txt .yml .yaml .xml '
