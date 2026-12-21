@@ -41,6 +41,7 @@ class FoldablePlainTextEdit(QPlainTextEdit):
     """带行号、折叠边栏、差异标记与右侧缩略图的 QPlainTextEdit。"""
 
     folds_changed = pyqtSignal()
+    zoom_requested = pyqtSignal(int)
 
     def __init__(
         self,
@@ -136,7 +137,7 @@ class FoldablePlainTextEdit(QPlainTextEdit):
         return digits * char_w + 10
 
     def fold_margin_width(self) -> int:
-        return self._line_number_width() + 18
+        return self._line_number_width() + self._fold_column_width()
 
     def is_fold_column_x(self, x: float) -> bool:
         if not self._show_line_numbers:
@@ -388,18 +389,27 @@ class FoldablePlainTextEdit(QPlainTextEdit):
         top = self.blockBoundingGeometry(block).translated(offset).top()
         bottom = top + self.blockBoundingRect(block).height()
 
-        fold_w = 18
+        fold_w = self._fold_column_width()
         num_w = self._line_number_width()
         total_w = self._fold_margin.width()
         cur_line = self.textCursor().blockNumber()
 
-        num_font = QFont(self.font())
-        num_font.setPointSize(max(8, num_font.pointSize() - 1))
+        base_font = self.font()
+        num_font = QFont(base_font)
+        if base_font.pixelSize() > 0:
+            num_font.setPixelSize(max(8, base_font.pixelSize() - 1))
+        else:
+            num_font.setPointSize(max(8, base_font.pointSize() - 1))
         num_font.setBold(False)
 
-        mark_font = QFont(self.font())
-        mark_font.setPointSize(max(8, mark_font.pointSize() - 1))
+        mark_font = QFont(base_font)
+        if base_font.pixelSize() > 0:
+            mark_font.setPixelSize(max(8, base_font.pixelSize() - 1))
+        else:
+            mark_font.setPointSize(max(8, base_font.pointSize() - 1))
         mark_font.setBold(True)
+
+        box_size = max(12, min(18, fold_w - 6))
 
         while block.isValid() and top <= event.rect().bottom():
             if block.isVisible() and bottom >= event.rect().top():
@@ -418,12 +428,12 @@ class FoldablePlainTextEdit(QPlainTextEdit):
                 if line in self._region_map:
                     collapsed = line in self._collapsed
                     mark = '+' if collapsed else '−'
-                    box_x = max(0, total_w - fold_w) + (fold_w - 12) // 2
+                    box_x = max(0, total_w - fold_w) + (fold_w - box_size) // 2
                     box = QRect(
                         box_x,
-                        int(top + (bottom - top - 12) / 2),
-                        12,
-                        12,
+                        int(top + (bottom - top - box_size) / 2),
+                        box_size,
+                        box_size,
                     )
                     painter.setFont(mark_font)
                     painter.setPen(icon if collapsed else icon_muted)
@@ -511,3 +521,34 @@ class FoldablePlainTextEdit(QPlainTextEdit):
             self._fold_margin.update()
             if self._glance is not None:
                 self._glance.update()
+
+    def _fold_column_width(self) -> int:
+        font = self.font()
+        px = font.pixelSize() if font.pixelSize() > 0 else max(10, int(font.pointSize() * 1.33))
+        box_size = max(12, min(18, int(px * 0.85)))
+        return max(18, box_size + 6)
+
+    def on_font_zoom_changed(self) -> None:
+        """字号变化后刷新行号栏宽、折叠槽、缩进参考线与右侧缩略图视口。"""
+        self._update_margin_width()
+        self._fold_margin.update()
+        self.viewport().update()
+        if self._glance is not None:
+            self._glance.update()
+        QTimer.singleShot(0, self._update_margin_width)
+
+    def wheelEvent(self, event):  # noqa: N802 — Qt API
+        if bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            angle_y = event.angleDelta().y()
+            pixel_y = event.pixelDelta().y() if angle_y == 0 else 0
+            delta = angle_y if angle_y != 0 else pixel_y
+            if delta != 0:
+                steps = int(delta / 120) if angle_y != 0 and abs(angle_y) >= 120 else (1 if delta > 0 else -1)
+                if getattr(self, '_has_external_zoom_handler', False):
+                    self.zoom_requested.emit(steps)
+                else:
+                    self.zoomIn(steps)
+                    self.on_font_zoom_changed()
+                event.accept()
+                return
+        super().wheelEvent(event)

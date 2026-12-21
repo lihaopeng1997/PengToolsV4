@@ -31,6 +31,7 @@ from tools.text_dev_helpers import (
 from ui.confirm_dialog import show_error, show_info, show_warning
 from ui.design_system import apply_button, apply_surface
 from ui.field_metrics import size_enum_combo
+from ui.font_zoom import FontZoomController, FontZoomGroup
 from ui.format_workspaces import JsonMultiTabWorkspace, XmlMultiTabWorkspace
 from ui.json_viewer import JsonViewer
 from ui.page_chrome import make_page_header
@@ -61,9 +62,10 @@ class _SqlFormatTab(QWidget):
 
     send_to_data_center = pyqtSignal(str)
 
-    def __init__(self, language='zh'):
+    def __init__(self, language='zh', *, zoom_group: FontZoomGroup | None = None):
         super().__init__()
         self.language = language
+        self._zoom = FontZoomController(self, group=zoom_group, language=language)
         self._setup_ui()
         self.set_language(language)
 
@@ -124,6 +126,8 @@ class _SqlFormatTab(QWidget):
         apply_button(self.clear_btn, 'ghost', compact=True, icon='delete', icon_size=16)
         self.clear_btn.clicked.connect(self._clear)
         tools.addWidget(self.clear_btn)
+        self.zoom_bar = self._zoom.build_toolbar_widget(self)
+        tools.addWidget(self.zoom_bar)
         root.addLayout(tools)
 
         self.editor = QPlainTextEdit()
@@ -133,6 +137,7 @@ class _SqlFormatTab(QWidget):
         mono.setStyleHint(QFont.StyleHint.Monospace)
         self.editor.setFont(mono)
         self.editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self._zoom.register(self.editor, mono=True)
         root.addWidget(self.editor, 1)
 
         self.status = QLabel()
@@ -177,6 +182,7 @@ class _SqlFormatTab(QWidget):
             '粘贴 SQL（仅离线文本整理，不连接数据库）…' if zh else
             'Paste SQL (offline text only — never executes)…'
         )
+        self._zoom.set_language(language)
         self._refresh_status()
 
     def _text(self) -> str:
@@ -348,9 +354,10 @@ class _TextDevHelpersTab(QWidget):
     send_to_data_center = pyqtSignal(str)
     MODES = ('Base64', 'URL', 'Unicode', '时间戳', 'Java 堆栈', 'MyBatis SQL')
 
-    def __init__(self, language='zh'):
+    def __init__(self, language='zh', *, zoom_group: FontZoomGroup | None = None):
         super().__init__()
         self.language = language
+        self._zoom = FontZoomController(self, group=zoom_group, language=language)
         self._setup_ui()
         self.set_language(language)
 
@@ -401,6 +408,8 @@ class _TextDevHelpersTab(QWidget):
         apply_button(self.clear_btn, 'ghost', compact=True, icon='delete', icon_size=16)
         self.clear_btn.clicked.connect(self._clear)
         tools.addWidget(self.clear_btn)
+        self.zoom_bar = self._zoom.build_toolbar_widget(self)
+        tools.addWidget(self.zoom_bar, 0, Qt.AlignmentFlag.AlignVCenter)
         root.addLayout(tools)
 
         from ui.design_system import mono_font
@@ -421,6 +430,8 @@ class _TextDevHelpersTab(QWidget):
         self.output.setReadOnly(True)
         self.output.setMinimumHeight(140)
         self.vsplit.addWidget(self.output)
+        self._zoom.register(self.input, mono=True)
+        self._zoom.register(self.output, mono=True)
         install_splitter_prefs(
             self.vsplit,
             defaults=[240, 240],
@@ -552,6 +563,7 @@ class _TextDevHelpersTab(QWidget):
         self.input.setPlaceholderText(
             '粘贴待转换文本…' if zh else 'Paste text…'
         )
+        self._zoom.set_language(language)
         self._on_mode(self.mode_combo.currentIndex())
 
 
@@ -642,9 +654,10 @@ class _MediaBase64Tab(QWidget):
 
     _PREVIEW_CHAR_CAP = 120_000
 
-    def __init__(self, language='zh', parent=None):
+    def __init__(self, language='zh', parent=None, *, zoom_group: FontZoomGroup | None = None):
         super().__init__(parent)
         self.language = language
+        self._zoom = FontZoomController(self, group=zoom_group, language=language)
         self._current_result: MediaBase64Result | None = None
         self._decoded_bytes: bytes = b''
         self._decoded_ext: str = '.bin'
@@ -794,6 +807,8 @@ class _MediaBase64Tab(QWidget):
         self.stats_lbl = QLabel()
         self.stats_lbl.setObjectName('field-hint')
         out_head.addWidget(self.stats_lbl, 1)
+        self.zoom_bar = self._zoom.build_toolbar_widget(out_head_host)
+        out_head.addWidget(self.zoom_bar, 0, Qt.AlignmentFlag.AlignVCenter)
         self.export_txt_btn = QPushButton()
         apply_button(self.export_txt_btn, 'secondary', compact=True)
         self.export_txt_btn.setEnabled(False)
@@ -816,6 +831,7 @@ class _MediaBase64Tab(QWidget):
         self.b64_edit.setObjectName('format-text-output')
         self.b64_edit.setFont(QFont('Consolas', 10))
         self.b64_edit.textChanged.connect(self._on_editor_text_changed)
+        self._zoom.register(self.b64_edit, mono=True)
         right_l.addWidget(self.b64_edit, 1)
         self.hsplit.addWidget(right_pane)
 
@@ -857,6 +873,7 @@ class _MediaBase64Tab(QWidget):
             self.preview_title.setText('文件预览' if zh else 'File Preview')
         self.out_title.setText('Base64 文本' if zh else 'Base64 Text')
         self.export_txt_btn.setText('导出 .txt' if zh else 'Export .txt')
+        self._zoom.set_language(language)
         self._restore_copy_label()
         self.save_media_btn.setText('保存还原文件…' if zh else 'Save file…')
         self.b64_edit.setPlaceholderText(
@@ -1276,13 +1293,14 @@ class FormatToolsPanel(QWidget):
         self.tabs = QTabWidget()
         self.tabs.setObjectName('module-tabs')
         self.tabs.setDocumentMode(False)
+        self._zoom_group = FontZoomGroup(self)
 
         # JSON：支持多标签查看、拖拽/批量打开文件与双栏差异高亮对比
         json_page = QWidget()
         json_layout = QVBoxLayout(json_page)
         json_layout.setContentsMargins(6, 6, 6, 4)
         json_layout.setSpacing(6)
-        self.json_workspace = JsonMultiTabWorkspace(self.language)
+        self.json_workspace = JsonMultiTabWorkspace(self.language, zoom_group=self._zoom_group)
         json_layout.addWidget(self.json_workspace)
         self.tabs.addTab(json_page, 'JSON')
 
@@ -1291,19 +1309,19 @@ class FormatToolsPanel(QWidget):
         xml_layout = QVBoxLayout(xml_page)
         xml_layout.setContentsMargins(6, 6, 6, 4)
         xml_layout.setSpacing(6)
-        self.xml_multi_workspace = XmlMultiTabWorkspace(self.language)
+        self.xml_multi_workspace = XmlMultiTabWorkspace(self.language, zoom_group=self._zoom_group)
         xml_layout.addWidget(self.xml_multi_workspace)
         self.tabs.addTab(xml_page, 'XML')
 
-        self.sql_tab = _SqlFormatTab(self.language)
+        self.sql_tab = _SqlFormatTab(self.language, zoom_group=self._zoom_group)
         self.sql_tab.send_to_data_center.connect(self.send_to_data_center.emit)
         self.tabs.addTab(self.sql_tab, 'SQL')
 
-        self.text_tab = _TextDevHelpersTab(self.language)
+        self.text_tab = _TextDevHelpersTab(self.language, zoom_group=self._zoom_group)
         self.text_tab.send_to_data_center.connect(self.send_to_data_center.emit)
         self.tabs.addTab(self.text_tab, '文本与开发辅助')
 
-        self.media_base64_tab = _MediaBase64Tab(self.language)
+        self.media_base64_tab = _MediaBase64Tab(self.language, zoom_group=self._zoom_group)
         self.tabs.addTab(self.media_base64_tab, '图片 / PDF 转 Base64')
 
         from PyQt6.QtWidgets import QScrollArea

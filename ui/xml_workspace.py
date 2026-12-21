@@ -25,9 +25,10 @@ from ui.confirm_dialog import show_warning
 from ui.design_system import apply_button, apply_list_header, mono_font
 from ui.field_metrics import size_enum_combo, size_line
 from ui.foldable_text_edit import FoldablePlainTextEdit
+from ui.font_zoom import FontZoomController, FontZoomGroup
 from ui.search_highlight import (
     apply_text_match_index,
-    collect_text_spans,
+    collect_literal_spans,
     ensure_text_pos_unfolded,
     focus_tree_item,
     paint_tree_item,
@@ -221,10 +222,11 @@ class _XmlChildTableModel(QAbstractTableModel):
 class XmlWorkspace(QWidget):
     """参考 JsonViewer 的 XML 文本 + 字段名/类型/值结构树 + 子节点表联动工作区。"""
 
-    def __init__(self, language: str = 'zh'):
+    def __init__(self, language: str = 'zh', *, zoom_group: FontZoomGroup | None = None):
         super().__init__()
         self.setObjectName('xml-workspace')
         self.language = language
+        self._zoom = FontZoomController(self, group=zoom_group, language=language)
         self._nodes: list[_FlatXmlNode] = []
         self._items: dict[int, QTreeWidgetItem] = {}
         self._truncated = False
@@ -354,6 +356,8 @@ class XmlWorkspace(QWidget):
         self.glance_btn.setChecked(True)
         self.glance_btn.toggled.connect(self._toggle_glance)
         second.addWidget(self.glance_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.zoom_bar = self._zoom.build_toolbar_widget(self)
+        second.addWidget(self.zoom_bar, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addLayout(second)
 
         # 主区：左格式化/可编辑 XML 文本（行号+语法高亮+缩进引导+折叠+缩略图） | 右结构树 + 子节点表
@@ -423,6 +427,9 @@ class XmlWorkspace(QWidget):
         self.child_table.verticalHeader().hide()
         self._child_model = _XmlChildTableModel(self)
         self.child_table.setModel(self._child_model)
+        self._zoom.register(self.text_edit, mono=True)
+        self._zoom.register(self.tree)
+        self._zoom.register(self.child_table)
         autofit_columns(self.child_table).configure({0: _KEY_COL_MIN, 1: 72}, minimum=True)
         self.child_table.doubleClicked.connect(self._on_child_table_double_clicked)
 
@@ -531,6 +538,7 @@ class XmlWorkspace(QWidget):
             if zh else
             'CodeGlance minimap: click to jump, drag viewport, resize from left edge'
         )
+        self._zoom.set_language(language)
 
         self.tree.setHeaderLabels(['字段名', '类型', '值'] if zh else ['Field', 'Type', 'Value'])
         self.tree.headerItem().setToolTip(
@@ -1103,7 +1111,7 @@ class XmlWorkspace(QWidget):
             self._search_mode = 'text' if self.search_scope.currentIndex() == 0 else 'tree'
             needle = (query if query is not None else self.search_edit.text()).strip()
             if needle and self._search_mode == 'text':
-                self._text_spans = collect_text_spans(self.text_edit, needle)
+                self._text_spans = collect_literal_spans(self.text_edit, needle)
                 self._matches = self._text_spans
             elif needle:
                 folded = needle.casefold()
@@ -1200,3 +1208,6 @@ class XmlWorkspace(QWidget):
             style.unpolish(self.status_label)
             style.polish(self.status_label)
         self.status_label.update()
+
+    def set_zoom_group(self, group: FontZoomGroup | None) -> None:
+        self._zoom.set_group(group)

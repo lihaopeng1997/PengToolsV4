@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import (
 from ui.confirm_dialog import show_warning
 from ui.design_system import apply_button
 from ui.file_dialog import get_open_file_names
+from ui.font_zoom import FontZoomGroup
 from ui.json_diff_widget import JsonDiffWidget
 from ui.json_viewer import JsonViewer
 from ui.xml_diff_widget import XmlDiffWidget
@@ -37,9 +38,10 @@ class _BaseMultiDocWorkspace(QWidget):
     _FILE_FILTER_ZH = '所有文件 (*.*)'
     _FILE_FILTER_EN = 'All Files (*.*)'
 
-    def __init__(self, language: str = 'zh', parent=None):
+    def __init__(self, language: str = 'zh', parent=None, *, zoom_group: FontZoomGroup | None = None):
         super().__init__(parent)
         self.language = language
+        self._zoom_group = zoom_group
         self.setAcceptDrops(True)
         self._setup_shell()
         self.add_new_tab()
@@ -313,6 +315,13 @@ class _BaseMultiDocWorkspace(QWidget):
             if w is not None and hasattr(w, 'set_language'):
                 w.set_language(language)
 
+    def set_zoom_group(self, group: FontZoomGroup | None) -> None:
+        self._zoom_group = group
+        for idx in range(self.doc_tabs.count()):
+            w = self.doc_tabs.widget(idx)
+            if w is not None and hasattr(w, 'set_zoom_group'):
+                w.set_zoom_group(group)
+
 
 class JsonMultiTabWorkspace(_BaseMultiDocWorkspace):
     """JSON 多标签工作区：支持多个独立 JSON 查看标签 + 一键打开 JSON 对比标签。"""
@@ -322,8 +331,8 @@ class JsonMultiTabWorkspace(_BaseMultiDocWorkspace):
     _FILE_FILTER_ZH = 'JSON 文件 (*.json *.jsonl *.txt);;所有文件 (*.*)'
     _FILE_FILTER_EN = 'JSON Files (*.json *.jsonl *.txt);;All Files (*.*)'
 
-    def __init__(self, language: str = 'zh', parent=None):
-        super().__init__(language=language, parent=parent)
+    def __init__(self, language: str = 'zh', parent=None, *, zoom_group: FontZoomGroup | None = None):
+        super().__init__(language=language, parent=parent, zoom_group=zoom_group)
 
     def _setup_extra_corner_actions(self, layout: QHBoxLayout) -> None:
         self.diff_btn = QPushButton()
@@ -332,7 +341,7 @@ class JsonMultiTabWorkspace(_BaseMultiDocWorkspace):
         layout.addWidget(self.diff_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
     def _create_doc_widget(self) -> QWidget:
-        return JsonViewer(self.language)
+        return JsonViewer(self.language, zoom_group=self._zoom_group)
 
     def _is_doc_widget(self, widget: QWidget) -> bool:
         return isinstance(widget, JsonViewer)
@@ -424,6 +433,7 @@ class JsonMultiTabWorkspace(_BaseMultiDocWorkspace):
             language=self.language,
             tab_source_provider=self.iter_json_tab_sources,
             parent=self,
+            zoom_group=self._zoom_group,
         )
         idx = self.doc_tabs.addTab(diff_widget, title)
         self.doc_tabs.setTabToolTip(idx, title)
@@ -498,7 +508,7 @@ class XmlMultiTabWorkspace(_BaseMultiDocWorkspace):
         layout.addWidget(self.diff_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
     def _create_doc_widget(self) -> QWidget:
-        return XmlWorkspace(self.language)
+        return XmlWorkspace(self.language, zoom_group=self._zoom_group)
 
     def _is_doc_widget(self, widget: QWidget) -> bool:
         return isinstance(widget, XmlWorkspace)
@@ -591,6 +601,7 @@ class XmlMultiTabWorkspace(_BaseMultiDocWorkspace):
             language=self.language,
             tab_source_provider=self.iter_xml_tab_sources,
             parent=self,
+            zoom_group=self._zoom_group,
         )
         idx = self.doc_tabs.addTab(diff_widget, title)
         self.doc_tabs.setTabToolTip(idx, title)

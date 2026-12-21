@@ -22,9 +22,10 @@ from tools.json_viewer import (
 )
 from ui.confirm_dialog import confirm_action, show_warning
 from ui.foldable_text_edit import FoldablePlainTextEdit
+from ui.font_zoom import FontZoomController, FontZoomGroup
 from ui.search_highlight import (
     apply_text_match_index,
-    collect_text_spans,
+    collect_literal_spans,
     ensure_text_pos_unfolded,
     focus_tree_item,
     paint_tree_item,
@@ -199,10 +200,11 @@ class _ChildTableModel(QAbstractTableModel):
 class JsonViewer(QWidget):
     """格式化文本 + 可定位、可复制节点的轻量 JSON 查看器。"""
 
-    def __init__(self, language='zh'):
+    def __init__(self, language='zh', *, zoom_group: FontZoomGroup | None = None):
         super().__init__()
         self.setObjectName('json-viewer')
         self.language = language
+        self._zoom = FontZoomController(self, group=zoom_group, language=language)
         self._data = None
         self._nodes = []
         self._node_starts = []
@@ -295,6 +297,8 @@ class JsonViewer(QWidget):
         self.glance_btn.setChecked(True)
         self.glance_btn.toggled.connect(self._toggle_glance)
         second.addWidget(self.glance_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.zoom_bar = self._zoom.build_toolbar_widget(self)
+        second.addWidget(self.zoom_bar, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addLayout(second)
 
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -373,6 +377,9 @@ class JsonViewer(QWidget):
         self.splitter.setStretchFactor(0, 1)
         self.splitter.setStretchFactor(1, 1)
         layout.addWidget(self.splitter, 1)
+        self._zoom.register(self.text_edit, mono=True)
+        self._zoom.register(self.tree)
+        self._zoom.register(self.child_table)
 
         self.limit_hint = QLabel()
         self.limit_hint.setObjectName('field-hint')
@@ -438,6 +445,7 @@ class JsonViewer(QWidget):
             if zh else
             'Right-side CodeGlance minimap: click to jump, drag viewport to scroll, drag edge to resize'
         )
+        self._zoom.set_language(language)
         self.child_table.setAccessibleName('选中节点的子键值' if zh else 'Selected node children')
         self._child_model.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, 1)
         self._update_limit_hint()
@@ -725,7 +733,7 @@ class JsonViewer(QWidget):
                     non_bmp = [match.start() for match in _NON_BMP.finditer(self.plain_text())]
                 self._text_spans = [
                     (start + bisect_left(non_bmp, start), end + bisect_left(non_bmp, end))
-                    for start, end in collect_text_spans(self.text_edit, needle)
+                    for start, end in collect_literal_spans(self.text_edit, needle)
                 ]
                 self._matches = self._text_spans
             elif needle:
@@ -916,3 +924,6 @@ class JsonViewer(QWidget):
     def _copy_text(text):
         if text is not None:
             QApplication.clipboard().setText(str(text))
+
+    def set_zoom_group(self, group: FontZoomGroup | None) -> None:
+        self._zoom.set_group(group)

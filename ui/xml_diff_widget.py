@@ -25,6 +25,7 @@ from ui.design_system import apply_button, apply_list_header, apply_surface, mon
 from ui.field_metrics import size_line
 from ui.file_dialog import get_open_file_name
 from ui.foldable_text_edit import FoldablePlainTextEdit
+from ui.font_zoom import FontZoomController, FontZoomGroup
 from ui.structured_diff_widget import StructuredDiffWidget, _read_text_file
 from ui.syntax_highlighters import XmlSyntaxHighlighter
 
@@ -41,10 +42,12 @@ class XmlDiffWidget(StructuredDiffWidget):
         language: str = 'zh',
         tab_source_provider: Callable[[], list[tuple[str, str]]] | None = None,
         parent=None,
+        zoom_group: FontZoomGroup | None = None,
     ):
         super().__init__(parent)
         self.setObjectName('xml-diff-widget')
         self.language = language
+        self._zoom = FontZoomController(self, group=zoom_group, language=language)
         self._tab_source_provider = tab_source_provider
         self._result: XmlDiffResult | None = None
         self._filtered_entries: list[XmlDiffEntry] = []
@@ -128,6 +131,9 @@ class XmlDiffWidget(StructuredDiffWidget):
         self.summary_badge.setFixedHeight(28)
         self.summary_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         bar.addWidget(self.summary_badge)
+
+        self.zoom_bar = self._zoom.build_toolbar_widget(toolbar)
+        bar.addWidget(self.zoom_bar)
 
         root.addWidget(toolbar)
 
@@ -214,6 +220,9 @@ class XmlDiffWidget(StructuredDiffWidget):
         self.diff_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.diff_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.diff_table.verticalHeader().hide()
+        self._zoom.register(self.left_edit, mono=True)
+        self._zoom.register(self.right_edit, mono=True)
+        self._zoom.register(self.diff_table)
         self.diff_table.setMinimumHeight(130)
         header = self.diff_table.horizontalHeader()
         try:
@@ -403,6 +412,7 @@ class XmlDiffWidget(StructuredDiffWidget):
         )
         self._update_filter_buttons()
         self._update_summary_badge()
+        self._zoom.set_language(language)
 
     def _refresh_side_titles(self):
         zh = self.language == 'zh'
@@ -555,7 +565,7 @@ class XmlDiffWidget(StructuredDiffWidget):
         self.diff_table.setUpdatesEnabled(False)
         try:
             self.diff_table.setRowCount(len(entries))
-            mono = mono_font()
+            mono = self._zoom.current_mono_font()
             for row, entry in enumerate(entries):
                 label, fg, bg = kind_meta.get(entry.kind, (entry.kind, QColor('#334155'), QColor('#FFFFFF')))
                 left_str = '—' if entry.kind == 'added' else (_preview_val(entry.left_value, 140) or '(空)')
@@ -637,3 +647,6 @@ class XmlDiffWidget(StructuredDiffWidget):
         QApplication.clipboard().setText(report)
         self.copy_report_btn.setText('已复制' if self.language == 'zh' else 'Copied')
         self._copy_reset_timer.start(1600)
+
+    def set_zoom_group(self, group: FontZoomGroup | None) -> None:
+        self._zoom.set_group(group)
