@@ -150,3 +150,30 @@ def append_review_notes(text: str, results, workspace: str) -> str:
         return text
     rest = f'\n另有 {len(notes) - 4} 个文件，请查阅工具回执。' if len(notes) > 4 else ''
     return text + '\n\nPython 静态复核（仅检查写入版本，不运行代码）：\n' + '\n'.join(notes[:4]) + rest
+
+
+def actionable_review_issues(results, workspace: str) -> list[tuple[str, str]]:
+    """Return high-confidence Python regressions (compile/name errors) from the latest committed versions."""
+    latest: dict[str, tuple[str, str, str]] = {}
+    for result in results:
+        data = result.data if isinstance(result.data, dict) else {}
+        if data.get('tool') not in _WORKSPACE_FILE_CHANGES or not result.ok or not result.limits.get('file_change_committed'):
+            continue
+        path = data.get('path')
+        if not isinstance(path, str) or not path:
+            continue
+        rel = _normalize_workspace_relative_path(path, workspace).replace('\\', '/')
+        key = os.path.normcase(os.path.normpath(rel))
+        previous = latest.pop(key, None)
+        review = data.get('python_review')
+        if not isinstance(review, dict):
+            continue
+        status = review.get('status')
+        if status == 'existing_unbound':
+            if not previous or previous[0] != 'possible_name_error':
+                continue
+            status = 'possible_name_error'
+        if status in {'compile_error', 'possible_name_error'}:
+            display = ' '.join(path.splitlines()).replace('`', 'ˋ')[:180]
+            latest[key] = (status, rel, f"`{display}`：{review['note']}")
+    return [(rel, note) for _, rel, note in latest.values()]

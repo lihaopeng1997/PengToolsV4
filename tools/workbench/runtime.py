@@ -17,7 +17,7 @@ from tools.agent_core.token_estimator import infer_context_window_tokens
 from tools.app_logging import get_logger, log_failure
 from tools.sql_guard import redact_error
 
-from .change_review import append_review_notes, review_change
+from .change_review import actionable_review_issues, append_review_notes, review_change
 from .checkpoint import PathGrantMap, ShadowCheckpointManager
 from .edit_engine import apply_multi_edit, apply_single_edit
 from .prompt_builder import (
@@ -53,6 +53,7 @@ from .sandbox import (
     _is_sensitive_credential_file,
     _new_id,
     _normalize_newlines,
+    _normalize_workspace_relative_path,
     _now,
     validate_path,
 )
@@ -1087,6 +1088,9 @@ class ProgrammingToolRegistry:
             },
         )
 
+    def can_edit_files(self) -> bool:
+        return bool(self._allowed_tool_names & {'write_file', 'edit_file', 'multi_edit'})
+
 
 def _safe_status_text(result) -> str:
     status = getattr(result.status, 'value', str(result.status))
@@ -1345,6 +1349,7 @@ class WorkbenchHooks:
         checkpoint=None,
         review_notes=None,
         api_registry=None,
+        allow_python_auto_fix: bool = False,
     ) -> None:
         from tools.agent_core import DefaultHarnessHooks
 
@@ -1360,6 +1365,10 @@ class WorkbenchHooks:
         self.repair = None
         self.repair_read = None
         self.review_only_retry = False
+        self._allow_python_auto_fix = bool(allow_python_auto_fix)
+        self._python_repair_attempted = False
+        self._python_repair_targets: set[str] = set()
+        self._declined_paths: set[str] = set()
         self._failed_calls: dict[tuple[str, bytes], int] = {}
         self._failed_tests: set[bytes] = set()
         self.verifier_id = str(verifier_id or '').strip() or None
@@ -1410,6 +1419,11 @@ class WorkbenchHooks:
             return HookDecision.deny_with_result(_compact_tool_result(
                 ok=False, code='API_REPAIR_SCOPE',
                 data={'ok': False, 'tool': call.name, 'error': '请先读取待同步文件的相关行。仅可编辑指定文件，文件已变化时请停止并说明。'},
+            ))
+        if self._python_repair_targets and not self._allows_python_repair_call(call):
+            return HookDecision.deny_with_result(_compact_tool_result(
+                ok=False, code='PYTHON_REPAIR_SCOPE',
+                data={'ok': False, 'tool': call.name, 'error': '本次自动修复仅允许修改存在 Python 静态报错的文件，不能改动无关文件。'},
             ))
         if self.plan_confirm and not self.plan_approved:
             if call.name == 'submit_plan':
@@ -1465,6 +1479,12 @@ class WorkbenchHooks:
         elif not result.ok:
             key = self._call_key(call)
             self._failed_calls[key] = self._failed_calls.get(key, 0) + 1
+            if result.code == 'USER_DECLINED_FILE_CHANGE':
+                declined = call.arguments.get('path')
+                if isinstance(declined, str) and declined.strip():
+                    norm_declined = _normalize_workspace_relative_path(declined.strip(), self.workspace_dir).replace('\\', '/')
+                    if norm_declined:
+                        self._declined_paths.add(os.path.normcase(norm_declined))
 
         if call.name == 'run_test':
             target = self._call_key(call)[1]
@@ -1554,6 +1574,9 @@ class WorkbenchHooks:
                     retry_feedback=summary + ' 本次仅更正完成说明，不调用工具。说明已执行的操作和核对限制，'
                                    '不要把文件写入成功说成所有关联都已完成。',
                 )
+            python_retry = self._build_python_repair_outcome(final_text, results, reviewed)
+            if python_retry is not None:
+                return python_retry
             return VerifyOutcome(accepted=True, final_text=reviewed(final_text))
         delivered, detail = _check_html_delivery(
             self.workspace_dir, self.html_targets, results, prior_writes=self.tasks.prior_writes,
@@ -1565,7 +1588,51 @@ class WorkbenchHooks:
                 retry_feedback=detail + ' 请核对磁盘进度后完成交付，保留已经写入的内容。',
                 error_code='ARTIFACT_INCOMPLETE',
             )
+        python_retry = self._build_python_repair_outcome(final_text, results, reviewed)
+        if python_retry is not None:
+            return python_retry
         return VerifyOutcome(accepted=True, final_text=(reviewed(final_text) + '\n\n' + detail).strip())
+
+    def _allows_python_repair_call(self, call) -> bool:
+        if call.name in _WORKBENCH_READ_ONLY_TOOLS:
+            return True
+        if call.name not in {'write_file', 'edit_file', 'multi_edit'}:
+            return False
+        raw_path = call.arguments.get('path')
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return False
+        rel = _normalize_workspace_relative_path(raw_path.strip(), self.workspace_dir).replace('\\', '/')
+        return bool(rel and os.path.normcase(rel) in self._python_repair_targets)
+
+    def _build_python_repair_outcome(self, final_text: str, results, reviewed):
+        if (not self._allow_python_auto_fix or self._python_repair_attempted
+                or self.plan_confirm or self.repair is not None or self.review_only_retry):
+            return None
+        from tools.agent_core import VerifyOutcome
+
+        issues = [
+            (rel, note) for rel, note in actionable_review_issues(results, self.workspace_dir)
+            if os.path.normcase(rel) not in self._declined_paths
+        ]
+        if not issues:
+            self._python_repair_targets.clear()
+            return None
+        self._python_repair_attempted = True
+        self._python_repair_targets = {os.path.normcase(rel) for rel, _ in issues}
+        bullets = '\n'.join(f'- {note}' for _, note in issues[:4])
+        extra = f'\n另有 {len(issues) - 4} 个文件存在静态问题。' if len(issues) > 4 else ''
+        summary = 'Python 静态复核发现本轮写入存在语法或未定义引用问题，尚未通过校验。'
+        feedback = (
+            f'{summary}\n{bullets}{extra}\n'
+            '请先用 read_file 核对对应报错位置，仅修复上述 Python 文件中的语法或导入/定义遗漏，'
+            '不要修改其他无关文件，不要重复已成功的变更。若某项属于有意设计或用户取消写入，请如实说明。'
+        )
+        return VerifyOutcome(
+            accepted=False,
+            final_text=reviewed(summary),
+            retry_feedback=feedback,
+            error_code='WORKBENCH_UNVERIFIED',
+        )
 
 
 def run_agent_loop(
@@ -2044,6 +2111,7 @@ def _run_workbench_turn_body(
         checkpoint=checkpoint,
         review_notes=registry.review_notes,
         api_registry=registry,
+        allow_python_auto_fix=tools_enabled and registry.can_edit_files(),
     )
     inferred_window = 128_000
     if context_planner is None:
