@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
-"""离线 Linux 运维命令库、模糊检索与安全参数化生成。"""
-from difflib import SequenceMatcher
+"""离线 Linux 运维命令库、精确多词与拼音检索及安全参数化生成。"""
 import json
 import os
 import re
@@ -292,38 +291,60 @@ def command_text(command, language='zh'):
 
 def search_commands(query='', category='all', limit=None, commands=None):
     from tools.list_pin import is_pinned, ops_command_pin_id, pinned_at_rank, namespace_is_pinned, namespace_pinned_at
+    from tools.pinyin_search import build_search_blob, match_query, normalize_query
 
-    query = re.sub(r'\s+', ' ', query.strip().casefold())
+    raw_q = str(query or '').strip()
+    query_folded = re.sub(r'\s+', ' ', raw_q.casefold())
+    norm_q = normalize_query(raw_q) if raw_q else ''
+    norm_terms = [t for t in norm_q.split() if t]
     scored = []
     source = commands if commands is not None else COMMANDS
     for index, command in enumerate(source):
         if category != 'all' and command['category'] != category:
             continue
-        if not query:
+        if not raw_q:
             score = 1.0 - index / max(len(source) * 10, 1)
         else:
+            meta_haystack = ' '.join((
+                command['command'], command['title_zh'], command['title_en'], command['tags'],
+            )).casefold()
             haystack = ' '.join((
-                command['command'], command['title_zh'], command['description_zh'],
-                command['title_en'], command['description_en'], command['tags'],
+                meta_haystack, command['description_zh'], command['description_en'],
             )).casefold()
             command_name = command['command'].casefold()
-            if command_name == query:
+            if command_name == query_folded:
                 score = 10.0
-            elif command_name.startswith(query):
+            elif command_name.startswith(query_folded):
                 score = 8.0
-            elif query in command_name:
+            elif query_folded in command_name:
                 score = 7.0
-            elif query in haystack:
+            elif query_folded in haystack:
                 score = 6.0
             else:
-                tokens = query.split()
-                token_ratio = sum(token in haystack for token in tokens) / len(tokens)
-                fuzzy = max(
-                    SequenceMatcher(None, query, command_name).ratio(),
-                    SequenceMatcher(None, query, command['title_zh'].casefold()).ratio(),
-                )
-                score = max(token_ratio * 4.0, fuzzy * 3.0)
-                if score < 1.45:
+                tokens = query_folded.split()
+                if len(tokens) > 1 and all(tok in haystack for tok in tokens):
+                    score = 5.5 if all(tok in meta_haystack for tok in tokens) else 5.0
+                elif norm_terms:
+                    meta_blob = build_search_blob(
+                        command['command'], command['title_zh'], command['title_en'], command['tags'],
+                    )
+                    desc_blob = build_search_blob(
+                        command['description_zh'], command['description_en'],
+                    )
+                    all_in_meta = True
+                    matched_all = True
+                    for term in norm_terms:
+                        if match_query(meta_blob, term, allow_initials=True):
+                            continue
+                        all_in_meta = False
+                        if match_query(desc_blob, term, allow_initials=False):
+                            continue
+                        matched_all = False
+                        break
+                    if not matched_all:
+                        continue
+                    score = 4.5 if all_in_meta else 3.5
+                else:
                     continue
         cmd = dict(command)
         pin_id = ops_command_pin_id(cmd)

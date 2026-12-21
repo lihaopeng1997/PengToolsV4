@@ -195,7 +195,7 @@ from tools.requirements import (
     batch_update_release_schedule, binding_for, classify_requirement, clear_workspace_binding, flag_chip_text, flag_is_active, flag_status_text,
     load_requirements, merge_working_copies, merged_sql, normalize_flag_done,
     normalize_requirement, normalize_test_points, requirement_from_text, requirement_from_working_copy,
-    requirement_matches_system, requirement_search_text, requirement_systems,
+    requirement_matches_query, requirement_matches_system, requirement_systems,
     save_requirements, sync_system_fields, systems_display_text,
 )
 from panels.test_points_editor import TestPointsEditor
@@ -3337,7 +3337,6 @@ class RequirementPanel(QWidget):
             self._sources_stamp = self._current_sources_stamp()
 
     def _refresh_impl(self):
-        from tools.pinyin_search import match_query
         from tools.list_pin import is_pinned, pinned_at_rank
         from panels.requirement_views import (
             COLLAPSED_GROUPS, STATUS_GROUP_LABELS, STATUS_GROUP_ORDER, status_group,
@@ -3359,7 +3358,7 @@ class RequirementPanel(QWidget):
             self.requirement_list.blockSignals(False)
         scoped = []
         for requirement in self._requirements:
-            if query and not match_query(requirement_search_text(requirement), query):
+            if query and not requirement_matches_query(requirement, query):
                 continue
             if kind != '全部类型' and requirement.get('record_kind', '需求') != kind: continue
             if status != '全部状态' and requirement.get('status', '待分析') != status: continue
@@ -5103,23 +5102,17 @@ class RequirementPanel(QWidget):
             self.file_tree.blockSignals(False)
         entries = self._sorted_file_entries(list(self._file_entries_cache or []))
         query = self.file_search_edit.text().strip() if hasattr(self, 'file_search_edit') else ''
-        req_meta = []
-        if self._current:
-            req_meta = [
-                self._current.get('code'), self._current.get('title'),
-                self._current.get('system'), self._current.get('record_kind'),
-            ]
         keep_rel = set()
         if query:
             for entry in entries:
+                rel = entry.get('relative_path') or ''
                 blob = build_search_blob(
-                    entry.get('relative_path'), entry.get('file_type'),
-                    os.path.basename(entry.get('relative_path') or ''),
-                    os.path.splitext(entry.get('relative_path') or '')[1],
-                    *req_meta,
+                    os.path.basename(rel),
+                    rel,
+                    entry.get('file_type'),
+                    os.path.splitext(rel)[1],
                 )
                 if match_query(blob, query):
-                    rel = entry.get('relative_path') or ''
                     keep_rel.add(rel)
                     parent = os.path.dirname(rel)
                     while parent:

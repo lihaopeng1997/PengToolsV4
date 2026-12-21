@@ -49,31 +49,43 @@ _GBK_INITIAL_RANGES = (
 )
 
 _VOWEL_STRIP = re.compile(r'[^a-z0-9]+')
+_SYLLABLE_SPLIT = re.compile(r'[^a-z0-9]+')
 _SPACE_RE = re.compile(r'[\s_\-·./\\:]+')
 # IP、版本号、带端口的地址保持一整段。拆开后 25 会命中 1125，200 会命中 20000。
 _DOTTED_NUMBER = re.compile(r'\d+(?:\.\d+)+(?::\d+)?')
+# 带连字符/下划线的编号、日期、标识符（如 REQ-20261014-0007-SP、BUG-017、2027-01-07、order_no_1）
+_COMPOUND_CODE = re.compile(r'[a-z0-9]+(?:[-_][a-z0-9]+)+')
+# 统一保护结构化 ASCII 词：URL、盘符/前导路径与后缀（.sql / /api/v1 / D:\a\b）、
+# 命令行参数开关（-ef / --no-pager）、复合编号/文件名/版本号/域名/IP:端口/时间
+# （REQ-20261014-0007-SP、ecif-admin_system.log、v1.2.3、08:30:00）。
+_STRUCTURED_TOKEN = re.compile(
+    r'(?:[a-z][a-z0-9+.-]*://(?:[a-z0-9._~:/?#@!$&\'*+,;=%-]*[a-z0-9/_~#&=%-]|[a-z0-9]))'
+    r'|(?:[a-z]:[\\/][a-z0-9]+(?:[-_./\\:][a-z0-9]+)*)'
+    r'|(?:(?<![a-z0-9])(?:--?|[./\\])[a-z0-9]+(?:[-_./\\:][a-z0-9]+)*)'
+    r'|(?:[a-z0-9]+(?:[-_./\\:][a-z0-9]+)+)'
+)
 
 
-def _protect_dotted_numbers(text: str) -> tuple[str, list[str]]:
+def _protect_structured_tokens(text: str) -> tuple[str, list[str]]:
     held: list[str] = []
 
     def _hold(match: re.Match) -> str:
         held.append(match.group(0))
-        return f' {len(held) - 1:04d}dottedtoken '
+        return f'\x00{len(held) - 1}\x00'
 
-    return _DOTTED_NUMBER.sub(_hold, text), held
+    return _STRUCTURED_TOKEN.sub(_hold, text), held
 
 
 def normalize_query(text: str) -> str:
-    s = unicodedata.normalize('NFKD', str(text or ''))
+    s = unicodedata.normalize('NFKD', str(text or '')).replace('\x00', ' ')
     s = ''.join(ch for ch in s if not unicodedata.combining(ch))
     s = s.casefold().strip()
-    s, held = _protect_dotted_numbers(s)
+    s, held = _protect_structured_tokens(s)
     s = _SPACE_RE.sub(' ', s)
     # 必须再 strip：否则 "..." 会变成 " "（真值非空），导致当作「有查询」却 0 个 token → 误显示全部
     s = s.strip()
     for index, token in enumerate(held):
-        s = s.replace(f'{index:04d}dottedtoken', token)
+        s = s.replace(f'\x00{index}\x00', token)
     return ' '.join(s.split())
 
 
@@ -188,15 +200,48 @@ def _latin_token(text: str) -> str:
     return _VOWEL_STRIP.sub('', (text or '').casefold())
 
 
-def match_query(blob_or_text: str, query: str) -> bool:
-    """多词 AND；支持原文、全拼、首字母。完全离线。
+def _matches_syllable_sequence(spaced_full: str, latin: str, *, allow_prefix: bool = True) -> bool:
+    """按音节边界匹配连续全拼，防止 'in' 撞进 'jin' 或 'ip' 跨字拼出 'x[i][p]i'。
 
-    重要约束（防「乱输也显示全部」）：
+    当 allow_prefix=False（如长正文搜 3–4 字母英文缩写 sit/dev/log）时，要求完整命中一个或多个整音节，
+    杜绝 'sit' 撞进 '四条(si tiao)' 这类半音节假命中。
+    """
+    if not spaced_full or not latin:
+        return False
+    tokens = [tok for tok in _SYLLABLE_SPLIT.split(spaced_full.casefold()) if tok]
+    if not tokens:
+        return False
+    first_ch = latin[0]
+    target_len = len(latin)
+    total = len(tokens)
+    for start in range(total):
+        tok0 = tokens[start]
+        if not tok0.startswith(first_ch):
+            continue
+        if tok0 == latin or (allow_prefix and tok0.startswith(latin)):
+            return True
+        if not latin.startswith(tok0):
+            continue
+        acc = tok0
+        idx = start + 1
+        while idx < total and len(acc) < target_len:
+            acc += tokens[idx]
+            idx += 1
+        if acc == latin or (allow_prefix and acc.startswith(latin)):
+            return True
+    return False
+
+
+def match_query(blob_or_text: str, query: str, *, allow_initials: bool = True) -> bool:
+    """多词 AND；支持原文、音节边界全拼、首字母。完全离线。
+
+    重要约束（防「乱输也显示全部」与英文缩写乱撞拼音）：
     - 空查询 → True（展示全部）
     - 纯标点/无有效 token → False（无命中）
     - 禁止用空串 ``'' in blob``（Python 恒 True）判定命中
     - 单字母只匹配「可见原文」，不在拼音索引里找（避免 e 命中 che）
-    - 中文靠原文子串或拼音全拼/首字母（长度≥2）
+    - 全拼必须从音节起始位置对齐匹配（杜绝 in 命中 jin、ip 跨字命中 xipi）
+    - ``allow_initials=False`` 时关闭首字母匹配并要求全拼长度 ≥ 3（适合长正文与大表格行，避免 2 字母缩写乱撞）
     """
     raw_query = str(query or '')
     q = normalize_query(query)
@@ -218,11 +263,10 @@ def match_query(blob_or_text: str, query: str) -> bool:
         blob = build_search_blob(src)
         raw_visible = normalize_query(src)
 
-    # blob 行：0 原文 / 1 全拼 / 2 紧凑全拼 / 3 首字母串 / 4 首字母空格串
+    # blob 行：0 原文 / 1 空格分隔全拼 / 2 紧凑全拼（仅保留兼容，不再做无边界子串匹配）/ 3 首字母串
     lines = blob.split('\n')
     raw_line = lines[0] if lines else raw_visible
-    full_line = _latin_token(lines[1]) if len(lines) > 1 else ''
-    compact_line = _latin_token(lines[2]) if len(lines) > 2 else _latin_token(blob)
+    spaced_full = lines[1] if len(lines) > 1 else ''
     init_line = (lines[3] if len(lines) > 3 else '').casefold()
     meaningful = 0
 
@@ -231,34 +275,28 @@ def match_query(blob_or_text: str, query: str) -> bool:
         latin = _latin_token(term)
         has_cjk = _has_cjk(term)
 
-        if _DOTTED_NUMBER.fullmatch(term):
-            # 地址和版本号只认连续原文，不进拼音紧凑串。
-            if term in raw_visible or term in raw_line:
-                matched = True
-        elif has_cjk:
-            # 用户已明确输入汉字（如「自主」）：只做精确原文子串匹配，禁止回退到首字母「zz」
-            # 否则「旧准则(jzz) / 新增智能(xzzn) / 济宁中支(jnzz)」等无关项会被误命中。
-            # 若要按拼音/首字母搜索，直接输入字母（如 zizhu / zz）走下方 latin 分支。
-            if term in raw_visible or term in raw_line:
-                matched = True
-        elif latin:
-            if len(latin) >= 2:
-                # 英文/数字/拼音：可见原文、全拼紧凑或首字母串
-                if (
-                    latin in raw_visible
-                    or term in raw_visible
-                    or latin in compact_line
-                    or latin in full_line
-                    or (len(latin) >= 2 and latin in init_line)
-                ):
-                    matched = True
-            else:
-                # 单字母：仅可见原文（编号 REQ 中的 r 等），禁止落在拼音 che/xian 上
-                if latin in raw_visible or latin in raw_line:
-                    matched = True
-        else:
+        if not has_cjk and not latin:
             # 纯标点 token：忽略
             continue
+
+        if term.isascii() and term.isalpha():
+            # 仅纯 ASCII 字母词允许先精确原文、再走音节边界全拼/首字母匹配；
+            # 含数字、标点符号（如 c++ / a@b）或结构化编号/路径/文件名/IP 绝不剥标点也不进拼音索引。
+            if term in raw_visible or term in raw_line:
+                matched = True
+            elif len(term) >= 2:
+                # 音节边界全拼：关闭首字母模式（正文/表格行）时要求 ≥3 字母，避免 sh/an/en 等 2 字母撞进常见汉字
+                min_full_len = 2 if allow_initials else 3
+                if len(term) >= min_full_len and _matches_syllable_sequence(
+                    spaced_full, term, allow_prefix=(allow_initials or len(term) >= 5)
+                ):
+                    matched = True
+                elif allow_initials and term in init_line:
+                    matched = True
+        else:
+            # 中文、结构化编号/IP/路径/文件名、含数字或带符号词（如 REQ-20261014-0007-SP / c++ / v1.2.3）只认连续原文。
+            if term in raw_visible or term in raw_line:
+                matched = True
 
         if not matched:
             return False
@@ -271,9 +309,12 @@ def match_query(blob_or_text: str, query: str) -> bool:
 
 
 def filter_by_query(items: Iterable, query: str, text_getter) -> list:
-    q = normalize_query(query)
-    if not q:
+    raw_q = str(query or '').strip()
+    if not raw_q:
         return list(items)
+    q = normalize_query(raw_q)
+    if not q:
+        return []
     out = []
     for item in items:
         raw = text_getter(item)
@@ -287,18 +328,18 @@ def filter_by_query(items: Iterable, query: str, text_getter) -> list:
 
 
 def highlight_terms(text: str, query: str) -> str:
-    q = normalize_query(query)
-    if not q or not text:
-        return text or ''
-    result = text
-    for term in q.split():
-        if not term:
-            continue
-        # 仅高亮原文可见片段
-        if any('\u4e00' <= c <= '\u9fff' for c in term) or term.isascii():
-            pattern = re.compile(re.escape(term), re.IGNORECASE)
-            result = pattern.sub(lambda m: f'【{m.group(0)}】', result)
-    return result
+    source = text or ''
+    spans = find_term_spans(source, query)
+    if not spans:
+        return source
+    parts: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        parts.append(source[cursor:start])
+        parts.append(f'【{source[start:end]}】')
+        cursor = end
+    parts.append(source[cursor:])
+    return ''.join(parts)
 
 
 def find_term_spans(text: str, query: str) -> list[tuple[int, int]]:

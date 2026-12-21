@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Iterable, Optional, Sequence, Union
 
 from PyQt6.QtCore import Qt
@@ -119,6 +120,27 @@ def collect_text_spans(edit: TextEdit, query: str) -> list[tuple[int, int]]:
     return find_term_spans(text, query)
 
 
+def find_literal_spans(text: str, query: str) -> list[tuple[int, int]]:
+    """按整串精确字面（不区分大小写、不拆词、保留标点与空格）返回 (start, end) 区间。"""
+    source = text or ''
+    needle = (query or '').strip()
+    if not source or not needle:
+        return []
+    try:
+        pattern = re.compile(re.escape(needle), re.IGNORECASE)
+    except re.error:
+        return []
+    return [(match.start(), match.end()) for match in pattern.finditer(source)]
+
+
+def collect_literal_spans(edit: TextEdit, query: str) -> list[tuple[int, int]]:
+    """在文本编辑器中按完整字面子串收集高亮区间（适用于 JSON/XML/文档 Ctrl+F 精确查找）。"""
+    if edit is None:
+        return []
+    text = edit.toPlainText() if hasattr(edit, 'toPlainText') else ''
+    return find_literal_spans(text, query)
+
+
 def build_text_extra_selections(
     edit: TextEdit,
     spans: Sequence[tuple[int, int]],
@@ -137,9 +159,7 @@ def build_text_extra_selections(
         fmt = QTextCharFormat()
         fmt.setBackground(current_bg if index == current_index else match_bg)
         fmt.setForeground(mark_fg)
-        font = QFont(edit.font())
-        font.setBold(True)
-        fmt.setFont(font)
+        fmt.setFontWeight(QFont.Weight.Bold)
         selection = QTextEdit.ExtraSelection()
         selection.cursor = cursor
         selection.format = fmt

@@ -900,11 +900,13 @@ def requirement_identity(item) -> str:
 
 # 需求搜索语料缓存：避免每次树刷新对全表重算拼音 blob
 _REQUIREMENT_SEARCH_CACHE: dict[str, tuple[str, str]] = {}
+_REQUIREMENT_SEARCH_SPLIT_CACHE: dict[str, tuple[str, tuple[str, str]]] = {}
 
 
 def clear_requirement_search_cache():
     """台账重载/保存后清空，避免脏缓存。"""
     _REQUIREMENT_SEARCH_CACHE.clear()
+    _REQUIREMENT_SEARCH_SPLIT_CACHE.clear()
 
 
 def _requirement_search_cache_key(requirement) -> str:
@@ -919,9 +921,88 @@ def _requirement_search_cache_key(requirement) -> str:
         str(requirement.get('code') or ''),
         str(requirement.get('status') or ''),
         str(requirement.get('system') or ''),
+        str(requirement.get('online_month') or ''),
+        str(len(str(requirement.get('description') or ''))),
         str(len(requirement.get('sql_parts') or [])),
+        str(len(requirement.get('test_points') or [])),
         str(requirement.get('file_count') or 0),
     ))
+
+
+def _requirement_search_parts(requirement) -> tuple[list, list]:
+    """拆分短元信息（允许拼音首字母）与长内容/SQL/路径/附件（禁用首字母乱撞）。"""
+    meta_values = [requirement.get(key, '') for key in (
+        'code', 'title', 'record_kind', 'category', 'status', 'priority',
+        'system', 'owner', 'online_month', 'svn_status',
+    )]
+    meta_values.extend(requirement_systems(requirement))
+    body_values = [requirement.get(key, '') for key in (
+        'description', 'svn_url', 'local_path', 'dev_local_path', 'svn_revision',
+    )]
+    bindings = requirement.get('system_bindings')
+    if isinstance(bindings, dict):
+        for name, bound in bindings.items():
+            meta_values.append(name)
+            if isinstance(bound, dict):
+                body_values.append(bound.get('svn_url', ''))
+                body_values.append(bound.get('dev_local_path', ''))
+    for part in requirement.get('sql_parts', []) or []:
+        body_values.append(part.get('name', ''))
+        # 正文过长时只索引前 2k，避免把大报文永久驻留在搜索串
+        content = str(part.get('content', '') or '')
+        if content:
+            body_values.append(content[:2000])
+    for part in requirement.get('source_files', []) or []:
+        body_values.append(part.get('name', ''))
+        body_values.append(part.get('file_type', ''))
+        for row in (part.get('rows', []) or [])[:40]:
+            body_values.extend(str(value) for value in row[:12])
+    for point in requirement.get('test_points') or []:
+        if isinstance(point, dict):
+            body_values.append(point.get('text', ''))
+        else:
+            body_values.append(str(point or ''))
+    return meta_values, body_values
+
+
+def _requirement_search_blobs(requirement) -> tuple[str, str]:
+    from tools.pinyin_search import build_search_blob
+    cache_key = _requirement_search_cache_key(requirement)
+    if cache_key:
+        cached = _REQUIREMENT_SEARCH_SPLIT_CACHE.get(cache_key)
+        if cached is not None:
+            return cached[1]
+    meta_values, body_values = _requirement_search_parts(requirement)
+    meta_blob = build_search_blob(*meta_values)
+    body_blob = build_search_blob(*body_values) if any(str(v or '').strip() for v in body_values) else ''
+    blobs = (meta_blob, body_blob)
+    if cache_key:
+        if len(_REQUIREMENT_SEARCH_SPLIT_CACHE) >= 4000:
+            _REQUIREMENT_SEARCH_SPLIT_CACHE.clear()
+        _REQUIREMENT_SEARCH_SPLIT_CACHE[cache_key] = (str(requirement.get('id') or ''), blobs)
+    return blobs
+
+
+def requirement_matches_query(requirement, query: str) -> bool:
+    """分层检索：短元信息支持拼音/首字母；长描述/SQL/附件禁用首字母乱撞，多词跨字段 AND。"""
+    from tools.pinyin_search import match_query, normalize_query
+    raw_q = str(query or '').strip()
+    if not raw_q:
+        return True
+    q = normalize_query(raw_q)
+    if not q:
+        return False
+    terms = [t for t in q.split() if t]
+    if not terms:
+        return False
+    meta_blob, body_blob = _requirement_search_blobs(requirement)
+    for term in terms:
+        if match_query(meta_blob, term, allow_initials=True):
+            continue
+        if body_blob and match_query(body_blob, term, allow_initials=False):
+            continue
+        return False
+    return True
 
 
 def requirement_search_text(requirement):
@@ -932,36 +1013,8 @@ def requirement_search_text(requirement):
         cached = _REQUIREMENT_SEARCH_CACHE.get(cache_key)
         if cached is not None:
             return cached[1]
-    values = [requirement.get(key, '') for key in (
-        'code', 'title', 'description', 'record_kind', 'category', 'status', 'priority',
-        'system', 'owner', 'online_month', 'svn_url', 'local_path', 'dev_local_path',
-        'svn_revision', 'svn_status',
-    )]
-    values.extend(requirement_systems(requirement))
-    bindings = requirement.get('system_bindings')
-    if isinstance(bindings, dict):
-        for name, bound in bindings.items():
-            values.append(name)
-            if isinstance(bound, dict):
-                values.append(bound.get('svn_url', ''))
-                values.append(bound.get('dev_local_path', ''))
-    for part in requirement.get('sql_parts', []) or []:
-        values.append(part.get('name', ''))
-        # 正文过长时只索引前 2k，避免把大报文永久驻留在搜索串
-        content = str(part.get('content', '') or '')
-        if content:
-            values.append(content[:2000])
-    for part in requirement.get('source_files', []) or []:
-        values.append(part.get('name', ''))
-        values.append(part.get('file_type', ''))
-        for row in (part.get('rows', []) or [])[:40]:
-            values.extend(str(value) for value in row[:12])
-    for point in requirement.get('test_points') or []:
-        if isinstance(point, dict):
-            values.append(point.get('text', ''))
-        else:
-            values.append(str(point or ''))
-    blob = build_search_blob(*values)
+    meta_values, body_values = _requirement_search_parts(requirement)
+    blob = build_search_blob(*meta_values, *body_values)
     if cache_key:
         # 简单 LRU：超上限时整表清空，避免无限涨
         if len(_REQUIREMENT_SEARCH_CACHE) >= 4000:

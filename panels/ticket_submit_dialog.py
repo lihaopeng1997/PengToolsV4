@@ -509,11 +509,14 @@ class TicketSubmitDialog(QDialog):
 
     @staticmethod
     def _req_search_corpus(req: dict) -> str:
+        from tools.pinyin_search import build_search_blob
         sys_parts = req.get('systems') if isinstance(req.get('systems'), list) else []
-        return ' '.join(
-            str(part or '')
-            for part in (req.get('code'), req.get('title'), req.get('system'), *sys_parts, req.get('status'))
-            if part
+        return build_search_blob(
+            req.get('code'),
+            req.get('title'),
+            req.get('system'),
+            *sys_parts,
+            req.get('status'),
         )
 
     def _on_req_item_changed(self, item: QListWidgetItem):

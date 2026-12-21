@@ -904,8 +904,22 @@ class MongoDBWorkbenchPanel(QWidget):
     def _on_filter_changed(self, text):
         needle = text.strip().lower()
         for i in range(self.coll_tree.topLevelItemCount()):
-            item = self.coll_tree.topLevelItem(i)
-            item.setHidden(bool(needle) and needle not in item.text(0).lower())
+            root = self.coll_tree.topLevelItem(i)
+            child_count = root.childCount()
+            if child_count == 0:
+                root.setHidden(bool(needle) and needle not in root.text(0).lower())
+                continue
+            db_hit = not needle or needle in root.text(0).lower()
+            any_child_visible = False
+            for j in range(child_count):
+                child = root.child(j)
+                hit = db_hit or needle in child.text(0).lower()
+                child.setHidden(not hit)
+                if hit:
+                    any_child_visible = True
+            root.setHidden(not any_child_visible)
+            if needle and any_child_visible:
+                root.setExpanded(True)
 
     def _render_collections(self, collections: list[str]):
         self.coll_tree.blockSignals(True)
@@ -920,6 +934,8 @@ class MongoDBWorkbenchPanel(QWidget):
         self.coll_tree.addTopLevelItem(root)
         root.setExpanded(True)
         self.coll_tree.blockSignals(False)
+        if self.coll_filter.text().strip():
+            self._on_filter_changed(self.coll_filter.text())
         self.coll_stats.setText(f'{len(collections)} 集合' if self.language == 'zh' else f'{len(collections)} collections')
         host = getattr(self, 'data_center_agent', None)
         if host is not None:
