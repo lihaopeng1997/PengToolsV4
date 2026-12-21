@@ -640,3 +640,13 @@ class AuroraProgress(QWidget):
                 painter.setBrush(wave_grad)
                 painter.drawRect(QRectF(seg_x, track_rect.top(), seg_w, track_rect.height()))
             painter.restore()
+
+    def update_label(self, label: str, *, token: int | None = None):
+        """更新当前忙碌/进度文案，不重置动画与驻留计时。"""
+        if token is not None and token != self._generation:
+            return
+        if self._state not in ('pending_busy', 'busy', 'progress'):
+            return
+        self._label = label or ''
+        if self._is_shown:
+            self.update()

@@ -369,6 +369,15 @@ class SshTerminalWidget(QWidget):
     def refresh_theme(self):
         self.view._apply_terminal_palette()
 
+    def send_interrupt(self) -> None:
+        self.view.send_interrupt()
+
+    def cursor_line_text(self) -> str:
+        return self.view.cursor_line_text()
+
+    def cursor_abs_row(self) -> int:
+        return self.view.cursor_abs_row()
+
 
 class _SshTerminalView(QAbstractScrollArea):
     """基于 TerminalEmulator ScreenModel 的 QPainter 高性能终端渲染视图。"""
@@ -1225,3 +1234,21 @@ class _SshTerminalView(QAbstractScrollArea):
             self.selectAll()
         elif chosen is clear_act:
             self.clear_and_ready()
+
+    def send_interrupt(self) -> None:
+        if not self.shell_alive or self._shell is None:
+            return
+        try:
+            self._shell.send(b'\x03')
+        except Exception as exc:
+            self.append_system(f'[发送失败] {exc}')
+
+    def cursor_line_text(self) -> str:
+        grid = self._emulator.screen.grid
+        cy = self._emulator.screen.cursor_y
+        if 0 <= cy < len(grid):
+            return ''.join(cell.char for cell in grid[cy] if cell.char and cell.width > 0).rstrip()
+        return ''
+
+    def cursor_abs_row(self) -> int:
+        return len(self._emulator.scrollback) + int(self._emulator.screen.cursor_y)

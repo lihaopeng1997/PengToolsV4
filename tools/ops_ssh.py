@@ -37,7 +37,7 @@ DEFAULT_LOG_SETTINGS = {
     'export_dir': '',
     'context_lines': 20,
     'max_workers': 4,
-    'timeout_sec': 30,
+    'timeout_sec': 60,
     'case_insensitive': True,
     'tail_lines': 100,
     'show_remote_browser': True,
@@ -61,8 +61,167 @@ class OpsExportCancelled(OpsSshError):
     """用户主动取消日志导出。"""
 
 
+class OpsDownloadCancelled(OpsSshError):
+    """用户主动取消文件下载。"""
+
+
 class OpsConnectionCancelled(OpsSshError):
     """用户主动取消 SSH 连接或测试。"""
+
+
+class _HandleTracker:
+    """线程安全跟踪本次任务打开的底层网络/SSH/SFTP 句柄，取消时可毫秒级打断阻塞 I/O。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._handles: list[object] = []
+        self._closed = False
+
+    def register(self, handle: object) -> None:
+        if handle is None:
+            return
+        should_close = False
+        with self._lock:
+            if self._closed:
+                should_close = True
+            elif not any(item is handle for item in self._handles):
+                self._handles.append(handle)
+        if should_close:
+            self._close_one(handle)
+
+    def unregister(self, handle: object) -> None:
+        if handle is None:
+            return
+        with self._lock:
+            self._handles = [item for item in self._handles if item is not handle]
+
+    def close_all(self) -> None:
+        with self._lock:
+            self._closed = True
+            handles = list(self._handles)
+            self._handles.clear()
+        for handle in reversed(handles):
+            self._close_one(handle)
+
+    @staticmethod
+    def _close_one(handle: object) -> None:
+        if handle is None:
+            return
+        try:
+            if hasattr(handle, 'get_channel'):
+                ch = handle.get_channel()
+                if ch is not None and hasattr(ch, 'close'):
+                    ch.close()
+        except Exception:
+            pass
+        try:
+            if hasattr(handle, 'close'):
+                handle.close()
+        except Exception:
+            pass
+
+
+def _set_sftp_timeout(sftp, timeout_sec: float = 20.0) -> None:
+    """为 Paramiko SFTP 通道设置超时，避免网络闪断或远端目录挂载卡死时无限阻塞。"""
+    if sftp is None:
+        return
+    try:
+        ch = sftp.get_channel()
+        if ch is not None and hasattr(ch, 'settimeout'):
+            ch.settimeout(max(3.0, float(timeout_sec)))
+    except Exception:
+        pass
+
+
+def _open_sftp_with_timeout(
+    client,
+    *,
+    timeout_sec: float = 20.0,
+    on_handle: Callable[[object], None] | None = None,
+):
+    """带握手与读写超时的 SFTP 打开封装，防止远端 SFTP 子系统无响应导致永久卡死。"""
+    eff_timeout = max(3.0, float(timeout_sec or 20.0))
+    transport = None
+    try:
+        if hasattr(client, 'get_transport'):
+            transport = client.get_transport()
+    except Exception:
+        transport = None
+    if (
+        paramiko is not None
+        and transport is not None
+        and isinstance(transport, paramiko.Transport)
+        and hasattr(paramiko, 'SFTPClient')
+    ):
+        chan = transport.open_session(timeout=eff_timeout)
+        if chan is None:
+            raise OpsSshError('无法打开 SFTP 通道')
+        _register_handle(on_handle, chan)
+        try:
+            chan.settimeout(eff_timeout)
+            chan.invoke_subsystem('sftp')
+            sftp = paramiko.SFTPClient(chan)
+        except Exception:
+            try:
+                chan.close()
+            except Exception:
+                pass
+            raise
+        _register_handle(on_handle, sftp)
+        _set_sftp_timeout(sftp, eff_timeout)
+        return sftp
+    sftp = client.open_sftp()
+    _register_handle(on_handle, sftp)
+    _set_sftp_timeout(sftp, eff_timeout)
+    return sftp
+
+
+def _ensure_transport_keepalive(client, interval_sec: int = 15) -> None:
+    if client is None:
+        return
+    try:
+        transport = client.get_transport() if hasattr(client, 'get_transport') else None
+        if transport is not None and hasattr(transport, 'set_keepalive'):
+            transport.set_keepalive(int(interval_sec))
+    except Exception:
+        pass
+
+
+def _client_transport_active(client) -> bool:
+    if client is None:
+        return False
+    try:
+        transport = client.get_transport() if hasattr(client, 'get_transport') else None
+        return bool(transport is not None and transport.is_active())
+    except Exception:
+        return False
+
+
+def _reserve_unique_local_path(
+    target_dir: str,
+    filename: str,
+    used_paths: set[str] | None = None,
+    lock: threading.Lock | None = None,
+) -> str:
+    """并发批量导出时确保不同任务不会写入同一个本地文件路径（防 Windows 写冲突/互相覆盖）。"""
+    base_path = os.path.join(target_dir, filename)
+    if used_paths is None:
+        return base_path
+    stem, ext = os.path.splitext(filename)
+    guard = lock if lock is not None else threading.Lock()
+    with guard:
+        norm = os.path.normcase(os.path.abspath(base_path))
+        if norm not in used_paths:
+            used_paths.add(norm)
+            return base_path
+        idx = 2
+        while True:
+            cand = os.path.join(target_dir, f'{stem}-{idx}{ext}')
+            cnorm = os.path.normcase(os.path.abspath(cand))
+            if cnorm not in used_paths:
+                used_paths.add(cnorm)
+                return cand
+            idx += 1
 
 
 _JSON_LOCKS_GUARD = threading.Lock()
@@ -640,9 +799,9 @@ def load_log_settings(path: str | None = None) -> dict:
     except (TypeError, ValueError):
         result['max_workers'] = 4
     try:
-        result['timeout_sec'] = max(5, min(300, int(result['timeout_sec'])))
+        result['timeout_sec'] = max(5, min(600, int(result['timeout_sec'])))
     except (TypeError, ValueError):
-        result['timeout_sec'] = 30
+        result['timeout_sec'] = 60
     result['case_insensitive'] = bool(result.get('case_insensitive', True))
     result['export_dir'] = str(result.get('export_dir') or '').strip()
     try:
@@ -668,9 +827,9 @@ def save_log_settings(settings: dict, path: str | None = None) -> None:
     except (TypeError, ValueError):
         current['max_workers'] = 4
     try:
-        current['timeout_sec'] = max(5, min(300, int(current['timeout_sec'])))
+        current['timeout_sec'] = max(5, min(600, int(current['timeout_sec'])))
     except (TypeError, ValueError):
-        current['timeout_sec'] = 30
+        current['timeout_sec'] = 60
     current['case_insensitive'] = bool(current.get('case_insensitive', True))
     current['export_dir'] = str(current.get('export_dir') or '').strip()
     try:
@@ -762,6 +921,47 @@ def parse_keywords(text: str) -> tuple[str, list[str]]:
     return items[0], items[1:]
 
 
+def _needs_ignore_case(keyword: str, *, case_insensitive: bool) -> bool:
+    """仅当忽略大小写且关键字包含有大小写区分的字符时才加 -i，避免纯中文/数字触发逐字节大小写折叠。"""
+    if not case_insensitive:
+        return False
+    return any(ch.lower() != ch.upper() for ch in keyword)
+
+
+def _can_use_c_locale(keyword: str, *, case_insensitive: bool) -> bool:
+    """UTF-8 中多字节字符字节均 >=0x80，不会与 ASCII 大小写冲突；无非 ASCII 大小写字母时可安全启用 LC_ALL=C 提速。"""
+    if not case_insensitive:
+        return True
+    return all(ord(ch) < 128 or ch.lower() == ch.upper() for ch in keyword)
+
+
+def _format_grep_stage(
+    keyword: str,
+    *,
+    case_insensitive: bool,
+    with_line_numbers: bool = False,
+    context_lines: int = 0,
+    target_path: str = '',
+    raw_pattern_expr: str = '',
+) -> str:
+    """构造单段高速只读 grep 命令（固定字符串 -F + 按需 LC_ALL=C / -i）。"""
+    need_i = _needs_ignore_case(keyword, case_insensitive=case_insensitive)
+    use_c = True if raw_pattern_expr else _can_use_c_locale(keyword, case_insensitive=need_i)
+    prefix = 'LC_ALL=C ' if use_c else ''
+    flags = ['-a', '-F']
+    if with_line_numbers:
+        flags.append('-n')
+    if need_i:
+        flags.append('-i')
+    if context_lines > 0:
+        flags.extend(['-C', str(context_lines)])
+    pattern_arg = raw_pattern_expr or shlex.quote(keyword)
+    cmd = f"{prefix}grep {' '.join(flags)} -- {pattern_arg}"
+    if target_path:
+        cmd += f' {shlex.quote(target_path)}'
+    return cmd
+
+
 def build_remote_grep_command(
     log_path: str,
     keyword: str,
@@ -788,28 +988,41 @@ def build_remote_grep_command(
         ctx = max(0, min(200, int(context_lines)))
     except (TypeError, ValueError):
         ctx = 20
-    flag_i = ' -i' if case_insensitive else ''
     q_primary = shlex.quote(primary)
-    q_path = shlex.quote(path)
-    extra_pipe = ''.join(f' | grep -a{flag_i} -- {shlex.quote(extra)}' for extra in extras)
-    # grep -a：按文本读，避免被识别成二进制后截断
-    utf8_cmd = f'grep -a -n{flag_i} -C {ctx} -- {q_primary} {q_path}{extra_pipe}'
+    extra_pipe = ''.join(
+        ' | ' + _format_grep_stage(extra, case_insensitive=case_insensitive)
+        for extra in extras
+    )
+    # grep -a -F + LC_ALL=C：按固定字符串二进制快速扫描，大日志速度较 UTF-8 正则 grep -i 提升一个量级
+    utf8_cmd = _format_grep_stage(
+        primary,
+        case_insensitive=case_insensitive,
+        with_line_numbers=True,
+        context_lines=ctx,
+        target_path=path,
+    ) + extra_pipe
     has_non_ascii = any(ord(ch) > 127 for kw in (primary, *extras) for ch in kw)
     enc = str(encoding or 'auto').strip().lower()
+    # GB18030 分支只转码几十字节的关键字并用 LC_ALL=C grep -F 直扫原文件，最后仅对命中片段做 iconv，避免整文件 GB18030 转码卡死超时
+    gbk_grep = _format_grep_stage(
+        primary,
+        case_insensitive=case_insensitive,
+        with_line_numbers=True,
+        context_lines=ctx,
+        target_path=path,
+        raw_pattern_expr='"$__pt_kw"',
+    )
+    gbk_cmd = (
+        f"__pt_kw=$(printf '%s' {q_primary} | iconv -f UTF-8 -t GB18030 2>/dev/null); "
+        f'[ -n "$__pt_kw" ] && {gbk_grep} | iconv -f GB18030 -t UTF-8//IGNORE{extra_pipe}'
+    )
     if enc in ('gbk', 'gb18030'):
-        return (
-            f'iconv -f GB18030 -t UTF-8//IGNORE {q_path} 2>/dev/null'
-            f' | grep -a -n{flag_i} -C {ctx} -- {q_primary}{extra_pipe}'
-        )
+        return gbk_cmd
     if enc == 'auto' and has_non_ascii:
-        # BUG-017: UTF-8 优先快速命中；若无命中（exit 1）且远端支持 iconv，自动按 GB18030 转码再匹配一次。
-        gbk_pipe = (
-            f'iconv -f GB18030 -t UTF-8//IGNORE {q_path} 2>/dev/null'
-            f' | grep -a -n{flag_i} -C {ctx} -- {q_primary}{extra_pipe}'
-        )
+        # BUG-017: UTF-8 优先快速命中；若无命中（exit 1）且远端支持 iconv，按 GB18030 关键字直扫再转码输出。
         return (
             f'{utf8_cmd} || {{ rc=$?; '
-            f'if [ "$rc" -eq 1 ] && command -v iconv >/dev/null 2>&1; then {gbk_pipe}; else exit "$rc"; fi; }}'
+            f'if [ "$rc" -eq 1 ] && command -v iconv >/dev/null 2>&1; then {gbk_cmd}; else exit "$rc"; fi; }}'
         )
     return utf8_cmd
 
@@ -875,16 +1088,75 @@ def looks_like_remote_file_path(path: str) -> bool:
     return _looks_like_log_file(name) or lower.endswith(_EXTRA_REMOTE_FILE_EXTS)
 
 
-def resolve_remote_log_file(client, path: str) -> str:
-    """将目录或模糊路径解析为具体日志文件（目录取最新 .log）。"""
+def _stat_remote_file_size(
+    client,
+    path: str,
+    *,
+    timeout_sec: float = 10.0,
+    on_handle: Callable[[object], None] | None = None,
+) -> int:
+    """尽力获取远端文件字节数（带超时保护，失败返回 0，不阻断主流程）。"""
+    if client is None or not path:
+        return 0
+    sftp = None
+    try:
+        sftp = _open_sftp_with_timeout(client, timeout_sec=timeout_sec, on_handle=on_handle)
+        st = sftp.stat(path)
+        mode = int(getattr(st, 'st_mode', 0) or 0)
+        if stat_mod.S_ISDIR(mode):
+            return 0
+        return max(0, int(getattr(st, 'st_size', 0) or 0))
+    except Exception:
+        return 0
+    finally:
+        if sftp is not None:
+            try:
+                sftp.close()
+            except Exception:
+                pass
+
+
+def _resolve_remote_log_file_with_size(
+    client,
+    path: str,
+    *,
+    timeout_sec: float = 20.0,
+    on_handle: Callable[[object], None] | None = None,
+) -> tuple[str, int]:
+    """将目录或模糊路径解析为 (具体日志文件, 字节大小)。"""
     remote = str(path or '').strip()
     if not remote:
         raise OpsSshError('日志路径为空')
-    files = list_remote_log_files(client, remote)
+    files = list_remote_log_files(client, remote, timeout_sec=timeout_sec, on_handle=on_handle)
     if not files:
         raise OpsSshError(f'路径下没有可导出的日志文件：{remote}')
-    # list_remote_log_files 已按 mtime 新→旧
-    return str(files[0].get('path') or remote)
+    first = files[0]
+    return str(first.get('path') or remote), max(0, int(first.get('size') or 0))
+
+
+def _compute_extract_timeouts(
+    base_timeout: int,
+    remote_size: int = 0,
+    total_timeout_sec: int | None = None,
+) -> tuple[int, int]:
+    """计算 (静默读取超时, 总导出时长上限)。大文件自动按文件体积放宽静默扫描超时。"""
+    base = max(5, min(600, int(base_timeout or DEFAULT_LOG_SETTINGS['timeout_sec'])))
+    read_timeout = base
+    if remote_size > 100 * 1024 * 1024:
+        size_mb = remote_size / (1024 * 1024)
+        adaptive = int(size_mb / 12.0) + 30
+        read_timeout = min(600, max(base, adaptive))
+    if total_timeout_sec is None:
+        total_cap = min(1800, max(read_timeout * 2, base * 4, 240))
+    else:
+        total_cap = max(read_timeout, int(total_timeout_sec))
+    return read_timeout, total_cap
+
+
+def resolve_remote_log_file(client, path: str) -> str:
+    """将目录或模糊路径解析为具体日志文件（目录取最新 .log）。"""
+    resolved, _size = _resolve_remote_log_file_with_size(client, path)
+    return resolved
 
 
 def extract_log_from_server(
@@ -896,12 +1168,18 @@ def extract_log_from_server(
     context_lines: int = 20,
     case_insensitive: bool = True,
     export_dir: str,
-    timeout_sec: int = 30,
+    timeout_sec: int = 60,
     password_override: str | None = None,
     service_name: str = '',
     service_id: str = '',
     cancel_event: threading.Event | None = None,
     total_timeout_sec: int | None = None,
+    file_size: int = 0,
+    on_progress: Callable[[dict], None] | None = None,
+    on_handle: Callable[[object], None] | None = None,
+    shared_client=None,
+    reserved_local_paths: set[str] | None = None,
+    local_path_lock: threading.Lock | None = None,
 ) -> dict:
     """连接单机，流式截取日志到本地。返回结果字典（可 JSON 化）。"""
     if not paramiko_available():
@@ -922,7 +1200,7 @@ def extract_log_from_server(
     if not path:
         raise OpsSshError('日志路径为空')
 
-    if not password_override and not server_has_credentials(server):
+    if shared_client is None and not password_override and not server_has_credentials(server):
         raise OpsSshError('密码为空，请编辑服务器并重新输入密码（或改用密钥登录）')
 
     export_dir = str(export_dir or '').strip()
@@ -936,14 +1214,46 @@ def extract_log_from_server(
     except Exception as exc:
         raise OpsSshError(f'无法创建导出目录：{exc}') from exc
 
-    port = int(server.get('port') or 22)
-    timeout = max(5, min(300, int(timeout_sec or 30)))
-    total_cap = max(timeout * 4, 180) if total_timeout_sec is None else max(timeout, int(total_timeout_sec))
+    timeout = max(5, min(600, int(timeout_sec or DEFAULT_LOG_SETTINGS['timeout_sec'])))
+    connect_timeout = min(timeout, 45)
+    remote_size = max(0, int(file_size or 0))
+    read_timeout, total_cap = _compute_extract_timeouts(
+        timeout, remote_size=remote_size, total_timeout_sec=total_timeout_sec,
+    )
     started = datetime.now().isoformat(timespec='seconds')
+    run_start = time.monotonic()
+    last_progress_at = 0.0
     local_path = ''
     total = 0
-    client = None
+    line_count = 0
+    client = shared_client
+    owns_client = shared_client is None
     channel = None
+
+    def _emit_progress(phase: str, *, force: bool = False) -> None:
+        nonlocal last_progress_at
+        if on_progress is None:
+            return
+        now_t = time.monotonic()
+        if not force and (now_t - last_progress_at) < 0.35:
+            return
+        last_progress_at = now_t
+        try:
+            on_progress({
+                'phase': phase,
+                'server_id': server.get('id'),
+                'server_name': server.get('name'),
+                'service_id': service_id or '',
+                'service_name': service_name or '',
+                'log_path': path,
+                'remote_size': remote_size,
+                'bytes': total,
+                'line_count': line_count,
+                'elapsed_sec': round(max(0.0, now_t - run_start), 1),
+                'read_timeout': read_timeout,
+            })
+        except Exception:
+            pass
 
     def _cleanup_empty_file(bytes_written: int) -> None:
         if local_path and bytes_written == 0:
@@ -955,18 +1265,51 @@ def extract_log_from_server(
 
     try:
         _check_cancelled()
-        # 与会话连接共用：密码 / keyboard-interactive / 私钥（含密码被禁用时的自动回退）
-        client = open_ssh_client(server, password_override=password_override, timeout_sec=timeout)
+        if client is None:
+            _emit_progress('connecting', force=True)
+            # 与会话连接共用：密码 / keyboard-interactive / 私钥（含密码被禁用时的自动回退）
+            try:
+                client = open_ssh_client(
+                    server,
+                    password_override=password_override,
+                    timeout_sec=connect_timeout,
+                    cancel_event=cancel_event,
+                    on_handle=on_handle,
+                )
+            except OpsConnectionCancelled as exc:
+                raise OpsExportCancelled('已取消导出') from exc
+        _ensure_transport_keepalive(client, 15)
         _check_cancelled()
-        # 仅当路径不是明确日志文件时，才作为目录列取最新 .log，避免对 70MB+ 大文件做多余目录枚举
+        _emit_progress('resolving', force=True)
+        # 仅当路径不是明确日志文件时，才作为目录列取最新 .log，避免对大文件做多余目录枚举
         if not looks_like_remote_file_path(path):
-            path = resolve_remote_log_file(client, path)
+            path, resolved_size = _resolve_remote_log_file_with_size(
+                client,
+                path,
+                timeout_sec=min(20.0, float(connect_timeout)),
+                on_handle=on_handle,
+            )
+            if resolved_size > 0:
+                remote_size = resolved_size
+        elif remote_size <= 0:
+            remote_size = _stat_remote_file_size(
+                client,
+                path,
+                timeout_sec=min(10.0, float(connect_timeout)),
+                on_handle=on_handle,
+            )
+        read_timeout, total_cap = _compute_extract_timeouts(
+            timeout, remote_size=remote_size, total_timeout_sec=total_timeout_sec,
+        )
         _check_cancelled()
-        local_path = os.path.join(
+        base_filename = local_export_filename(
+            server, keyword, service_name=service_name, log_path=path,
+        )
+        local_path = _reserve_unique_local_path(
             target_dir,
-            local_export_filename(
-                server, keyword, service_name=service_name, log_path=path,
-            ),
+            base_filename,
+            used_paths=reserved_local_paths,
+            lock=local_path_lock,
         )
         remote_cmd = build_remote_grep_command(
             path,
@@ -976,13 +1319,14 @@ def extract_log_from_server(
             case_insensitive=case_insensitive,
         )
         # get_pty=False：二进制流更干净；超时靠 channel
-        stdin, stdout, stderr = client.exec_command(remote_cmd, timeout=timeout)
+        stdin, stdout, stderr = client.exec_command(remote_cmd, timeout=connect_timeout)
         try:
             stdin.close()
         except Exception:
             pass
         channel = stdout.channel
-        channel.settimeout(min(0.5, float(timeout)))
+        _register_handle(on_handle, channel)
+        channel.settimeout(min(0.5, float(read_timeout)))
         header = (
             f'# PengTools log extract\n'
             f'# host={host} name={server.get("name")}\n'
@@ -1006,10 +1350,13 @@ def extract_log_from_server(
         line_count = 0
         has_non_ws = False
         truncated_cap = False
+        truncated_reason = ''
+        eof_since: float | None = None
         max_bytes = 64 * 1024 * 1024  # 单机 64MB 流式落盘上限，零内存堆积
         now_mono = time.monotonic()
-        idle_deadline = now_mono + timeout
+        idle_deadline = now_mono + read_timeout
         total_deadline = now_mono + total_cap
+        _emit_progress('scanning', force=True)
 
         def _decode_piece(raw_bytes: bytes, final: bool = False) -> str:
             nonlocal decoder, using_gbk
@@ -1031,6 +1378,14 @@ def extract_log_from_server(
                 except Exception:
                     pass
 
+        def _timeout_error_message() -> str:
+            if remote_size > 100 * 1024 * 1024:
+                return (
+                    f'读取超时（{read_timeout}s，文件约 {_format_size(remote_size)}，'
+                    '可在「更多操作 → 截取设置」调大超时或使用更精准关键字）'
+                )
+            return f'读取超时（{read_timeout}s）'
+
         with open(local_path, 'wb') as stream:
             stream.write(header)
             while True:
@@ -1039,6 +1394,7 @@ def extract_log_from_server(
                     break
                 if time.monotonic() >= total_deadline:
                     truncated_cap = True
+                    truncated_reason = 'time'
                     stream.write(f'\n...[truncated: total export time exceeded {total_cap}s]...\n'.encode('utf-8'))
                     _close_channel()
                     break
@@ -1051,7 +1407,8 @@ def extract_log_from_server(
                     if not piece:
                         break
                     drained_any = True
-                    idle_deadline = time.monotonic() + timeout
+                    eof_since = None
+                    idle_deadline = time.monotonic() + read_timeout
                     total += len(piece)
                     text_piece = _decode_piece(piece, final=False)
                     if text_piece:
@@ -1059,12 +1416,15 @@ def extract_log_from_server(
                         if not has_non_ws and text_piece.strip():
                             has_non_ws = True
                         stream.write(text_piece.encode('utf-8'))
+                    _emit_progress('receiving')
                     if total >= max_bytes:
                         truncated_cap = True
+                        truncated_reason = 'size'
                         stream.write(b'\n...[truncated: output exceeded 64MB]...\n')
                         break
                     if time.monotonic() >= total_deadline:
                         truncated_cap = True
+                        truncated_reason = 'time'
                         stream.write(f'\n...[truncated: total export time exceeded {total_cap}s]...\n'.encode('utf-8'))
                         break
                 if cancel_event is not None and cancel_event.is_set():
@@ -1075,7 +1435,7 @@ def extract_log_from_server(
                     if not ep:
                         break
                     drained_any = True
-                    idle_deadline = time.monotonic() + timeout
+                    idle_deadline = time.monotonic() + read_timeout
                     if err_total < 8192:
                         err_chunks.append(ep[: 8192 - err_total])
                         err_total += len(ep)
@@ -1089,11 +1449,12 @@ def extract_log_from_server(
                 if not drained_any:
                     if time.monotonic() >= idle_deadline:
                         _close_channel()
-                        raise OpsSshError(f'读取超时（{timeout}s）')
+                        raise OpsSshError(_timeout_error_message())
                     try:
                         piece = channel.recv(65536)
                         if piece:
-                            idle_deadline = time.monotonic() + timeout
+                            eof_since = None
+                            idle_deadline = time.monotonic() + read_timeout
                             total += len(piece)
                             text_piece = _decode_piece(piece, final=False)
                             if text_piece:
@@ -1101,22 +1462,43 @@ def extract_log_from_server(
                                 if not has_non_ws and text_piece.strip():
                                     has_non_ws = True
                                 stream.write(text_piece.encode('utf-8'))
+                            _emit_progress('receiving')
                             if total >= max_bytes:
                                 truncated_cap = True
+                                truncated_reason = 'size'
                                 stream.write(b'\n...[truncated: output exceeded 64MB]...\n')
                                 _close_channel()
                                 break
                         elif channel.closed or channel.exit_status_ready():
                             break
+                        else:
+                            # stdout 已到 EOF 但退出码迟迟未返回时，最多等 5s 即收尾防卡死
+                            now_eof = time.monotonic()
+                            if eof_since is None:
+                                eof_since = now_eof
+                            elif (now_eof - eof_since) >= 5.0:
+                                _close_channel()
+                                break
+                            time.sleep(0.05)
                     except socket.timeout:
                         if cancel_event is not None and cancel_event.is_set():
                             _close_channel()
                             break
                         if channel.exit_status_ready() or channel.closed:
                             break
+                        active_transport = client.get_transport()
+                        if (
+                            active_transport is not None
+                            and not active_transport.is_active()
+                            and not channel.recv_ready()
+                            and not channel.recv_stderr_ready()
+                        ):
+                            _close_channel()
+                            raise OpsSshError('SSH 连接已中断')
                         if time.monotonic() >= idle_deadline:
                             _close_channel()
-                            raise OpsSshError(f'读取超时（{timeout}s）')
+                            raise OpsSshError(_timeout_error_message())
+                        _emit_progress('receiving' if total > 0 else 'scanning')
             if cancel_event is not None and cancel_event.is_set():
                 stream.flush()
             else:
@@ -1149,6 +1531,15 @@ def extract_log_from_server(
             detail = err_text or f'远端退出码 {exit_status}'
             raise OpsSshError(detail[:500])
 
+        if truncated_cap and truncated_reason == 'size':
+            msg_text = f'已导出 {line_count} 行（达 64MB 上限已截断）'
+        elif truncated_cap and truncated_reason == 'time':
+            msg_text = f'已导出 {line_count} 行（达总时长上限 {total_cap}s 已截断）'
+        elif line_count == 0:
+            msg_text = '无命中'
+        else:
+            msg_text = f'已导出 {line_count} 行'
+
         return {
             'ok': True,
             'server_id': server.get('id'),
@@ -1160,18 +1551,32 @@ def extract_log_from_server(
             'local_path': local_path,
             'line_count': line_count,
             'bytes': total,
+            'remote_size': remote_size,
+            'truncated': truncated_cap,
+            'truncated_reason': truncated_reason,
+            'elapsed_sec': round(max(0.0, time.monotonic() - run_start), 1),
             'exit_status': exit_status,
-            'message': '无命中' if line_count == 0 else f'已导出 {line_count} 行',
+            'message': msg_text,
             'stderr': err_text[:300] if err_text else '',
         }
     except OpsSshError:
         _cleanup_empty_file(total)
+        if cancel_event is not None and cancel_event.is_set():
+            raise OpsExportCancelled('已取消导出')
         raise
     except Exception as exc:
         _cleanup_empty_file(total)
+        if cancel_event is not None and cancel_event.is_set():
+            raise OpsExportCancelled('已取消导出') from exc
         raise OpsSshError(str(exc) or exc.__class__.__name__) from exc
     finally:
-        close_ssh_client(client)
+        if channel is not None:
+            try:
+                channel.close()
+            except Exception:
+                pass
+        if owns_client:
+            close_ssh_client(client)
 
 
 def extract_logs_parallel(
@@ -1184,13 +1589,14 @@ def extract_logs_parallel(
     context_lines: int = 20,
     case_insensitive: bool = True,
     export_dir: str,
-    timeout_sec: int = 30,
+    timeout_sec: int = 60,
     max_workers: int = 4,
     on_result: Callable[[dict], None] | None = None,
+    on_progress: Callable[[dict], None] | None = None,
     selected_keys: set[str] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> list[dict]:
-    """多机 × 多服务路径并行导出。优先 jobs；否则从 servers 展开。"""
+    """多机 × 多服务路径并行导出：不同主机并行、同机复用 SSH 连接、支持取消即时打断阻塞。"""
     if jobs is None:
         jobs = build_export_jobs(
             list(servers or []),
@@ -1200,32 +1606,112 @@ def extract_logs_parallel(
     if not jobs:
         return []
     workers = max(1, min(16, int(max_workers or 4)))
+    timeout = max(5, min(600, int(timeout_sec or DEFAULT_LOG_SETTINGS['timeout_sec'])))
+    connect_timeout = min(timeout, 45)
     results: list[dict] = []
+    results_lock = threading.Lock()
+    reported_keys: set[str] = set()
+    used_local_paths: set[str] = set()
+    local_path_lock = threading.Lock()
+    tracker = _HandleTracker()
+    done_event = threading.Event()
 
-    def _run_one(job: dict) -> dict:
+    watcher_thread = None
+    if cancel_event is not None:
+        def _watch_cancel() -> None:
+            while not done_event.is_set():
+                if cancel_event.wait(0.1):
+                    tracker.close_all()
+                    return
+
+        watcher_thread = threading.Thread(
+            target=_watch_cancel,
+            name='ops-ssh-cancel-watch',
+            daemon=True,
+        )
+        watcher_thread.start()
+
+    def _emit_result_once(item: dict) -> None:
+        jk = str(item.get('job_key') or '')
+        with results_lock:
+            if jk and jk in reported_keys:
+                return
+            if jk:
+                reported_keys.add(jk)
+            results.append(item)
+        if on_result is not None:
+            try:
+                on_result(item)
+            except Exception as exc:
+                log_failure(logger, 'SSH_RESULT_CALLBACK_FAILED', exc)
+
+    def _make_cancelled_item(job: dict, message: str = '已取消导出') -> dict:
+        server = job.get('server') or {}
+        svc_id = str(job.get('service_id') or '')
+        job_key = job.get('job_key') or make_job_key(str(server.get('id') or ''), svc_id)
+        return {
+            'ok': False,
+            'cancelled': True,
+            'server_id': server.get('id'),
+            'server_name': server.get('name'),
+            'service_id': svc_id,
+            'service_name': str(job.get('service_name') or ''),
+            'log_path': str(job.get('log_path') or ''),
+            'host': server.get('host'),
+            'local_path': '',
+            'line_count': 0,
+            'bytes': 0,
+            'exit_status': -1,
+            'message': message,
+            'stderr': '',
+            'job_key': job_key,
+        }
+
+    def _make_error_item(job: dict, message: str) -> dict:
+        server = job.get('server') or {}
+        svc_id = str(job.get('service_id') or '')
+        job_key = job.get('job_key') or make_job_key(str(server.get('id') or ''), svc_id)
+        return {
+            'ok': False,
+            'server_id': server.get('id'),
+            'server_name': server.get('name'),
+            'service_id': svc_id,
+            'service_name': str(job.get('service_name') or ''),
+            'log_path': str(job.get('log_path') or ''),
+            'host': server.get('host'),
+            'local_path': '',
+            'line_count': 0,
+            'bytes': 0,
+            'exit_status': -1,
+            'message': message,
+            'stderr': '',
+            'job_key': job_key,
+        }
+
+    def _run_one(job: dict, *, shared_client=None) -> tuple[dict, bool]:
+        """执行单条日志任务，返回 (结果字典, shared_client 是否损坏需要丢弃)。"""
         server = job.get('server') or {}
         svc_name = str(job.get('service_name') or '')
         svc_id = str(job.get('service_id') or '')
         path = str(job.get('log_path') or '')
         job_key = job.get('job_key') or make_job_key(str(server.get('id') or ''), svc_id)
+        try:
+            job_file_size = max(0, int(job.get('file_size') or 0))
+        except (TypeError, ValueError):
+            job_file_size = 0
         if cancel_event is not None and cancel_event.is_set():
-            return {
-                'ok': False,
-                'cancelled': True,
-                'server_id': server.get('id'),
-                'server_name': server.get('name'),
-                'service_id': svc_id,
-                'service_name': svc_name,
-                'log_path': path,
-                'host': server.get('host'),
-                'local_path': '',
-                'line_count': 0,
-                'bytes': 0,
-                'exit_status': -1,
-                'message': '已取消导出',
-                'stderr': '',
-                'job_key': job_key,
-            }
+            return _make_cancelled_item(job), False
+
+        def _forward_progress(info: dict) -> None:
+            if on_progress is None:
+                return
+            payload = dict(info)
+            payload['job_key'] = job_key
+            try:
+                on_progress(payload)
+            except Exception:
+                pass
+
         try:
             result = extract_log_from_server(
                 server,
@@ -1235,99 +1721,184 @@ def extract_logs_parallel(
                 context_lines=context_lines,
                 case_insensitive=case_insensitive,
                 export_dir=export_dir,
-                timeout_sec=timeout_sec,
+                timeout_sec=timeout,
                 service_name=svc_name,
                 service_id=svc_id,
                 cancel_event=cancel_event,
+                file_size=job_file_size,
+                on_progress=_forward_progress if on_progress is not None else None,
+                on_handle=tracker.register,
+                shared_client=shared_client,
+                reserved_local_paths=used_local_paths,
+                local_path_lock=local_path_lock,
             )
             result['job_key'] = job_key
-            return result
+            return result, False
         except OpsExportCancelled as exc:
-            return {
-                'ok': False,
-                'cancelled': True,
-                'server_id': server.get('id'),
-                'server_name': server.get('name'),
-                'service_id': svc_id,
-                'service_name': svc_name,
-                'log_path': path,
-                'host': server.get('host'),
-                'local_path': '',
-                'line_count': 0,
-                'bytes': 0,
-                'exit_status': -1,
-                'message': str(exc) or '已取消导出',
-                'stderr': '',
-                'job_key': job_key,
-            }
+            return _make_cancelled_item(job, str(exc) or '已取消导出'), True
         except OpsSshError as exc:
             log_failure(logger, 'SSH_LOG_EXTRACT_FAILED', exc, level=logging.WARNING, with_message=True)
             logger.warning(
                 'SSH_LOG_EXTRACT_FAILED server_id=%s service_id=%s',
                 server.get('id'), svc_id,
             )
-            return {
-                'ok': False,
-                'server_id': server.get('id'),
-                'server_name': server.get('name'),
-                'service_id': svc_id,
-                'service_name': svc_name,
-                'log_path': path,
-                'host': server.get('host'),
-                'local_path': '',
-                'line_count': 0,
-                'bytes': 0,
-                'exit_status': -1,
-                'message': str(exc),
-                'stderr': '',
-                'job_key': job_key,
-            }
+            broken = shared_client is not None and (
+                not _client_transport_active(shared_client) or '超时' in str(exc)
+            )
+            return _make_error_item(job, str(exc)), broken
         except Exception as exc:  # pragma: no cover
             log_failure(logger, 'SSH_LOG_EXTRACT_UNEXPECTED', exc)
             logger.error(
                 'SSH_LOG_EXTRACT_UNEXPECTED server_id=%s service_id=%s',
                 server.get('id'), svc_id,
             )
-            return {
-                'ok': False,
-                'server_id': server.get('id'),
-                'server_name': server.get('name'),
-                'service_id': svc_id,
-                'service_name': svc_name,
-                'log_path': path,
-                'host': server.get('host'),
-                'local_path': '',
-                'line_count': 0,
-                'bytes': 0,
-                'exit_status': -1,
-                'message': str(exc) or exc.__class__.__name__,
-                'stderr': '',
-                'job_key': job_key,
-            }
+            return _make_error_item(job, str(exc) or exc.__class__.__name__), True
 
-    if len(jobs) == 1 or workers == 1:
-        for job in jobs:
-            item = _run_one(job)
-            results.append(item)
-            if on_result is not None:
-                try:
-                    on_result(item)
-                except Exception as exc:
-                    log_failure(logger, 'SSH_RESULT_CALLBACK_FAILED', exc)
-    else:
-        with ThreadPoolExecutor(max_workers=min(workers, len(jobs))) as pool:
-            futures = {pool.submit(_run_one, j): j for j in jobs}
-            for fut in as_completed(futures):
-                item = fut.result()
-                results.append(item)
-                if on_result is not None:
+    def _run_host_group(group_jobs: list[dict]) -> None:
+        """同机多服务复用 1 条 SSH 连接顺次执行，避免同机并发建连风暴与磁盘 IO 争抢。"""
+        if not group_jobs:
+            return
+        if len(group_jobs) == 1:
+            item, _ = _run_one(group_jobs[0], shared_client=None)
+            _emit_result_once(item)
+            return
+
+        host_client = None
+        first_server = group_jobs[0].get('server') or {}
+        try:
+            for idx, job in enumerate(group_jobs):
+                if cancel_event is not None and cancel_event.is_set():
+                    for rest in group_jobs[idx:]:
+                        _emit_result_once(_make_cancelled_item(rest))
+                    return
+                if host_client is not None and not _client_transport_active(host_client):
+                    tracker.unregister(host_client)
+                    close_ssh_client(host_client)
+                    host_client = None
+                if host_client is None:
+                    server = job.get('server') or first_server
+                    if on_progress is not None:
+                        try:
+                            on_progress({
+                                'phase': 'connecting',
+                                'job_key': job.get('job_key') or make_job_key(
+                                    str(server.get('id') or ''), str(job.get('service_id') or ''),
+                                ),
+                                'server_id': server.get('id'),
+                                'server_name': server.get('name'),
+                                'service_id': str(job.get('service_id') or ''),
+                                'service_name': str(job.get('service_name') or ''),
+                                'log_path': str(job.get('log_path') or ''),
+                                'remote_size': int(job.get('file_size') or 0),
+                                'bytes': 0,
+                                'line_count': 0,
+                                'elapsed_sec': 0.0,
+                            })
+                        except Exception:
+                            pass
                     try:
-                        on_result(item)
+                        host_client = open_ssh_client(
+                            server,
+                            timeout_sec=connect_timeout,
+                            cancel_event=cancel_event,
+                            on_handle=tracker.register,
+                        )
+                        _ensure_transport_keepalive(host_client, 15)
+                    except OpsConnectionCancelled:
+                        for rest in group_jobs[idx:]:
+                            _emit_result_once(_make_cancelled_item(rest))
+                        return
+                    except OpsSshError as exc:
+                        # 整机连不上（超时/认证失败/不可达）：同机剩余服务直接返回该连接失败，避免重复等 N 轮超时
+                        msg = str(exc)
+                        log_failure(logger, 'SSH_LOG_EXTRACT_FAILED', exc, level=logging.WARNING, with_message=True)
+                        for rest in group_jobs[idx:]:
+                            _emit_result_once(_make_error_item(rest, msg))
+                        return
                     except Exception as exc:
-                        log_failure(logger, 'SSH_RESULT_CALLBACK_FAILED', exc)
+                        msg = str(exc) or exc.__class__.__name__
+                        for rest in group_jobs[idx:]:
+                            _emit_result_once(_make_error_item(rest, msg))
+                        return
+                item, broken = _run_one(job, shared_client=host_client)
+                _emit_result_once(item)
+                if broken and host_client is not None:
+                    tracker.unregister(host_client)
+                    close_ssh_client(host_client)
+                    host_client = None
+        finally:
+            if host_client is not None:
+                tracker.unregister(host_client)
+                close_ssh_client(host_client)
+
+    # 按服务器身份分组：跨主机并发、同主机复用连接
+    host_groups: list[list[dict]] = []
+    group_index: dict[tuple, int] = {}
+    for job in jobs:
+        srv = job.get('server') or {}
+        gk = (
+            str(srv.get('id') or ''),
+            str(srv.get('host') or ''),
+            int(srv.get('port') or 22),
+            str(srv.get('username') or ''),
+        )
+        if gk not in group_index:
+            group_index[gk] = len(host_groups)
+            host_groups.append([])
+        host_groups[group_index[gk]].append(job)
+
+    try:
+        if len(host_groups) == 1 or workers == 1:
+            for grp in host_groups:
+                _run_host_group(grp)
+        else:
+            pool = ThreadPoolExecutor(max_workers=min(workers, len(host_groups)))
+            futures = {pool.submit(_run_host_group, grp): grp for grp in host_groups}
+            pending = set(futures.keys())
+            cancel_grace_deadline: float | None = None
+            try:
+                while pending:
+                    done_now = {f for f in pending if f.done()}
+                    if not done_now:
+                        if cancel_event is not None and cancel_event.is_set():
+                            tracker.close_all()
+                            if cancel_grace_deadline is None:
+                                cancel_grace_deadline = time.monotonic() + 2.5
+                            elif time.monotonic() >= cancel_grace_deadline:
+                                # 极端防御（如系统 DNS 解析阻塞）：放行主流程，不再让界面死锁在「正在取消…」
+                                break
+                        time.sleep(0.05)
+                        continue
+                    for fut in done_now:
+                        pending.discard(fut)
+                        try:
+                            fut.result()
+                        except Exception as exc:
+                            log_failure(logger, 'SSH_LOG_EXTRACT_UNEXPECTED', exc)
+                            for job in futures[fut]:
+                                _emit_result_once(
+                                    _make_cancelled_item(job)
+                                    if (cancel_event is not None and cancel_event.is_set())
+                                    else _make_error_item(job, str(exc) or exc.__class__.__name__)
+                                )
+            finally:
+                for fut in pending:
+                    fut.cancel()
+                    for job in futures[fut]:
+                        _emit_result_once(_make_cancelled_item(job))
+                pool.shutdown(wait=False, cancel_futures=True)
+    finally:
+        done_event.set()
+        if cancel_event is not None and cancel_event.is_set():
+            tracker.close_all()
+        if watcher_thread is not None and watcher_thread.is_alive():
+            watcher_thread.join(timeout=0.2)
+
     order = {str(j.get('job_key') or i): i for i, j in enumerate(jobs)}
-    results.sort(key=lambda r: order.get(str(r.get('job_key')), 9999))
-    return results
+    with results_lock:
+        ordered = list(results)
+    ordered.sort(key=lambda r: order.get(str(r.get('job_key')), 9999))
+    return ordered
 
 def _clean_password(password: str) -> str:
     """清理粘贴带来的换行；保留密码内部空格。"""
@@ -1422,15 +1993,18 @@ def _open_cancelable_socket(
     if not infos:
         raise OSError('getaddrinfo returned empty')
     last_exc: BaseException | None = None
-    for family, socktype, proto, _canon, sockaddr in infos:
+    total_addrs = len(infos)
+    for idx, (family, socktype, proto, _canon, sockaddr) in enumerate(infos):
         if cancel_event is not None and cancel_event.is_set():
             raise OpsConnectionCancelled('已取消连接测试')
         rem = deadline - time.monotonic()
         if rem <= 0.05:
             raise socket.timeout('timed out')
+        left_addrs = max(1, total_addrs - idx)
+        attempt_timeout = rem if left_addrs == 1 else min(rem, max(4.0, rem / left_addrs))
         sock = socket.socket(family, socktype, proto)
         try:
-            sock.settimeout(rem)
+            sock.settimeout(attempt_timeout)
             _register_handle(on_handle, sock)
             if cancel_event is not None and cancel_event.is_set():
                 sock.close()
@@ -1828,13 +2402,13 @@ def _format_size(n: int) -> str:
     return f'{int(n)} B'
 
 
-def list_remote_dir(client, path: str = '.') -> list[dict]:
+def list_remote_dir(client, path: str = '.', *, timeout_sec: float = 20.0) -> list[dict]:
     """SFTP 列出目录。返回 [{name,path,is_dir,size,size_text,mtime,mtime_text}]。"""
     if client is None:
         raise OpsSshError('未连接服务器')
     remote = str(path or '.').strip() or '.'
     try:
-        sftp = client.open_sftp()
+        sftp = _open_sftp_with_timeout(client, timeout_sec=timeout_sec)
     except Exception as exc:
         raise OpsSshError(f'无法打开 SFTP：{exc}') from exc
     try:
@@ -1905,7 +2479,13 @@ def _looks_like_log_file(name: str) -> bool:
     return False
 
 
-def list_remote_log_files(client, path: str) -> list[dict]:
+def list_remote_log_files(
+    client,
+    path: str,
+    *,
+    timeout_sec: float = 20.0,
+    on_handle: Callable[[object], None] | None = None,
+) -> list[dict]:
     """列出日志文件候选。
 
     - path 指向文件：返回该文件一条
@@ -1918,7 +2498,7 @@ def list_remote_log_files(client, path: str) -> list[dict]:
     if not remote:
         raise OpsSshError('日志路径为空')
     try:
-        sftp = client.open_sftp()
+        sftp = _open_sftp_with_timeout(client, timeout_sec=timeout_sec, on_handle=on_handle)
     except Exception as exc:
         raise OpsSshError(f'无法打开 SFTP：{exc}') from exc
     try:
@@ -1993,11 +2573,11 @@ def list_remote_log_files(client, path: str) -> list[dict]:
             pass
 
 
-def remote_home_dir(client) -> str:
+def remote_home_dir(client, *, timeout_sec: float = 15.0) -> str:
     if client is None:
         raise OpsSshError('未连接服务器')
     try:
-        sftp = client.open_sftp()
+        sftp = _open_sftp_with_timeout(client, timeout_sec=timeout_sec)
         try:
             return sftp.normalize('.')
         finally:
@@ -2027,10 +2607,21 @@ def safe_download_filename(name: str) -> str:
     return base[:180]
 
 
-def download_remote_file(client, remote_path: str, local_path: str) -> dict:
-    """SFTP 下载单个文件到本地路径。返回路径和字节数，不返回文件内容。"""
+def download_remote_file(
+    client,
+    remote_path: str,
+    local_path: str,
+    *,
+    on_progress: Callable[[int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    timeout_sec: float = 30.0,
+    on_handle: Callable[[object], None] | None = None,
+) -> dict:
+    """SFTP 流式分块下载单个文件到本地路径，支持实时进度、可取消与通道超时保护。"""
     if client is None:
         raise OpsSshError('未连接服务器')
+    if cancel_event is not None and cancel_event.is_set():
+        raise OpsDownloadCancelled('已取消下载')
     remote = str(remote_path or '').strip()
     local = str(local_path or '').strip()
     if not remote or remote in ('.', '..') or remote.endswith('/'):
@@ -2039,10 +2630,16 @@ def download_remote_file(client, remote_path: str, local_path: str) -> dict:
         raise OpsSshError('路径含非法字符')
     if not local or local.endswith(('\\', '/')) or os.path.isdir(local):
         raise OpsSshError('请指定本机保存的文件名')
+    _ensure_transport_keepalive(client, 15)
+    io_timeout = max(10.0, min(120.0, float(timeout_sec or 30.0)))
     try:
-        sftp = client.open_sftp()
+        sftp = _open_sftp_with_timeout(client, timeout_sec=io_timeout, on_handle=on_handle)
     except Exception as exc:
+        if cancel_event is not None and cancel_event.is_set():
+            raise OpsDownloadCancelled('已取消下载') from exc
         raise OpsSshError(f'无法打开 SFTP：{exc}') from exc
+    tmp_path = ''
+    remote_file = None
     try:
         try:
             remote = sftp.normalize(remote)
@@ -2053,27 +2650,98 @@ def download_remote_file(client, remote_path: str, local_path: str) -> dict:
         except FileNotFoundError as exc:
             raise OpsSshError(f'文件不存在：{remote}') from exc
         except Exception as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise OpsDownloadCancelled('已取消下载') from exc
             raise OpsSshError(f'无法访问文件：{exc}') from exc
         mode = int(getattr(st, 'st_mode', 0) or 0)
         if stat_mod.S_ISDIR(mode):
             raise OpsSshError('这是文件夹，请进入后选择文件再下载')
+        if cancel_event is not None and cancel_event.is_set():
+            raise OpsDownloadCancelled('已取消下载')
         parent = os.path.dirname(os.path.abspath(local))
         if parent and not os.path.isdir(parent):
             os.makedirs(parent, exist_ok=True)
+        expected_total = max(0, int(getattr(st, 'st_size', 0) or 0))
+        tmp_path = f'{local}.ptdl-{uuid.uuid4().hex[:8]}.part'
+        transferred = 0
+        last_cb_at = 0.0
+        chunk_size = 256 * 1024  # 256KB 分块兼顾吞吐与取消响应
+
+        def _report(force: bool = False) -> None:
+            nonlocal last_cb_at
+            if on_progress is None:
+                return
+            now_t = time.monotonic()
+            if not force and (now_t - last_cb_at) < 0.15:
+                return
+            last_cb_at = now_t
+            try:
+                on_progress(int(transferred), int(expected_total))
+            except Exception:
+                pass
+
+        _report(force=True)
         try:
-            sftp.get(remote, local)
+            remote_file = sftp.file(remote, 'rb')
+            _register_handle(on_handle, remote_file)
+            if expected_total > 0 and hasattr(remote_file, 'prefetch'):
+                try:
+                    remote_file.prefetch(expected_total)
+                except Exception:
+                    pass
+            with open(tmp_path, 'wb') as out_stream:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise OpsDownloadCancelled('已取消下载')
+                    chunk = remote_file.read(chunk_size)
+                    if not chunk:
+                        break
+                    out_stream.write(chunk)
+                    transferred += len(chunk)
+                    _report(force=False)
+            if cancel_event is not None and cancel_event.is_set():
+                raise OpsDownloadCancelled('已取消下载')
+            _report(force=True)
+            last_replace_err: OSError | None = None
+            for attempt in range(5):
+                try:
+                    os.replace(tmp_path, local)
+                    last_replace_err = None
+                    break
+                except PermissionError as exc:
+                    last_replace_err = exc
+                    time.sleep(0.05 * (attempt + 1))
+            if last_replace_err is not None:
+                raise last_replace_err
+            tmp_path = ''
+        except OpsDownloadCancelled:
+            raise
+        except socket.timeout as exc:
+            raise OpsSshError(f'下载超时（{int(io_timeout)}s 未收到数据，请检查网络后重试）') from exc
         except Exception as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise OpsDownloadCancelled('已取消下载') from exc
             raise OpsSshError(f'下载失败：{exc}') from exc
         try:
             size = os.path.getsize(local)
         except OSError:
-            size = int(getattr(st, 'st_size', 0) or 0)
+            size = transferred or expected_total
         return {'remote': remote, 'local': local, 'size': size}
     finally:
+        if remote_file is not None:
+            try:
+                remote_file.close()
+            except Exception:
+                pass
         try:
             sftp.close()
         except Exception:
             pass
+        if tmp_path and os.path.isfile(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def parent_remote_path(path: str) -> str:

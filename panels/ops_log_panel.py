@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import subprocess
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -19,8 +20,8 @@ from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QPlainTextEdit,
-    QPushButton, QSplitter, QTabWidget, QTableWidget, QTableWidgetItem, QToolButton,
-    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QProgressBar, QPushButton, QSplitter, QTabWidget, QTableWidget, QTableWidgetItem,
+    QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 _PREVIEW_MAX_BYTES = 256 * 1024
@@ -32,7 +33,8 @@ _DOWNLOAD_LARGE_WARN_BYTES = 100 * 1024 * 1024
 from ui.file_dialog import get_existing_directory, get_open_file_name, get_save_file_name
 
 from tools.ops_ssh import (
-    AUTH_KEY, DEFAULT_CATEGORY_NAME, UNCATEGORIZED_ID, OpsConnectionCancelled, OpsSshError,
+    AUTH_KEY, DEFAULT_CATEGORY_NAME, UNCATEGORIZED_ID, OpsConnectionCancelled,
+    OpsDownloadCancelled, OpsSshError,
     build_export_jobs, build_remote_grep_command, category_name_map, clone_server_config,
     close_ssh_client, decrypt_secret, delete_category, delete_log_preset, ensure_category,
     exec_remote, extract_logs_parallel, download_remote_file, format_connection_ok,
@@ -264,6 +266,10 @@ class _ExportBridge(QObject):
     result_ready = pyqtSignal(int, dict)
     finished = pyqtSignal(int, list)
     failed = pyqtSignal(int, str)
+    progress_updated = pyqtSignal(int, dict)
+    download_progress = pyqtSignal(int, object, object)
+    download_finished = pyqtSignal(int, dict)
+    download_failed = pyqtSignal(int, str, bool)
 
 
 class _Worker(QThread):
@@ -955,7 +961,12 @@ class LogSettingsDialog(QDialog):
         self.context_spin = CompactStepper(0, 200, int(s.get('context_lines') or 20))
         self.tail_spin = CompactStepper(20, 5000, int(s.get('tail_lines') or 100), edit_width=64)
         self.workers_spin = CompactStepper(1, 16, int(s.get('max_workers') or 4))
-        self.timeout_spin = CompactStepper(5, 300, int(s.get('timeout_sec') or 30))
+        self.timeout_spin = CompactStepper(5, 600, int(s.get('timeout_sec') or 60))
+        self.timeout_spin.setToolTip(
+            '单次截取基础读取超时（秒）；超过 100MB 的大日志会自动按文件大小放宽等待时长'
+            if zh else
+            'Base read timeout (s); files over 100MB automatically extend scan timeout'
+        )
         self.case_check = QCheckBox('忽略大小写' if zh else 'Ignore case')
         self.case_check.setChecked(bool(s.get('case_insensitive', True)))
         self.remote_check = QCheckBox('默认展开远端目录' if zh else 'Show remote browser by default')
@@ -1864,6 +1875,54 @@ class OpsLogPanel(QWidget):
         self._export_gen = 0
         self._export_cancel_event: threading.Event | None = None
         self._export_cancel_requested = False
+        self._log_file_sizes: dict[tuple[str, str], int] = {}
+        self._ops_loading = None
+        self._export_loading_token: int | None = None
+        self._export_started_at: float = 0.0
+        self._export_total_jobs: int = 0
+        self._export_total_hosts: int = 0
+        self._export_workers_used: int = 1
+        self._export_done_jobs: int = 0
+        self._export_ok_jobs: int = 0
+        self._export_fail_jobs: int = 0
+        self._export_hits_total: int = 0
+        self._export_done_keys: set[str] = set()
+        self._export_single_target_name: str = ''
+        self._export_single_remote_size: int = 0
+        self._export_latest_progress: dict | None = None
+        self._export_source_mode: str = 'export'  # session | export
+        self._pending_preview_row: int | None = None
+        self._export_tick_timer = QTimer(self)
+        self._export_tick_timer.setInterval(1000)
+        self._export_tick_timer.timeout.connect(self._on_export_elapsed_tick)
+        self._term_grep_term = None
+        self._term_grep_gen = 0
+        self._term_grep_started_at: float = 0.0
+        self._term_grep_size: int = 0
+        self._term_grep_start_row: int = 0
+        self._term_grep_prompt: str = ''
+        self._term_grep_saw_output = False
+        self._term_grep_rx_count: int = 0
+        self._term_grep_tick_timer = QTimer(self)
+        self._term_grep_tick_timer.setInterval(1000)
+        self._term_grep_tick_timer.timeout.connect(self._on_term_grep_tick)
+        self._term_grep_idle_timer = QTimer(self)
+        self._term_grep_idle_timer.setSingleShot(True)
+        self._term_grep_idle_timer.timeout.connect(self._on_term_grep_idle_check)
+        self._session_capture_mode: str = ''  # '' | 'export' | 'term_grep'
+        self._download_gen = 0
+        self._downloading = False
+        self._download_cancel_event: threading.Event | None = None
+        self._download_handles_lock = threading.Lock()
+        self._download_handles: list[object] = []
+        self._download_owner_client = None
+        self._download_started_at: float = 0.0
+        self._download_last_sample: tuple[float, int] = (0.0, 0)
+        self._download_speed_bps: float = 0.0
+        self._download_loading_token: int | None = None
+        self._download_target_name: str = ''
+        self._download_saved_path: str = ''
+        self._download_remote_path: str = ''
         self._pick_log_worker: _Worker | None = None
         # 会话状态全部挂在终端标签上，禁止全局共用连接
         self._active_term_index: int | None = None
@@ -1881,6 +1940,10 @@ class OpsLogPanel(QWidget):
         self._bridge.result_ready.connect(self._on_result_row, Qt.ConnectionType.QueuedConnection)
         self._bridge.finished.connect(self._on_export_finished, Qt.ConnectionType.QueuedConnection)
         self._bridge.failed.connect(self._on_export_failed, Qt.ConnectionType.QueuedConnection)
+        self._bridge.progress_updated.connect(self._on_export_progress, Qt.ConnectionType.QueuedConnection)
+        self._bridge.download_progress.connect(self._on_download_progress, Qt.ConnectionType.QueuedConnection)
+        self._bridge.download_finished.connect(self._on_download_finished, Qt.ConnectionType.QueuedConnection)
+        self._bridge.download_failed.connect(self._on_download_failed, Qt.ConnectionType.QueuedConnection)
         self._setup_ui()
         self.set_language(language)
         self._reload_servers()
@@ -2307,6 +2370,8 @@ class OpsLogPanel(QWidget):
         prev = self._active_term_index
         if prev is not None and prev != index:
             self._save_session_at(prev)
+            if self._session_capture_mode == 'term_grep':
+                self._stop_term_grep_wait(clear_ui=True)
         self._active_term_index = index
         self._restore_session_at(index)
         # The buttons must describe the newly selected terminal immediately;
@@ -2323,17 +2388,21 @@ class OpsLogPanel(QWidget):
         if not sess:
             return
         w = sess.get('widget')
+        if w is not None and getattr(self, '_term_grep_term', None) is w:
+            self._stop_term_grep_wait(clear_ui=True)
         if w is not None and getattr(self, '_query_wait_term', None) is w:
             # A pending read-only query is waiting on this terminal. End the
             # wait now instead of leaving the button busy for the full timeout.
             self._finish_query_wait('会话已断开，查询已取消' if self.language == 'zh'
                                     else 'Session closed; query cancelled')
+        client = sess.get('client')
+        if client is not None and getattr(self, '_downloading', False) and self._download_owner_client is client:
+            self._cancel_remote_download(silent=True)
         if w is not None:
             try:
                 w.detach()
             except Exception:
                 pass
-        client = sess.get('client')
         if client is not None:
             try:
                 close_ssh_client(client)
@@ -2640,11 +2709,18 @@ class OpsLogPanel(QWidget):
         self.log_file_combo.clear()
         prefer = str(prefer_path or '').strip()
         pick = 0
+        cur_sid = str((self._current_server() or {}).get('id') or '')
         for i, f in enumerate(files or []):
             name = str(f.get('name') or '')
             path = str(f.get('path') or '')
             mtime = str(f.get('mtime_text') or '')
             size = str(f.get('size_text') or '')
+            try:
+                size_bytes = max(0, int(f.get('size') or 0))
+            except (TypeError, ValueError):
+                size_bytes = 0
+            if path and size_bytes > 0:
+                self._remember_log_file_size(cur_sid, path, size_bytes)
             bits = [name]
             if mtime:
                 bits.append(mtime)
@@ -2699,6 +2775,8 @@ class OpsLogPanel(QWidget):
 
         def ok(files):
             self._set_log_file_combo_items(files or [], prefer_path=prefer)
+            if not self._running:
+                self._update_session_status_label()
             n = len(files or [])
             if n:
                 self._console_append(
@@ -2713,9 +2791,16 @@ class OpsLogPanel(QWidget):
             self._set_log_file_combo_items([{
                 'name': name or base, 'path': base, 'mtime_text': '', 'size_text': '',
             }], prefer_path=base)
+            if not self._running:
+                self._update_session_status_label()
             self._console_append(f'[日志文件] {msg}')
 
-        self._run_bg(job, ok, '', on_fail=fail)
+        self._run_bg(
+            job,
+            ok,
+            '正在读取日志文件列表…' if self.language == 'zh' else 'Loading log files…',
+            on_fail=fail,
+        )
 
     def _refresh_service_combo(self, server: dict | None):
         if not hasattr(self, 'service_combo'):
@@ -3006,6 +3091,33 @@ class OpsLogPanel(QWidget):
         self.run_grep_btn.setProperty('primaryCompact', True)
         qbtn.addStretch(1)
         sess_l.addLayout(qbtn)
+        # 单机截取 / 导出等待进度条（默认隐藏，执行「截取」或「导出」时展开）
+        self.session_capture_box = QFrame()
+        apply_surface(self.session_capture_box, 'muted')
+        sc_l = QVBoxLayout(self.session_capture_box)
+        sc_l.setContentsMargins(8, 6, 8, 6)
+        sc_l.setSpacing(4)
+        sc_top = QHBoxLayout()
+        sc_top.setContentsMargins(0, 0, 0, 0)
+        sc_top.setSpacing(6)
+        self.session_capture_label = QLabel()
+        self.session_capture_label.setObjectName('small-label')
+        self.session_capture_label.setMinimumWidth(0)
+        self.session_capture_label.setWordWrap(True)
+        sc_top.addWidget(self.session_capture_label, 1)
+        self.session_capture_action_btn = QPushButton('取消' if self.language == 'zh' else 'Cancel')
+        apply_button(self.session_capture_action_btn, 'ghost', compact=True)
+        self.session_capture_action_btn.setFixedHeight(22)
+        self.session_capture_action_btn.clicked.connect(self._on_session_capture_action)
+        sc_top.addWidget(self.session_capture_action_btn, 0)
+        sc_l.addLayout(sc_top)
+        self.session_capture_bar = QProgressBar()
+        self.session_capture_bar.setFixedHeight(7)
+        self.session_capture_bar.setTextVisible(False)
+        self.session_capture_bar.setRange(0, 0)
+        sc_l.addWidget(self.session_capture_bar)
+        self.session_capture_box.hide()
+        sess_l.addWidget(self.session_capture_box)
         self.stream_note = QLabel()
         self.stream_note.setObjectName('field-hint')
         self.stream_note.setWordWrap(True)
@@ -3119,6 +3231,48 @@ class OpsLogPanel(QWidget):
         self.remote_tree.setColumnWidth(2, 72)
         self.remote_tree.setColumnWidth(3, 120)
         rb.addWidget(self.remote_tree, 1)
+        # 远端文件下载实时进度条（百分比、已下载/总大小、速率、剩余时间与一键取消）
+        self.download_progress_box = QFrame()
+        apply_surface(self.download_progress_box, 'muted')
+        dl_l = QVBoxLayout(self.download_progress_box)
+        dl_l.setContentsMargins(8, 6, 8, 6)
+        dl_l.setSpacing(4)
+        dl_top = QHBoxLayout()
+        dl_top.setContentsMargins(0, 0, 0, 0)
+        dl_top.setSpacing(6)
+        self.download_title_label = QLabel()
+        self.download_title_label.setObjectName('small-label')
+        self.download_title_label.setWordWrap(False)
+        self.download_title_label.setMinimumWidth(0)
+        self.download_title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        dl_top.addWidget(self.download_title_label, 1)
+        self.download_pct_label = QLabel()
+        self.download_pct_label.setObjectName('small-label')
+        dl_top.addWidget(self.download_pct_label, 0)
+        self.download_action_btn = QPushButton('取消' if self.language == 'zh' else 'Cancel')
+        apply_button(self.download_action_btn, 'ghost', compact=True)
+        self.download_action_btn.setFixedHeight(22)
+        self.download_action_btn.clicked.connect(self._on_download_action_clicked)
+        dl_top.addWidget(self.download_action_btn, 0)
+        self.download_close_btn = QPushButton('×')
+        apply_button(self.download_close_btn, 'ghost', compact=True)
+        self.download_close_btn.setFixedSize(22, 22)
+        self.download_close_btn.setToolTip('收起进度条' if self.language == 'zh' else 'Dismiss')
+        self.download_close_btn.clicked.connect(self.download_progress_box.hide)
+        self.download_close_btn.hide()
+        dl_top.addWidget(self.download_close_btn, 0)
+        dl_l.addLayout(dl_top)
+        self.download_progress_bar = QProgressBar()
+        self.download_progress_bar.setFixedHeight(8)
+        self.download_progress_bar.setTextVisible(False)
+        self.download_progress_bar.setRange(0, 100)
+        dl_l.addWidget(self.download_progress_bar)
+        self.download_meta_label = QLabel()
+        self.download_meta_label.setObjectName('field-hint')
+        self.download_meta_label.setWordWrap(True)
+        dl_l.addWidget(self.download_meta_label)
+        self.download_progress_box.hide()
+        rb.addWidget(self.download_progress_box)
         self.remote_hint = QLabel()
         self.remote_hint.setObjectName('field-hint')
         self.remote_hint.setWordWrap(True)
@@ -3224,7 +3378,7 @@ class OpsLogPanel(QWidget):
         self.export_context.setToolTip('命中行上下各保留多少行')
         self.workers_spin = CompactStepper(1, 16, 4)
         self.workers_spin.hide()
-        self.timeout_spin = CompactStepper(5, 300, 30)
+        self.timeout_spin = CompactStepper(5, 600, 60)
         self.timeout_spin.hide()
         self.export_case = QCheckBox()
         self.export_case.hide()
@@ -3462,6 +3616,36 @@ class OpsLogPanel(QWidget):
         self.open_dir_btn.clicked.connect(self._open_export_dir)
         rtop.addWidget(self.open_dir_btn)
         er_l.addLayout(rtop)
+        # 多机并行截取进度条（等待态滚动 + 完成后按已完成目标数推进百分比 + 一键取消）
+        self.batch_progress_box = QFrame()
+        apply_surface(self.batch_progress_box, 'muted')
+        bp_l = QVBoxLayout(self.batch_progress_box)
+        bp_l.setContentsMargins(10, 6, 10, 6)
+        bp_l.setSpacing(4)
+        bp_top = QHBoxLayout()
+        bp_top.setContentsMargins(0, 0, 0, 0)
+        bp_top.setSpacing(8)
+        self.batch_progress_label = QLabel()
+        self.batch_progress_label.setObjectName('small-label')
+        self.batch_progress_label.setMinimumWidth(0)
+        self.batch_progress_label.setWordWrap(True)
+        bp_top.addWidget(self.batch_progress_label, 1)
+        self.batch_pct_label = QLabel()
+        self.batch_pct_label.setObjectName('small-label')
+        bp_top.addWidget(self.batch_pct_label, 0)
+        self.batch_cancel_btn = QPushButton('取消截取' if self.language == 'zh' else 'Cancel')
+        apply_button(self.batch_cancel_btn, 'ghost', compact=True)
+        self.batch_cancel_btn.setFixedHeight(22)
+        self.batch_cancel_btn.clicked.connect(self._cancel_export)
+        bp_top.addWidget(self.batch_cancel_btn, 0)
+        bp_l.addLayout(bp_top)
+        self.batch_progress_bar = QProgressBar()
+        self.batch_progress_bar.setFixedHeight(8)
+        self.batch_progress_bar.setTextVisible(False)
+        self.batch_progress_bar.setRange(0, 100)
+        bp_l.addWidget(self.batch_progress_bar)
+        self.batch_progress_box.hide()
+        er_l.addWidget(self.batch_progress_box)
         self.result_table = QTableWidget(0, 6)
         apply_table(self.result_table)
         self.result_table.setMinimumHeight(120)
@@ -4264,7 +4448,7 @@ class OpsLogPanel(QWidget):
         if hasattr(self, 'workers_spin'):
             self.workers_spin.setValue(int(s.get('max_workers') or 4))
         if hasattr(self, 'timeout_spin'):
-            self.timeout_spin.setValue(int(s.get('timeout_sec') or 30))
+            self.timeout_spin.setValue(int(s.get('timeout_sec') or 60))
         if hasattr(self, 'case_check'):
             self.case_check.setChecked(bool(s.get('case_insensitive', True)))
         if hasattr(self, 'export_case'):
@@ -4843,9 +5027,13 @@ class OpsLogPanel(QWidget):
         timeout = 30
         if hasattr(self, 'timeout_spin'):
             try:
-                timeout = int(self.timeout_spin.value())
+                timeout = min(45, max(5, int(self.timeout_spin.value())))
             except Exception:
                 timeout = 30
+        srv_label = str(server.get('name') or server.get('host') or '')
+        connect_loading_token = self._start_bg_loading(
+            f'正在连接服务器：{srv_label}…' if zh else f'Connecting: {srv_label}…',
+        )
 
         def job():
             client = open_ssh_client(server, timeout_sec=timeout)
@@ -4882,6 +5070,7 @@ class OpsLogPanel(QWidget):
                 # The terminal was closed or re-created while connecting: this
                 # connection belongs to nobody, so release it instead of
                 # attaching it to whatever tab happens to sit at that index.
+                self._finish_bg_loading(connect_loading_token, ok=True)
                 try:
                     close_ssh_client(payload.get('client'))
                 except Exception:
@@ -4896,6 +5085,7 @@ class OpsLogPanel(QWidget):
             try:
                 tab_index = self._term_sessions.index(sess)
             except ValueError:
+                self._finish_bg_loading(connect_loading_token, ok=True)
                 try:
                     close_ssh_client(payload.get('client'))
                 except Exception:
@@ -4912,6 +5102,11 @@ class OpsLogPanel(QWidget):
                 if not term.shell_alive:
                     raise OpsSshError('交互终端通道未就绪')
             except Exception as exc:
+                self._finish_bg_loading(
+                    connect_loading_token,
+                    ok=False,
+                    label='终端通道未就绪' if zh else 'Terminal not ready',
+                )
                 try:
                     if term is not None:
                         term.detach()
@@ -4934,6 +5129,12 @@ class OpsLogPanel(QWidget):
                 self._session_hint(f'会话 {tab_index + 1} 连接失败：终端通道未就绪'
                                    if zh else f'Session {tab_index + 1} failed: terminal not ready')
                 return
+
+            self._finish_bg_loading(
+                connect_loading_token,
+                ok=True,
+                label='已连接服务器' if zh else 'Connected',
+            )
 
             if sess.get('client') is not None and sess.get('client') is not payload['client']:
                 try:
@@ -4977,6 +5178,11 @@ class OpsLogPanel(QWidget):
             )
 
         def fail(msg):
+            self._finish_bg_loading(
+                connect_loading_token,
+                ok=False,
+                label='SSH 连接失败' if zh else 'SSH connect failed',
+            )
             sess = self._resolve_target_session(connect_id, connect_gen)
             # A stale failure must never touch a rebuilt terminal's state.
             if sess is not None:
@@ -5097,7 +5303,16 @@ class OpsLogPanel(QWidget):
         except Exception:
             pass
 
-    def _run_bg(self, fn, on_ok, busy_text: str = '', on_fail=None):
+    def _run_bg(
+        self,
+        fn,
+        on_ok,
+        busy_text: str = '',
+        on_fail=None,
+        *,
+        immediate_loading: bool = False,
+        on_loading_token=None,
+    ):
         if self._worker and self._worker.isRunning():
             # 刷新日志列表失败时不弹窗打扰
             if on_fail is None:
@@ -5105,16 +5320,32 @@ class OpsLogPanel(QWidget):
             return
         if busy_text:
             self.session_status.setText(busy_text)
+        loading_token = self._start_bg_loading(busy_text, immediate=immediate_loading) if busy_text else None
+        if on_loading_token is not None:
+            try:
+                on_loading_token(loading_token)
+            except Exception:
+                pass
         worker = _Worker(fn, self)
         self._worker_purpose = 'file'
         self._worker = worker
-        worker.ok.connect(on_ok)
+
+        def _wrapped_ok(payload):
+            self._finish_bg_loading(loading_token, ok=True)
+            on_ok(payload)
 
         def _default_fail(msg):
+            if not self._running:
+                self._update_session_status_label()
             self._console_append(f'[ERROR] {msg}')
             show_warning(self, 'PengTools', msg)
 
-        worker.fail.connect(on_fail if on_fail is not None else _default_fail)
+        def _wrapped_fail(msg):
+            self._finish_bg_loading(loading_token, ok=False, label=str(msg or '')[:36])
+            (on_fail if on_fail is not None else _default_fail)(msg)
+
+        worker.ok.connect(_wrapped_ok)
+        worker.fail.connect(_wrapped_fail)
         worker.finished.connect(self._on_worker_finished)
         worker.start()
         # Must run after start(): QThread.isRunning() is still False before it,
@@ -5186,6 +5417,7 @@ class OpsLogPanel(QWidget):
             # 先选中该文件，再后台刷新完整列表（保持 prefer）
             self._set_log_file_combo_items([{
                 'name': name, 'path': path,
+                'size': int(entry.get('size') or 0),
                 'mtime_text': str(entry.get('mtime_text') or ''),
                 'size_text': str(entry.get('size_text') or ''),
             }], prefer_path=path)
@@ -5252,10 +5484,18 @@ class OpsLogPanel(QWidget):
             self._use_selected_as_log_path()
 
     def _download_selected_remote(self):
-        """把远端列表里选中的文件 SFTP 下载到用户指定的本地路径。目录不整树打包。"""
+        """把远端列表里选中的文件 SFTP 分块下载到本机，独立后台线程运行，展示实时进度条并支持取消。"""
         zh = self.language == 'zh'
         if not self._client:
             show_warning(self, 'PengTools', '请先连接服务器' if zh else 'Connect first')
+            return
+        if getattr(self, '_downloading', False):
+            show_warning(
+                self, 'PengTools',
+                '当前已有文件正在下载，请等待完成或先点击下方进度条的「取消」。'
+                if zh else
+                'A download is already in progress. Wait or click Cancel on the progress bar.',
+            )
             return
         entry = self._selected_remote_entry()
         if entry is None:
@@ -5281,10 +5521,10 @@ class OpsLogPanel(QWidget):
                 self,
                 '下载较大文件' if zh else 'Download large file',
                 (
-                    f'远端文件约 {size_mb:.1f} MB，整文件下载耗时较长，下载期间当前标签目录操作需等待。\n'
+                    f'远端文件约 {size_mb:.1f} MB，整文件下载耗时较长，下载过程可查看进度条并随时取消。\n'
                     '如果只需要查关键字，建议直接用「导出」流式截取。\n\n确认继续整文件下载？'
                     if zh else
-                    f'The remote file is ~{size_mb:.1f} MB. Full SFTP download may take a while.\nContinue?'
+                    f'The remote file is ~{size_mb:.1f} MB. You can track progress and cancel anytime.\nContinue?'
                 ),
                 confirm_text='继续下载' if zh else 'Download',
                 danger=False,
@@ -5306,23 +5546,83 @@ class OpsLogPanel(QWidget):
             return
         remember_dialog_path('ops_log_export_dir', local, is_directory=False)
         client = self._client
-
-        def job():
-            return download_remote_file(client, remote, local)
-
-        def ok(payload):
-            saved = str((payload or {}).get('local') or local)
-            size = int((payload or {}).get('size') or 0)
-            self._console_append(f'[下载] {remote} -> {saved} ({size} bytes)')
-            if hasattr(self, 'remote_hint'):
-                self.remote_hint.setText(
-                    f'已下载到：{saved}' if zh else f'Saved: {saved}'
+        cap = self._capture_settings()
+        io_timeout = max(30, min(120, int(cap.get('timeout_sec') or 60)))
+        self._download_gen += 1
+        dl_gen = self._download_gen
+        cancel_event = threading.Event()
+        self._downloading = True
+        self._download_cancel_event = cancel_event
+        with self._download_handles_lock:
+            self._download_handles.clear()
+        self._download_owner_client = client
+        self._download_started_at = time.monotonic()
+        self._download_last_sample = (self._download_started_at, 0)
+        self._download_speed_bps = 0.0
+        self._download_target_name = name
+        self._download_saved_path = local
+        self._download_remote_path = remote
+        self._download_loading_token = None
+        if hasattr(self, 'download_progress_box'):
+            self.download_title_label.setText(f'正在下载 · {name}' if zh else f'Downloading · {name}')
+            self.download_title_label.setToolTip(f'{remote} -> {local}')
+            if remote_size > 0:
+                self.download_progress_bar.setRange(0, 100)
+                self.download_progress_bar.setValue(0)
+                self.download_pct_label.setText('0%')
+                self.download_meta_label.setText(
+                    f'0 B / {self._format_progress_bytes(remote_size)} · 正在建立 SFTP 传输…'
+                    if zh else
+                    f'0 B / {self._format_progress_bytes(remote_size)} · Starting SFTP…'
                 )
-            self.session_status.setText(
-                f'已下载 {name}' if zh else f'Downloaded {name}'
-            )
+            else:
+                self.download_progress_bar.setRange(0, 0)
+                self.download_pct_label.setText('…')
+                self.download_meta_label.setText('正在建立 SFTP 传输…' if zh else 'Starting SFTP…')
+            self.download_action_btn.setText('取消' if zh else 'Cancel')
+            self.download_action_btn.setEnabled(True)
+            self.download_action_btn.show()
+            self.download_close_btn.hide()
+            self.download_progress_box.show()
+        self._console_append(f'[下载] 开始下载 {remote} -> {local}')
+        bridge = self._bridge
 
-        self._run_bg(job, ok, '正在下载…' if zh else 'Downloading…')
+        def _track_handle(handle: object) -> None:
+            if handle is None:
+                return
+            should_close = False
+            with self._download_handles_lock:
+                if cancel_event.is_set() or dl_gen != self._download_gen:
+                    should_close = True
+                else:
+                    self._download_handles.append(handle)
+            if should_close:
+                self._close_single_handle(handle)
+
+        def _dl_run():
+            try:
+                payload = download_remote_file(
+                    client,
+                    remote,
+                    local,
+                    on_progress=lambda done, total: bridge.download_progress.emit(dl_gen, done, total),
+                    cancel_event=cancel_event,
+                    timeout_sec=io_timeout,
+                    on_handle=_track_handle,
+                )
+                bridge.download_finished.emit(dl_gen, payload)
+            except OpsDownloadCancelled as exc:
+                bridge.download_failed.emit(dl_gen, str(exc) or '已取消下载', True)
+            except OpsSshError as exc:
+                bridge.download_failed.emit(dl_gen, str(exc), cancel_event.is_set())
+            except Exception as exc:
+                bridge.download_failed.emit(dl_gen, str(exc) or exc.__class__.__name__, cancel_event.is_set())
+
+        threading.Thread(
+            target=_dl_run,
+            name=f'ops-sftp-download-{dl_gen}',
+            daemon=True,
+        ).start()
 
     # ── 会话命令 / 截取（发到交互终端，实时刷） ─────────
     def _run_console_command(self):
@@ -5379,6 +5679,7 @@ class OpsLogPanel(QWidget):
         if term is None or not getattr(term, 'shell_alive', False):
             show_warning(self, 'PengTools', '请先连接服务器' if self.language == 'zh' else 'Connect first')
             return
+        log_path = self._effective_log_path()
         try:
             cap = self._capture_settings()
             primary, extras = self._session_keywords()
@@ -5388,7 +5689,7 @@ class OpsLogPanel(QWidget):
                 except Exception:
                     pass
             cmd = build_remote_grep_command(
-                self._effective_log_path(),
+                log_path,
                 primary,
                 extras,
                 context_lines=int(cap.get('context_lines') or 20),
@@ -5398,6 +5699,14 @@ class OpsLogPanel(QWidget):
             show_warning(self, 'PengTools', str(exc))
             return
         self._set_last_fill_cmd(cmd)
+        cur_sid = str((self._current_server() or {}).get('id') or '')
+        file_size = self._lookup_log_file_size(cur_sid, log_path)
+        self._start_term_grep_wait(term, log_path, file_size)
+        self._session_hint(
+            '已在终端开始检索日志，输出实时回显（Ctrl+C 可中断）'
+            if self.language == 'zh' else
+            'Log grep sent to terminal (Ctrl+C to stop)'
+        )
         term.setFocus()
         # 打进当前会话，不要误写到第一个标签页
         term.send_command_line(cmd)
@@ -5419,6 +5728,11 @@ class OpsLogPanel(QWidget):
         # 默认看尾部；若需要实时跟踪可在终端手输 tail -f
         cmd = f'tail -n {int(n)} -- {shlex.quote(path)}'
         self._set_last_fill_cmd(cmd)
+        self._session_hint(
+            f'已在终端读取末尾 {int(n)} 行日志'
+            if self.language == 'zh' else
+            f'Tailing last {int(n)} lines in terminal'
+        )
         term.setFocus()
         term.send_command_line(cmd)
 
@@ -5631,6 +5945,9 @@ class OpsLogPanel(QWidget):
         job_key = str(data.get('job_key') or '')
         server_snapshot = dict(server)
         self.status_label.setText('正在后台获取日志文件列表…' if zh else 'Listing log files…')
+        pick_loading_token = self._start_bg_loading(
+            '正在读取远端日志文件列表…' if zh else 'Listing remote log files…',
+        )
 
         def _list_job():
             client = open_ssh_client(server_snapshot, timeout_sec=30)
@@ -5640,6 +5957,7 @@ class OpsLogPanel(QWidget):
                 close_ssh_client(client)
 
         def _on_listed(files):
+            self._finish_bg_loading(pick_loading_token, ok=True)
             self.status_label.setText('')
             if not files:
                 show_warning(self, 'PengTools', '该路径下没有日志文件' if zh else 'No log files')
@@ -5670,11 +5988,18 @@ class OpsLogPanel(QWidget):
                 return
             target_item, target_data = found
             target_data['override_log_path'] = chosen_path
+            try:
+                chosen_size = max(0, int(chosen.get('size') or 0))
+            except (TypeError, ValueError):
+                chosen_size = 0
+            if chosen_size > 0:
+                self._remember_log_file_size(str(server_snapshot.get('id') or ''), chosen_path, chosen_size)
             target_item.setData(0, Qt.ItemDataRole.UserRole, target_data)
             target_item.setText(2, str(chosen.get('name') or chosen_path))
             target_item.setToolTip(2, chosen_path)
 
         def _on_failed(msg: str):
+            self._finish_bg_loading(pick_loading_token, ok=False, label=str(msg or '')[:36])
             self.status_label.setText('')
             show_error(self, 'PengTools', str(msg or ('获取文件列表失败' if zh else 'List failed')))
 
@@ -5771,6 +6096,13 @@ class OpsLogPanel(QWidget):
         self.status_label.setText(msg)
         self.session_status.setText(msg)
         self._session_hint(msg)
+        self._update_export_loading_label(msg)
+        if hasattr(self, 'session_capture_box') and self._session_capture_mode == 'export':
+            self.session_capture_label.setText(msg)
+            self.session_capture_action_btn.setEnabled(False)
+        if hasattr(self, 'batch_progress_box') and self.batch_progress_box.isVisible():
+            self.batch_progress_label.setText(msg)
+            self.batch_cancel_btn.setEnabled(False)
         self._sync_export_buttons()
 
     def _refresh_export_selection(self, *_args):
@@ -6129,15 +6461,20 @@ class OpsLogPanel(QWidget):
             except Exception:
                 pass
         context = int(cap.get('context_lines') or 20)
-        timeout = int(cap.get('timeout_sec') or 30)
+        timeout = int(cap.get('timeout_sec') or 60)
         case_i = bool(cap.get('case_insensitive', True))
+        server_id = str(server.get('id') or '')
+        file_size = self._lookup_log_file_size(server_id, path)
         self._persist_settings_from_ui()
+        self._stop_term_grep_wait(clear_ui=False)
         self._export_gen += 1
         gen = self._export_gen
         cancel_event = threading.Event()
         self._export_cancel_event = cancel_event
         self._export_cancel_requested = False
         self._running = True
+        self._export_source_mode = 'session'
+        self._pending_preview_row = None
         self._capture_terms = [keyword] + [k for k in extras if k]
         self._result_rows = {}
         self._preview_has_hits = False
@@ -6146,11 +6483,24 @@ class OpsLogPanel(QWidget):
         if hasattr(self, 'send_to_ai_btn'):
             self.send_to_ai_btn.setEnabled(False)
         self._sync_export_buttons()
-        busy_msg = '正在后台流式导出日志…（再次点击可取消）' if zh else 'Exporting current log… (click again to cancel)'
+        size_note = f'（{self._format_progress_bytes(file_size)}）' if file_size > 0 else ''
+        busy_msg = (
+            f'正在截取日志{size_note}…（再次点击「取消导出」可中断）'
+            if zh else
+            f'Extracting log{size_note}… (click again to cancel)'
+        )
         self.status_label.setText(busy_msg)
         self.session_status.setText(busy_msg)
         self._session_hint(busy_msg)
-        self._console_append(f'[导出] 开始流式截取 {path} -> {export_dir}')
+        self._start_export_loading(
+            total_jobs=1,
+            total_hosts=1,
+            workers_used=1,
+            single_name=os.path.basename(path) or path,
+            remote_size=file_size,
+            source_mode='session',
+        )
+        self._console_append(f'[导出] 开始流式截取 {path}{size_note} -> {export_dir}')
         bridge = self._bridge
         job = {
             'server': dict(server),
@@ -6158,7 +6508,8 @@ class OpsLogPanel(QWidget):
             'service_id': 'session',
             'service_name': svc_name or 'session',
             'log_path': path,
-            'job_key': make_job_key(str(server.get('id') or ''), 'session'),
+            'file_size': file_size,
+            'job_key': make_job_key(server_id, 'session'),
         }
 
         def job_run():
@@ -6173,6 +6524,7 @@ class OpsLogPanel(QWidget):
                     timeout_sec=timeout,
                     max_workers=1,
                     on_result=lambda r: bridge.result_ready.emit(gen, r),
+                    on_progress=lambda p: bridge.progress_updated.emit(gen, p),
                     cancel_event=cancel_event,
                 )
                 bridge.finished.emit(gen, results)
@@ -6180,11 +6532,16 @@ class OpsLogPanel(QWidget):
                 bridge.failed.emit(gen, str(exc) or exc.__class__.__name__)
 
         try:
-            self._executor.submit(job_run)
+            threading.Thread(
+                target=job_run,
+                name=f'ops-log-export-{gen}',
+                daemon=True,
+            ).start()
         except Exception as exc:
             self._running = False
             self._export_cancel_event = None
             self._export_cancel_requested = False
+            self._finish_export_loading(ok=False, label='导出启动失败' if zh else 'Export failed')
             self._sync_export_buttons()
             show_error(self, 'PengTools', str(exc) or exc.__class__.__name__)
 
@@ -6247,6 +6604,8 @@ class OpsLogPanel(QWidget):
         self._export_cancel_event = cancel_event
         self._export_cancel_requested = False
         self._running = True
+        self._export_source_mode = 'export'
+        self._pending_preview_row = None
         self._sync_export_buttons()
         self._capture_terms = [keyword] + [k for k in extras if k]
         self.result_table.setRowCount(0)
@@ -6255,26 +6614,6 @@ class OpsLogPanel(QWidget):
         self.result_preview.clear()
         self.preview_title.setText('')
         self._preview_has_hits = False
-        # 先为每个目标放一行「排队中」，结果回来原地更新，进度一目了然
-        self._result_rows = {}
-        for job in jobs:
-            row = self.result_table.rowCount()
-            self.result_table.insertRow(row)
-            server = job.get('server') or {}
-            for col, cell in enumerate((
-                str(server.get('name') or server.get('host') or ''),
-                str(job.get('service_name') or ''),
-                '截取中…' if zh else 'Running…',
-                '-', str(job.get('log_path') or ''), '',
-            )):
-                self.result_table.setItem(row, col, QTableWidgetItem(cell))
-            self._result_rows[str(job.get('job_key') or row)] = row
-        # 导出时展示结果区
-        if hasattr(self, 'result_panel'):
-            self.result_panel.show()
-        self.status_label.setText(
-            f'正在并行导出 {len(jobs)} 条路径…' if zh else f'Exporting {len(jobs)} paths…'
-        )
         cap = self._capture_settings()
         if hasattr(self, 'export_context'):
             try:
@@ -6283,8 +6622,54 @@ class OpsLogPanel(QWidget):
                 pass
         context = int(cap.get('context_lines') or 20)
         workers = int(cap.get('max_workers') or 4)
-        timeout = int(cap.get('timeout_sec') or 30)
+        timeout = int(cap.get('timeout_sec') or 60)
         case_i = bool(cap.get('case_insensitive', True))
+        # 先为每个目标放一行初始状态，结果回来原地更新，进度一目了然
+        self._result_rows = {}
+        seen_hosts: set[tuple] = set()
+        for job in jobs:
+            server = job.get('server') or {}
+            sid = str(server.get('id') or '')
+            jp = str(job.get('log_path') or '').strip()
+            known_sz = self._lookup_log_file_size(sid, jp)
+            if known_sz > 0:
+                job['file_size'] = known_sz
+            hk = (sid, str(server.get('host') or ''), int(server.get('port') or 22))
+            is_first_on_host = hk not in seen_hosts
+            seen_hosts.add(hk)
+            init_status = (
+                ('截取中…' if zh else 'Running…')
+                if (is_first_on_host and len(seen_hosts) <= workers)
+                else ('排队中…' if zh else 'Queued…')
+            )
+            row = self.result_table.rowCount()
+            self.result_table.insertRow(row)
+            for col, cell in enumerate((
+                str(server.get('name') or server.get('host') or ''),
+                str(job.get('service_name') or ''),
+                init_status,
+                '-', str(job.get('log_path') or ''), '',
+            )):
+                self.result_table.setItem(row, col, QTableWidgetItem(cell))
+            self._result_rows[str(job.get('job_key') or row)] = row
+        # 导出时展示结果区
+        if hasattr(self, 'result_panel'):
+            self.result_panel.show()
+        host_count = max(1, len(seen_hosts))
+        eff_workers = min(max(1, workers), host_count)
+        self.status_label.setText(
+            f'正在并行截取 {len(jobs)} 条路径（{host_count} 台主机）…'
+            if zh else
+            f'Capturing {len(jobs)} paths ({host_count} hosts)…'
+        )
+        self._start_export_loading(
+            total_jobs=len(jobs),
+            total_hosts=host_count,
+            workers_used=eff_workers,
+            single_name=os.path.basename(str(jobs[0].get('log_path') or '')) if len(jobs) == 1 else '',
+            remote_size=int(jobs[0].get('file_size') or 0) if len(jobs) == 1 else 0,
+            source_mode='export',
+        )
         bridge = self._bridge
 
         def job_run():
@@ -6299,6 +6684,7 @@ class OpsLogPanel(QWidget):
                     timeout_sec=timeout,
                     max_workers=workers,
                     on_result=lambda r: bridge.result_ready.emit(gen, r),
+                    on_progress=lambda p: bridge.progress_updated.emit(gen, p),
                     cancel_event=cancel_event,
                 )
                 bridge.finished.emit(gen, results)
@@ -6306,11 +6692,16 @@ class OpsLogPanel(QWidget):
                 bridge.failed.emit(gen, str(exc) or exc.__class__.__name__)
 
         try:
-            self._executor.submit(job_run)
+            threading.Thread(
+                target=job_run,
+                name=f'ops-log-export-{gen}',
+                daemon=True,
+            ).start()
         except Exception as exc:
             self._running = False
             self._export_cancel_event = None
             self._export_cancel_requested = False
+            self._finish_export_loading(ok=False, label='导出启动失败' if zh else 'Export failed')
             self._sync_export_buttons()
             show_error(self, 'PengTools', str(exc) or exc.__class__.__name__)
             return
@@ -6320,6 +6711,9 @@ class OpsLogPanel(QWidget):
         if gen != self._export_gen:
             return
         key = str(result.get('job_key') or '')
+        if key:
+            self._export_done_keys.add(key)
+        self._export_done_jobs += 1
         row = getattr(self, '_result_rows', {}).get(key, -1)
         if row < 0 or row >= self.result_table.rowCount():
             row = self.result_table.rowCount()
@@ -6327,12 +6721,20 @@ class OpsLogPanel(QWidget):
         name = str(result.get('server_name') or result.get('host') or '')
         ok = bool(result.get('ok'))
         cancelled = bool(result.get('cancelled'))
+        hits = int(result.get('line_count') or 0) if ok else 0
+        if ok:
+            self._export_ok_jobs += 1
+            self._export_hits_total += hits
+        elif not cancelled:
+            self._export_fail_jobs += 1
         if cancelled:
             status = '已取消' if self.language == 'zh' else 'Cancelled'
         else:
             status = ('成功' if ok else '失败') if self.language == 'zh' else ('OK' if ok else 'Fail')
-            if ok and int(result.get('line_count') or 0) == 0:
+            if ok and hits == 0:
                 status = '成功·0命中' if self.language == 'zh' else 'OK·0 hits'
+            elif ok and result.get('truncated'):
+                status = '成功·已截断' if self.language == 'zh' else 'OK·truncated'
             msg = str(result.get('message') or '')
             if not ok and msg:
                 status = f'{status}: {msg[:40]}'
@@ -6352,19 +6754,24 @@ class OpsLogPanel(QWidget):
             item = QTableWidgetItem(cell)
             if col == 2:
                 item.setForeground(QColor('#64748B' if cancelled else ('#059669' if ok else '#DC2626')))
+                if msg:
+                    item.setToolTip(msg)
             if col == 4 and result.get('local_path'):
                 item.setData(Qt.ItemDataRole.UserRole, result.get('local_path'))
             self.result_table.setItem(row, col, item)
         if ok and result.get('local_path') and hasattr(self, 'send_to_ai_btn'):
             self.send_to_ai_btn.setEnabled(True)
-        # 自动预览：仅在多机截取工作区可见时渲染预览，避免在隐藏面板上做大文本排版阻塞主线程
-        hits = int(result.get('line_count') or 0) if ok else 0
+        # 自动预览：合并到下一事件循环周期执行，避免多台服务器同时完成时主线程连续排版卡顿
         if ok and result.get('local_path') and hasattr(self, 'capture_workspace') and self.capture_workspace.isVisible():
             if self.result_preview.document().isEmpty() or (hits and not getattr(self, '_preview_has_hits', False)):
                 self._preview_has_hits = bool(hits)
-                self.result_table.setCurrentCell(row, 0)
+                should_schedule = self._pending_preview_row is None
+                self._pending_preview_row = row
+                if should_schedule:
+                    QTimer.singleShot(0, lambda g=gen: self._flush_pending_preview(g))
         # 同步到会话控制台摘要
         self._console_append(f"[截取] {name}/{svc}: {status}")
+        self._refresh_batch_progress_ui()
 
     def _on_export_finished(self, gen: int, results: list):
         if gen != self._export_gen:
@@ -6378,6 +6785,24 @@ class OpsLogPanel(QWidget):
         ok_n = sum(1 for r in results if r.get('ok'))
         hits = sum(int(r.get('line_count') or 0) for r in results if r.get('ok'))
         zh = self.language == 'zh'
+        if was_cancelled:
+            self._finish_export_loading(
+                cancelled=True,
+                label='已取消日志截取' if zh else 'Log capture cancelled',
+            )
+        elif ok_n > 0:
+            fin_label = (
+                (f'截取完成 · 共 {hits:,} 行' if hits else '截取完成 · 无命中')
+                if zh else
+                (f'Done · {hits:,} lines' if hits else 'Done · 0 hits')
+            )
+            self._finish_export_loading(ok=True, label=fin_label)
+        else:
+            first_err_short = next((str(r.get('message') or '') for r in (results or []) if not r.get('ok') and r.get('message')), '')
+            self._finish_export_loading(
+                ok=False,
+                label=(first_err_short[:32] if first_err_short else ('日志截取失败' if zh else 'Log capture failed')),
+            )
         done_msg = (
             (f'已取消（已完成 {ok_n}/{len(results)}）' if was_cancelled else f'完成：{ok_n}/{len(results)} 成功')
             if zh else
@@ -6483,6 +6908,7 @@ class OpsLogPanel(QWidget):
         self._running = False
         self._export_cancel_event = None
         self._export_cancel_requested = False
+        self._finish_export_loading(ok=False, label=str(message or '')[:32])
         self._refresh_export_selection()
         self._sync_export_buttons()
         self.status_label.setText(message)
@@ -6523,7 +6949,18 @@ class OpsLogPanel(QWidget):
             return
         self._closing = True
         self._cancel_list_ssh_test()
+        self._stop_term_grep_wait(clear_ui=True)
+        self._cancel_remote_download(silent=True)
         self._export_gen += 1
+        self._download_gen += 1
+        if hasattr(self, '_export_tick_timer'):
+            self._export_tick_timer.stop()
+        for overlay in (getattr(self, '_ops_loading', None), getattr(self, '_list_ssh_loading', None)):
+            if overlay is not None:
+                try:
+                    overlay.hide_now()
+                except Exception:
+                    pass
         ev = getattr(self, '_export_cancel_event', None)
         if ev is not None:
             ev.set()
@@ -6551,3 +6988,694 @@ class OpsLogPanel(QWidget):
         except Exception:
             pass
         super().closeEvent(event)
+
+    # ── 读取/截取 Loading 与实时进度反馈 ──────────────────
+    def _ensure_ops_loading(self):
+        if self._ops_loading is None:
+            from ui.aurora_progress import AuroraProgress
+            self._ops_loading = AuroraProgress(self)
+        return self._ops_loading
+
+    @staticmethod
+    def _format_progress_bytes(num_bytes: int) -> str:
+        value = float(max(0, int(num_bytes or 0)))
+        for unit in ('B', 'KB', 'MB', 'GB'):
+            if value < 1024 or unit == 'GB':
+                return f'{int(value)} {unit}' if unit == 'B' else f'{value:.1f} {unit}'
+            value /= 1024
+        return f'{int(num_bytes or 0)} B'
+
+    def _start_bg_loading(self, label: str, *, immediate: bool = False) -> int | None:
+        if not label or self._closing:
+            return None
+        loading = self._ensure_ops_loading()
+        return loading.start_busy(label, immediate=immediate)
+
+    def _finish_bg_loading(self, token: int | None, *, ok: bool = True, label: str = '') -> None:
+        if token is None or self._ops_loading is None:
+            return
+        if ok:
+            self._ops_loading.finish(label, token=token)
+        else:
+            self._ops_loading.fail(label or ('操作失败' if self.language == 'zh' else 'Failed'), token=token)
+
+    def _start_export_loading(
+        self,
+        *,
+        total_jobs: int,
+        total_hosts: int = 1,
+        workers_used: int = 1,
+        single_name: str = '',
+        remote_size: int = 0,
+        source_mode: str = 'export',
+    ) -> None:
+        zh = self.language == 'zh'
+        self._export_started_at = time.monotonic()
+        self._export_total_jobs = max(1, int(total_jobs or 1))
+        self._export_total_hosts = max(1, int(total_hosts or 1))
+        self._export_workers_used = max(1, int(workers_used or 1))
+        self._export_done_jobs = 0
+        self._export_ok_jobs = 0
+        self._export_fail_jobs = 0
+        self._export_hits_total = 0
+        self._export_done_keys = set()
+        self._export_single_target_name = str(single_name or '')
+        self._export_single_remote_size = max(0, int(remote_size or 0))
+        self._export_latest_progress = None
+        self._export_source_mode = source_mode
+        if self._export_total_jobs == 1:
+            size_part = (
+                f'（{self._format_progress_bytes(self._export_single_remote_size)}）'
+                if self._export_single_remote_size > 0 else ''
+            )
+            label = (
+                f'正在截取日志：{self._export_single_target_name}{size_part}…'
+                if zh and self._export_single_target_name else
+                (f'正在截取日志{size_part}…' if zh else f'Extracting log{size_part}…')
+            )
+        else:
+            label = (
+                f'正在并行截取 {self._export_total_jobs} 个目标（{self._export_total_hosts} 台主机）…'
+                if zh else
+                f'Capturing {self._export_total_jobs} targets ({self._export_total_hosts} hosts)…'
+            )
+        if source_mode == 'session' and hasattr(self, 'session_capture_box'):
+            self._session_capture_mode = 'export'
+            self.session_capture_label.setText(label)
+            self.session_capture_bar.setRange(0, 0)
+            self.session_capture_action_btn.setText('取消' if zh else 'Cancel')
+            self.session_capture_action_btn.setEnabled(True)
+            self.session_capture_action_btn.show()
+            self.session_capture_box.show()
+        if source_mode == 'export' and hasattr(self, 'batch_progress_box'):
+            self.batch_progress_bar.setRange(0, 0)
+            self.batch_pct_label.setText('等待中…' if zh else 'Waiting…')
+            self.batch_cancel_btn.setText('取消截取' if zh else 'Cancel')
+            self.batch_cancel_btn.setEnabled(True)
+            self.batch_cancel_btn.show()
+            self.batch_progress_box.show()
+            self._refresh_batch_progress_ui()
+        # 截取/导出已在对应工作区展示内联进度条与取消按钮，不再重复弹右上角浮层
+        self._export_loading_token = None
+        self._export_tick_timer.start()
+
+    def _update_export_loading_label(self, label: str) -> None:
+        if self._ops_loading is None or self._export_loading_token is None:
+            return
+        self._ops_loading.update_label(label, token=self._export_loading_token)
+
+    def _finish_export_loading(
+        self,
+        *,
+        ok: bool = True,
+        cancelled: bool = False,
+        label: str = '',
+    ) -> None:
+        if hasattr(self, '_export_tick_timer'):
+            self._export_tick_timer.stop()
+        zh = self.language == 'zh'
+        sec = int(max(0, round(time.monotonic() - self._export_started_at))) if self._export_started_at > 0 else 0
+        fin_gen = self._export_gen
+        if self._session_capture_mode == 'export' and hasattr(self, 'session_capture_box'):
+            self._session_capture_mode = ''
+            self.session_capture_bar.setRange(0, 100)
+            self.session_capture_bar.setValue(100 if (ok and not cancelled) else 0)
+            self.session_capture_action_btn.hide()
+            summary = label or (
+                ('已取消截取' if cancelled else ('截取完成' if ok else '截取失败'))
+                if zh else
+                ('Cancelled' if cancelled else ('Done' if ok else 'Failed'))
+            )
+            if sec > 0:
+                summary = f'{summary} · {sec}s'
+            self.session_capture_label.setText(summary)
+            QTimer.singleShot(3500, lambda g=fin_gen: self._maybe_hide_session_capture_box(g))
+        if self._export_source_mode == 'export' and hasattr(self, 'batch_progress_box') and self.batch_progress_box.isVisible():
+            self.batch_cancel_btn.hide()
+            self.batch_progress_bar.setRange(0, 100)
+            if cancelled:
+                pct = int(min(self._export_done_jobs, self._export_total_jobs) * 100 / max(1, self._export_total_jobs))
+                self.batch_progress_bar.setValue(pct)
+                self.batch_pct_label.setText(f'{pct}%')
+                self.batch_progress_label.setText(
+                    f'已取消截取 · 已完成 {self._export_done_jobs}/{self._export_total_jobs} · 耗时 {sec}s'
+                    if zh else
+                    f'Cancelled · {self._export_done_jobs}/{self._export_total_jobs} done · {sec}s'
+                )
+            elif ok:
+                self.batch_progress_bar.setValue(100)
+                self.batch_pct_label.setText('100%')
+                fail_part = f' · 失败 {self._export_fail_jobs}' if self._export_fail_jobs else ''
+                self.batch_progress_label.setText(
+                    f'截取完成 · 成功 {self._export_ok_jobs}/{self._export_total_jobs}{fail_part} · 共 {self._export_hits_total:,} 行 · 耗时 {sec}s'
+                    if zh else
+                    f'Done · {self._export_ok_jobs}/{self._export_total_jobs} ok · {self._export_hits_total:,} lines · {sec}s'
+                )
+            else:
+                self.batch_progress_bar.setValue(0)
+                self.batch_pct_label.setText('失败' if zh else 'Failed')
+                self.batch_progress_label.setText(
+                    f'{label or ("截取失败" if zh else "Capture failed")} · 耗时 {sec}s'
+                )
+        token = self._export_loading_token
+        self._export_loading_token = None
+        self._export_latest_progress = None
+        if token is None or self._ops_loading is None:
+            return
+        if cancelled:
+            self._ops_loading.cancel(label, token=token)
+        elif ok:
+            self._ops_loading.finish(label, token=token)
+        else:
+            self._ops_loading.fail(label, token=token)
+
+    def _format_export_progress_text(self, info: dict | None, elapsed_sec: int) -> str:
+        zh = self.language == 'zh'
+        phase = str((info or {}).get('phase') or 'connecting')
+        remote_size = int((info or {}).get('remote_size') or self._export_single_remote_size or 0)
+        recv_bytes = int((info or {}).get('bytes') or 0)
+        lines = int((info or {}).get('line_count') or 0)
+        size_part = f'（{self._format_progress_bytes(remote_size)}）' if remote_size > 0 else ''
+        if phase == 'connecting':
+            return (
+                f'正在连接服务器… · {elapsed_sec}s'
+                if zh else
+                f'Connecting SSH… · {elapsed_sec}s'
+            )
+        if phase == 'resolving':
+            return (
+                f'正在定位日志文件… · {elapsed_sec}s'
+                if zh else
+                f'Locating log file… · {elapsed_sec}s'
+            )
+        if phase == 'receiving' and recv_bytes > 0:
+            bytes_txt = self._format_progress_bytes(recv_bytes)
+            if lines > 0:
+                return (
+                    f'正在读取日志 · {lines:,} 行 · {bytes_txt}'
+                    if zh else
+                    f'Reading log · {lines:,} lines · {bytes_txt}'
+                )
+            return (
+                f'正在读取日志 · {bytes_txt} · {elapsed_sec}s'
+                if zh else
+                f'Reading log · {bytes_txt} · {elapsed_sec}s'
+            )
+        return (
+            f'正在检索日志{size_part} · {elapsed_sec}s'
+            if zh else
+            f'Scanning log{size_part} · {elapsed_sec}s'
+        )
+
+    def _on_export_progress(self, gen: int, info: dict) -> None:
+        if gen != self._export_gen or not self._running or self._closing:
+            return
+        zh = self.language == 'zh'
+        sec = int(max(0, round(float(info.get('elapsed_sec') or (time.monotonic() - self._export_started_at)))))
+        remote_size = int(info.get('remote_size') or 0)
+        if self._export_total_jobs == 1:
+            if remote_size > 0:
+                self._export_single_remote_size = remote_size
+            self._export_latest_progress = dict(info)
+            if not self._export_cancel_requested:
+                label = self._format_export_progress_text(info, sec)
+                self._update_export_loading_label(label)
+                hint = (
+                    f'{label}（再次点击「取消导出」可中断）'
+                    if zh else
+                    f'{label} (click Cancel to stop)'
+                )
+                self.status_label.setText(label)
+                self.session_status.setText(label)
+                self._session_hint(hint)
+                if self._session_capture_mode == 'export' and hasattr(self, 'session_capture_label'):
+                    self.session_capture_label.setText(label)
+                if self._export_source_mode == 'export' and hasattr(self, 'batch_progress_box') and self.batch_progress_box.isVisible():
+                    self.batch_progress_label.setText(label)
+
+        key = str(info.get('job_key') or '')
+        if key and key not in self._export_done_keys:
+            row = getattr(self, '_result_rows', {}).get(key, -1)
+            if 0 <= row < self.result_table.rowCount():
+                phase = str(info.get('phase') or 'scanning')
+                recv_bytes = int(info.get('bytes') or 0)
+                lines = int(info.get('line_count') or 0)
+                size_part = f'（{self._format_progress_bytes(remote_size)}）' if remote_size > 0 else ''
+                if phase == 'connecting':
+                    cell = '连接中…' if zh else 'Connecting…'
+                elif phase == 'resolving':
+                    cell = '定位日志…' if zh else 'Locating…'
+                elif phase == 'receiving' and recv_bytes > 0:
+                    btxt = self._format_progress_bytes(recv_bytes)
+                    cell = (
+                        f'读取中 · {lines:,} 行 ({btxt})'
+                        if zh else
+                        f'Reading · {lines:,} lines ({btxt})'
+                    )
+                else:
+                    cell = (
+                        f'检索中{size_part} · {sec}s'
+                        if zh else
+                        f'Scanning{size_part} · {sec}s'
+                    )
+                item = self.result_table.item(row, 2)
+                if item is not None:
+                    item.setText(cell)
+
+    def _on_export_elapsed_tick(self) -> None:
+        if not self._running or self._closing or self._export_cancel_requested:
+            return
+        sec = int(max(0, time.monotonic() - self._export_started_at))
+        if sec <= 0:
+            return
+        zh = self.language == 'zh'
+        if self._export_total_jobs == 1:
+            label = self._format_export_progress_text(self._export_latest_progress, sec)
+            self.status_label.setText(label)
+            self.session_status.setText(label)
+            if self._session_capture_mode == 'export' and hasattr(self, 'session_capture_label'):
+                self.session_capture_label.setText(label)
+            if self._export_source_mode == 'export' and hasattr(self, 'batch_progress_box') and self.batch_progress_box.isVisible():
+                self.batch_progress_label.setText(label)
+        else:
+            self._refresh_batch_progress_ui()
+
+    def _on_download_progress(self, dl_gen: int, transferred: int, total: int) -> None:
+        if dl_gen != self._download_gen or not self._downloading or self._closing:
+            return
+        zh = self.language == 'zh'
+        done_b = max(0, int(transferred or 0))
+        total_b = max(0, int(total or 0))
+        now = time.monotonic()
+        last_t, last_b = self._download_last_sample
+        dt = now - last_t
+        if dt >= 0.45 and done_b >= last_b:
+            inst = (done_b - last_b) / dt
+            if self._download_speed_bps <= 0:
+                self._download_speed_bps = inst
+            else:
+                self._download_speed_bps = self._download_speed_bps * 0.6 + inst * 0.4
+            self._download_last_sample = (now, done_b)
+        elapsed = max(0.1, now - self._download_started_at)
+        speed_bps = self._download_speed_bps if self._download_speed_bps > 0 else (done_b / elapsed)
+        speed_txt = f'{self._format_progress_bytes(int(speed_bps))}/s' if speed_bps > 0 else ''
+        done_txt = self._format_progress_bytes(done_b)
+
+        if total_b > 0:
+            pct = max(0, min(100, int(done_b * 100 / total_b)))
+            total_txt = self._format_progress_bytes(total_b)
+            eta_part = ''
+            if speed_bps > 1 and done_b < total_b:
+                rem_sec = int((total_b - done_b) / speed_bps)
+                eta_part = (
+                    f' · 剩余约 {self._format_duration_short(rem_sec)}'
+                    if zh else
+                    f' · ETA {self._format_duration_short(rem_sec)}'
+                )
+            speed_part = f' · {speed_txt}' if speed_txt else ''
+            meta = f'{done_txt} / {total_txt}{speed_part}{eta_part}'
+            if hasattr(self, 'download_progress_box'):
+                if self.download_progress_bar.maximum() != 100:
+                    self.download_progress_bar.setRange(0, 100)
+                self.download_progress_bar.setValue(pct)
+                self.download_pct_label.setText(f'{pct}%')
+                self.download_meta_label.setText(meta)
+        else:
+            speed_part = f' · {speed_txt}' if speed_txt else ''
+            meta = f'{done_txt}{speed_part}'
+            if hasattr(self, 'download_progress_box'):
+                if self.download_progress_bar.maximum() != 0:
+                    self.download_progress_bar.setRange(0, 0)
+                self.download_pct_label.setText('…')
+                self.download_meta_label.setText(meta)
+
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        for overlay in (getattr(self, '_ops_loading', None), getattr(self, '_list_ssh_loading', None)):
+            if overlay is not None:
+                try:
+                    overlay.place_overlay(self)
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _format_duration_short(seconds: int) -> str:
+        s = max(0, int(seconds or 0))
+        if s < 60:
+            return f'{s}s'
+        m, rem = divmod(s, 60)
+        if m < 60:
+            return f'{m}m{rem:02d}s'
+        h, rem_m = divmod(m, 60)
+        return f'{h}h{rem_m:02d}m'
+
+    @staticmethod
+    def _close_single_handle(handle: object) -> None:
+        if handle is None:
+            return
+        try:
+            if hasattr(handle, 'get_channel'):
+                ch = handle.get_channel()
+                if ch is not None and hasattr(ch, 'close'):
+                    ch.close()
+        except Exception:
+            pass
+        try:
+            if hasattr(handle, 'close'):
+                handle.close()
+        except Exception:
+            pass
+
+    def _remember_log_file_size(self, server_id: str, path: str, size_bytes: int) -> None:
+        p = str(path or '').strip()
+        sz = max(0, int(size_bytes or 0))
+        if not p or sz <= 0:
+            return
+        self._log_file_sizes[(str(server_id or ''), p)] = sz
+
+    def _lookup_log_file_size(self, server_id: str, path: str) -> int:
+        p = str(path or '').strip()
+        if not p:
+            return 0
+        sid = str(server_id or '')
+        if (sid, p) in self._log_file_sizes:
+            return int(self._log_file_sizes[(sid, p)])
+        if ('', p) in self._log_file_sizes:
+            return int(self._log_file_sizes[('', p)])
+        return 0
+
+    def _flush_pending_preview(self, gen: int) -> None:
+        row = self._pending_preview_row
+        self._pending_preview_row = None
+        if gen != self._export_gen or self._closing or row is None:
+            return
+        if 0 <= row < self.result_table.rowCount():
+            self.result_table.setCurrentCell(row, 0)
+
+    def _refresh_batch_progress_ui(self) -> None:
+        if not hasattr(self, 'batch_progress_box') or not self.batch_progress_box.isVisible():
+            return
+        if not self._running or self._export_cancel_requested:
+            return
+        zh = self.language == 'zh'
+        total = max(1, self._export_total_jobs)
+        done = min(self._export_done_jobs, total)
+        sec = int(max(0, time.monotonic() - self._export_started_at))
+        if total == 1:
+            if self._export_latest_progress is not None:
+                self.batch_progress_label.setText(
+                    self._format_export_progress_text(self._export_latest_progress, sec)
+                )
+            else:
+                self.batch_progress_label.setText(
+                    f'正在截取日志… · {sec}s' if zh else f'Capturing log… · {sec}s'
+                )
+            if self.batch_progress_bar.maximum() != 0:
+                self.batch_progress_bar.setRange(0, 0)
+            self.batch_pct_label.setText('等待中…' if zh else 'Waiting…')
+            return
+        in_progress = max(0, total - done)
+        if done == 0:
+            if self.batch_progress_bar.maximum() != 0:
+                self.batch_progress_bar.setRange(0, 0)
+            self.batch_pct_label.setText(f'0/{total}')
+        else:
+            if self.batch_progress_bar.maximum() != total:
+                self.batch_progress_bar.setRange(0, total)
+            self.batch_progress_bar.setValue(done)
+            pct = max(1, min(99, int(done * 100 / total)))
+            self.batch_pct_label.setText(f'{pct}% ({done}/{total})')
+        fail_part = f' · 失败 {self._export_fail_jobs}' if self._export_fail_jobs else ''
+        hits_part = f' · 命中 {self._export_hits_total:,} 行' if self._export_hits_total else ''
+        self.batch_progress_label.setText(
+            f'并行截取中 · 已完成 {done}/{total} · 剩余 {in_progress}（{self._export_total_hosts} 台主机）{fail_part}{hits_part} · {sec}s'
+            if zh else
+            f'Capturing · {done}/{total} done · {in_progress} left ({self._export_total_hosts} hosts){fail_part}{hits_part} · {sec}s'
+        )
+
+    def _maybe_hide_session_capture_box(self, gen: int) -> None:
+        if self._closing or self._running or self._session_capture_mode:
+            return
+        if gen != self._export_gen:
+            return
+        if hasattr(self, 'session_capture_box'):
+            self.session_capture_box.hide()
+
+    def _on_session_capture_action(self) -> None:
+        if self._session_capture_mode == 'export' and self._running:
+            self._cancel_export()
+            return
+        if self._session_capture_mode == 'term_grep':
+            term = self._term_grep_term
+            if term is not None and hasattr(term, 'send_interrupt'):
+                term.send_interrupt()
+            self._stop_term_grep_wait(clear_ui=False)
+            zh = self.language == 'zh'
+            self.session_capture_bar.setRange(0, 100)
+            self.session_capture_bar.setValue(0)
+            self.session_capture_label.setText('已发送中断信号 (Ctrl+C)' if zh else 'Sent interrupt (Ctrl+C)')
+            self.session_capture_action_btn.hide()
+            gen = self._term_grep_gen
+            QTimer.singleShot(2500, lambda g=gen: self._maybe_hide_term_grep_box(g))
+
+    def _start_term_grep_wait(self, term, log_path: str, file_size: int = 0) -> None:
+        self._stop_term_grep_wait(clear_ui=False)
+        if self._running:
+            return
+        self._term_grep_gen += 1
+        self._term_grep_term = term
+        self._term_grep_started_at = time.monotonic()
+        self._term_grep_size = max(0, int(file_size or 0))
+        self._term_grep_saw_output = False
+        self._term_grep_rx_count = 0
+        try:
+            self._term_grep_start_row = int(term.cursor_abs_row()) if hasattr(term, 'cursor_abs_row') else 0
+            self._term_grep_prompt = str(term.cursor_line_text() or '').strip() if hasattr(term, 'cursor_line_text') else ''
+        except Exception:
+            self._term_grep_start_row = 0
+            self._term_grep_prompt = ''
+        term.response_received.connect(self._on_term_grep_response)
+        term.connection_closed.connect(self._on_term_grep_closed)
+        zh = self.language == 'zh'
+        size_part = f'（{self._format_progress_bytes(self._term_grep_size)}）' if self._term_grep_size > 0 else ''
+        self._session_capture_mode = 'term_grep'
+        if hasattr(self, 'session_capture_box'):
+            self.session_capture_label.setText(
+                f'终端检索中{size_part} · 0s（输出见右侧终端）'
+                if zh else
+                f'Scanning in terminal{size_part} · 0s'
+            )
+            self.session_capture_bar.setRange(0, 0)
+            self.session_capture_action_btn.setText('中断' if zh else 'Stop')
+            self.session_capture_action_btn.setEnabled(True)
+            self.session_capture_action_btn.show()
+            self.session_capture_box.show()
+        self._term_grep_tick_timer.start()
+
+    def _stop_term_grep_wait(self, *, clear_ui: bool = True) -> None:
+        self._term_grep_tick_timer.stop()
+        self._term_grep_idle_timer.stop()
+        term = self._term_grep_term
+        self._term_grep_term = None
+        if term is not None:
+            for sig, slot in (
+                (term.response_received, self._on_term_grep_response),
+                (term.connection_closed, self._on_term_grep_closed),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except (TypeError, RuntimeError):
+                    pass
+        if self._session_capture_mode == 'term_grep':
+            self._session_capture_mode = ''
+            if clear_ui and hasattr(self, 'session_capture_box'):
+                self.session_capture_box.hide()
+
+    def _is_term_prompt_ready(self, term) -> bool:
+        if term is None or not hasattr(term, 'cursor_line_text'):
+            return False
+        try:
+            cur_row = int(term.cursor_abs_row()) if hasattr(term, 'cursor_abs_row') else 0
+            cur_line = str(term.cursor_line_text() or '').strip()
+        except Exception:
+            return False
+        if not cur_line:
+            return False
+        scrolled_or_echoed = (
+            cur_row > self._term_grep_start_row
+            or (self._term_grep_rx_count >= 2 and (time.monotonic() - self._term_grep_started_at) >= 0.25)
+        )
+        if not scrolled_or_echoed:
+            return False
+        if self._term_grep_prompt and cur_line == self._term_grep_prompt:
+            return True
+        if self._term_grep_saw_output and cur_line[-1] in ('$', '#', '>', '%', '❯') and len(cur_line) <= 120:
+            return True
+        return False
+
+    def _on_term_grep_response(self) -> None:
+        term = self._term_grep_term
+        if term is None or self._session_capture_mode != 'term_grep':
+            return
+        self._term_grep_rx_count += 1
+        now = time.monotonic()
+        elapsed = now - self._term_grep_started_at
+        if elapsed >= 0.45:
+            self._term_grep_saw_output = True
+        if self._is_term_prompt_ready(term):
+            self._term_grep_idle_timer.start(200)
+        elif self._term_grep_saw_output:
+            self._term_grep_idle_timer.start(1600)
+
+    def _on_term_grep_idle_check(self) -> None:
+        term = self._term_grep_term
+        if term is None or self._session_capture_mode != 'term_grep':
+            return
+        if not self._is_term_prompt_ready(term):
+            return
+        sec = int(max(0, round(time.monotonic() - self._term_grep_started_at)))
+        zh = self.language == 'zh'
+        self._stop_term_grep_wait(clear_ui=False)
+        if hasattr(self, 'session_capture_box'):
+            self.session_capture_bar.setRange(0, 100)
+            self.session_capture_bar.setValue(100)
+            self.session_capture_action_btn.hide()
+            self.session_capture_label.setText(
+                f'终端检索完成 · 耗时 {sec}s' if zh else f'Terminal grep done · {sec}s'
+            )
+            gen = self._term_grep_gen
+            QTimer.singleShot(2500, lambda g=gen: self._maybe_hide_term_grep_box(g))
+
+    def _on_term_grep_tick(self) -> None:
+        if self._session_capture_mode != 'term_grep' or self._closing:
+            self._term_grep_tick_timer.stop()
+            return
+        sec = int(max(0, time.monotonic() - self._term_grep_started_at))
+        zh = self.language == 'zh'
+        size_part = f'（{self._format_progress_bytes(self._term_grep_size)}）' if self._term_grep_size > 0 else ''
+        if self._term_grep_saw_output:
+            text = (
+                f'终端输出检索结果中{size_part} · {sec}s'
+                if zh else
+                f'Streaming results in terminal{size_part} · {sec}s'
+            )
+        else:
+            text = (
+                f'终端检索中{size_part} · {sec}s（输出见右侧终端）'
+                if zh else
+                f'Scanning in terminal{size_part} · {sec}s'
+            )
+        if hasattr(self, 'session_capture_label'):
+            self.session_capture_label.setText(text)
+        # 兜底：若提示符已恢复但未触发新响应，检测一次并自动结束等待条
+        if sec >= 1 and self._is_term_prompt_ready(self._term_grep_term):
+            self._on_term_grep_idle_check()
+
+    def _on_term_grep_closed(self) -> None:
+        self._stop_term_grep_wait(clear_ui=True)
+
+    def _maybe_hide_term_grep_box(self, gen: int) -> None:
+        if self._closing or self._running or self._session_capture_mode:
+            return
+        if gen != self._term_grep_gen:
+            return
+        if hasattr(self, 'session_capture_box'):
+            self.session_capture_box.hide()
+
+    def _on_download_action_clicked(self) -> None:
+        if self._downloading:
+            self._cancel_remote_download(silent=False)
+            return
+        saved = str(self._download_saved_path or '').strip()
+        folder = os.path.dirname(saved) if saved else ''
+        if folder and os.path.isdir(folder):
+            from PyQt6.QtCore import QUrl
+            from PyQt6.QtGui import QDesktopServices
+            QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+
+    def _cancel_remote_download(self, *, silent: bool = False) -> None:
+        if not self._downloading:
+            return
+        ev = self._download_cancel_event
+        if ev is not None:
+            ev.set()
+        with self._download_handles_lock:
+            handles = list(self._download_handles)
+            self._download_handles.clear()
+        for h in reversed(handles):
+            self._close_single_handle(h)
+        if not silent and hasattr(self, 'download_progress_box'):
+            zh = self.language == 'zh'
+            self.download_title_label.setText('正在取消下载…' if zh else 'Cancelling download…')
+            self.download_action_btn.setEnabled(False)
+
+    def _on_download_finished(self, dl_gen: int, payload: dict) -> None:
+        if dl_gen != self._download_gen or self._closing:
+            return
+        zh = self.language == 'zh'
+        self._downloading = False
+        self._download_cancel_event = None
+        self._download_owner_client = None
+        with self._download_handles_lock:
+            self._download_handles.clear()
+        name = self._download_target_name or ('文件' if zh else 'file')
+        saved = str((payload or {}).get('local') or self._download_saved_path or '')
+        self._download_saved_path = saved
+        size = int((payload or {}).get('size') or 0)
+        elapsed = int(max(0, round(time.monotonic() - self._download_started_at))) if self._download_started_at > 0 else 0
+        size_txt = self._format_progress_bytes(size)
+        self._download_loading_token = None
+        if hasattr(self, 'download_progress_box'):
+            self.download_progress_bar.setRange(0, 100)
+            self.download_progress_bar.setValue(100)
+            self.download_pct_label.setText('100%')
+            self.download_title_label.setText(f'已下载 · {name}' if zh else f'Downloaded · {name}')
+            self.download_meta_label.setText(
+                f'{size_txt} · 耗时 {self._format_duration_short(elapsed)} · {saved}'
+                if zh else
+                f'{size_txt} · {self._format_duration_short(elapsed)} · {saved}'
+            )
+            self.download_action_btn.setText('打开目录' if zh else 'Open folder')
+            self.download_action_btn.setEnabled(bool(saved))
+            self.download_action_btn.show()
+            self.download_close_btn.show()
+            self.download_progress_box.show()
+        self._console_append(f'[下载] {self._download_remote_path} -> {saved} ({size_txt})')
+        if hasattr(self, 'remote_hint'):
+            self.remote_hint.setText(f'已下载到：{saved}' if zh else f'Saved: {saved}')
+        if not self._running:
+            self.session_status.setText(f'已下载 {name}' if zh else f'Downloaded {name}')
+
+    def _on_download_failed(self, dl_gen: int, message: str, cancelled: bool) -> None:
+        if dl_gen != self._download_gen or self._closing:
+            return
+        zh = self.language == 'zh'
+        self._downloading = False
+        self._download_cancel_event = None
+        self._download_owner_client = None
+        with self._download_handles_lock:
+            self._download_handles.clear()
+        name = self._download_target_name or ('文件' if zh else 'file')
+        self._download_loading_token = None
+        if hasattr(self, 'download_progress_box'):
+            self.download_progress_bar.setRange(0, 100)
+            self.download_progress_bar.setValue(0)
+            self.download_action_btn.hide()
+            self.download_close_btn.show()
+            if cancelled:
+                self.download_pct_label.setText('已取消' if zh else 'Cancelled')
+                self.download_title_label.setText(f'已取消下载 · {name}' if zh else f'Cancelled · {name}')
+                self.download_meta_label.setText('已中止传输并清理未完成文件' if zh else 'Transfer stopped')
+            else:
+                self.download_pct_label.setText('失败' if zh else 'Failed')
+                self.download_title_label.setText(f'下载失败 · {name}' if zh else f'Failed · {name}')
+                self.download_meta_label.setText(str(message or ''))
+            self.download_progress_box.show()
+        if cancelled:
+            self._console_append(f'[下载] 已取消：{self._download_remote_path}')
+            if hasattr(self, 'remote_hint'):
+                self.remote_hint.setText('已取消下载' if zh else 'Download cancelled')
+        else:
+            self._console_append(f'[ERROR] {message}')
+            if self.isVisible():
+                show_warning(self, 'PengTools', str(message or ('下载失败' if zh else 'Download failed')))
