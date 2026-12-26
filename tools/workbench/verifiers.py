@@ -7,6 +7,7 @@ import os
 import re
 from html.parser import HTMLParser
 
+from .change_review import review_key
 from .sandbox import (
     WHITELIST_EXTENSIONS, _WORKSPACE_FILE_CHANGES, _file_fingerprint,
     _is_sensitive_credential_file, validate_path,
@@ -249,6 +250,18 @@ def claims_alignment(question, answer):
                 and re.search(r'同步|联动|对齐|全部|所有|\b(?:sync|synchronize|align|all)\b', question, re.I))
 
 
+def acknowledges_uncertain_reference(question: str, answer: str) -> bool:
+    """A possible global lookup may rely on runtime injection. Keep the warning visible."""
+    body = _answer_body(answer)
+    if claims_alignment(question, body) or re.search(
+            r'已(?:经)?(?:全部)?(?:修复|解决|完成)|\b(?:fixed|resolved|completed)\b', body, re.I):
+        return False
+    return bool(re.search(
+        r'动态(?:注入|绑定|加载)|运行时注入|可能未定义|(?:变量|引用|名称|导入).{0,22}(?:无法确认|待核对|需人工|不确定)|'
+        r'\b(?:dynamic(?:ally)?|unresolved|unverified|uncertain)\b', body, re.I,
+    ))
+
+
 def _completion_claims(question: str, answer: str) -> tuple[bool, set[str], bool, bool]:
     """Only check claims of work done, with a narrow fallback for a bare 'done'."""
     body = _answer_body(answer)
@@ -321,7 +334,8 @@ def _completion_problem(workspace, question, answer, results, *, unresolved_test
         path = data.get('path')
         if not isinstance(path, str) or not path:
             continue
-        key = os.path.normcase(os.path.normpath(path))
+        # A repair can use "./file.py" or the workspace-prefixed alias for the same receipt.
+        key = review_key(path, workspace) if path.lower().endswith('.py') else os.path.normcase(os.path.normpath(path))
         original.setdefault(key, data.get('before_sha256'))
         writes[key] = data
         last_write = index
@@ -332,6 +346,8 @@ def _completion_problem(workspace, question, answer, results, *, unresolved_test
         if not changed:
             return '本轮写入未产生可核实的文件内容变化。'
         for target in targets:
+            if target.endswith('.py'):
+                target = review_key(target, workspace)
             if target in changed:
                 continue
             if os.path.dirname(target) or sum(os.path.basename(key) == target for key in changed) != 1:

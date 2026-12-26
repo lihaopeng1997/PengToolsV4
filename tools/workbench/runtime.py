@@ -17,7 +17,7 @@ from tools.agent_core.token_estimator import infer_context_window_tokens
 from tools.app_logging import get_logger, log_failure
 from tools.sql_guard import redact_error
 
-from .change_review import actionable_review_issues, append_review_notes, review_change
+from .change_review import append_review_notes, latest_python_reviews, review_change, review_key
 from .checkpoint import PathGrantMap, ShadowCheckpointManager
 from .edit_engine import apply_multi_edit, apply_single_edit
 from .prompt_builder import (
@@ -53,7 +53,6 @@ from .sandbox import (
     _is_sensitive_credential_file,
     _new_id,
     _normalize_newlines,
-    _normalize_workspace_relative_path,
     _now,
     validate_path,
 )
@@ -77,7 +76,10 @@ from .tools_media import (
     inspect_image_metadata,
     resolve_vision_image_path,
 )
-from .verifiers import _check_html_delivery, _completion_problem, _html_delivery_request, claims_alignment
+from .verifiers import (
+    _check_html_delivery, _completion_problem, _html_delivery_request, _write_problem,
+    acknowledges_uncertain_reference, claims_alignment,
+)
 
 logger = get_logger(__name__)
 
@@ -94,6 +96,7 @@ def execute_tool(
     symbol_index=None,
     source_review=None,
     api_repair=None,
+    python_repair_digest=None,
 ) -> dict:
     """执行单个工具，返回结果字典（始终含 ok 字段）。"""
     prepare_review = source_review.prepare if source_review is not None else review_change
@@ -142,6 +145,8 @@ def execute_tool(
             return {'ok': False, 'error': err}
         try:
             fingerprint = _file_fingerprint(resolved)
+            if python_repair_digest is not None and fingerprint != (True, python_repair_digest):
+                return {'ok': False, 'code': 'PYTHON_REPAIR_STALE', 'error': '文件已变化，已停止本次自动修复。'}
             existed = fingerprint[0]
             encoding = 'utf-8'
             newline = os.linesep
@@ -224,6 +229,8 @@ def execute_tool(
             return {'ok': False, 'error': err}
         try:
             fingerprint = _file_fingerprint(resolved)
+            if python_repair_digest is not None and fingerprint != (True, python_repair_digest):
+                return {'ok': False, 'code': 'PYTHON_REPAIR_STALE', 'error': '文件已变化，已停止本次自动修复。'}
             if not fingerprint[0]:
                 return {'ok': False, 'error': f'文件不存在: {path}'}
             previous = _read_complete_file_impl(path, workspace_dir, include_raw=True)
@@ -296,6 +303,8 @@ def execute_tool(
             return {'ok': False, 'error': err}
         try:
             fingerprint = _file_fingerprint(resolved)
+            if python_repair_digest is not None and fingerprint != (True, python_repair_digest):
+                return {'ok': False, 'code': 'PYTHON_REPAIR_STALE', 'error': '文件已变化，已停止本次自动修复。'}
             if not fingerprint[0]:
                 return {'ok': False, 'error': f'文件不存在: {path}'}
             previous = _read_complete_file_impl(path, workspace_dir, include_raw=True)
@@ -543,6 +552,7 @@ class ProgrammingToolRegistry:
         self.web_review = None
         self.api_review = None
         self.api_repair = None
+        self.python_repair_versions = {}
         self._impact = None
         self.review_count = 0
         self.checkpoint = checkpoint
@@ -871,6 +881,10 @@ class ProgrammingToolRegistry:
             options: dict[str, Any] = {'checkpoint': self.checkpoint}
             if self.api_repair and changes_file:
                 options['api_repair'] = self.api_repair
+            if self.python_repair_versions and changes_file:
+                key = review_key(target_rel, self.workspace_dir)
+                if key in self.python_repair_versions:
+                    options['python_repair_digest'] = self.python_repair_versions[key]
             if (changes_file or call.name == 'delete_file') and 'search_code' in self._allowed_tool_names:
                 if target_rel.lower().endswith(('.java', '.xml')):
                     if self.java_review is None:
@@ -900,7 +914,7 @@ class ProgrammingToolRegistry:
                     cancel_cb=cancellation.is_cancelled,
                     **options,
                 )
-                if not result.get('file_changed'):
+                if not result.get('file_changed') or 'python_repair_digest' in options:
                     break
                 self._path_grants.clear(last_confirmed_rel or target_rel)
         except Exception as error:
@@ -1366,14 +1380,18 @@ class WorkbenchHooks:
         self.repair_read = None
         self.review_only_retry = False
         self._allow_python_auto_fix = bool(allow_python_auto_fix)
-        self._python_repair_attempted = False
-        self._python_repair_targets: set[str] = set()
+        self._python_repair_targets = {}
+        self._python_only_retry = False
+        self._python_reads: dict[str, tuple[int, bool]] = {}
+        self._python_repaired: set[str] = set()
+        self._turn_index = 0
         self._declined_paths: set[str] = set()
         self._failed_calls: dict[tuple[str, bytes], int] = {}
         self._failed_tests: set[bytes] = set()
         self.verifier_id = str(verifier_id or '').strip() or None
 
     def before_turn(self, turn_index: int, ctx):
+        self._turn_index = turn_index
         count = getattr(self.api_registry, 'review_count', 0)
         if self.tasks.items or count:
             from tools.agent_core import BeforeTurnOutcome
@@ -1423,7 +1441,7 @@ class WorkbenchHooks:
         if self._python_repair_targets and not self._allows_python_repair_call(call):
             return HookDecision.deny_with_result(_compact_tool_result(
                 ok=False, code='PYTHON_REPAIR_SCOPE',
-                data={'ok': False, 'tool': call.name, 'error': '本次自动修复仅允许修改存在 Python 静态报错的文件，不能改动无关文件。'},
+                data={'ok': False, 'tool': call.name, 'error': '仅可修复本轮报错文件。请先单独读取对应版本的报错行，每个文件限修复一次。'},
             ))
         if self.plan_confirm and not self.plan_approved:
             if call.name == 'submit_plan':
@@ -1464,6 +1482,21 @@ class WorkbenchHooks:
     def post_tool_use(self, call, result, ctx):
         from tools.agent_core import PostToolAction
 
+        if self._python_repair_targets and result.ok and isinstance(result.data, dict):
+            data = result.data
+            key = review_key(data.get('path', ''), self.workspace_dir)
+            target = self._python_repair_targets.get(key)
+            if target and call.name == 'read_file':
+                self._python_reads.pop(key, None)
+                if (data.get('sha256') == target.digest and not data.get('offloaded')
+                        and not data.get('start_offset') and not data.get('document_truncated')):
+                    start, end = data.get('start_line', 1), data.get('end_line', 0)
+                    full = start == 1 and not data.get('truncated')
+                    if full or (target.line and start <= target.line <= end):
+                        self._python_reads[key] = self._turn_index, full
+            elif target and result.limits.get('file_change_committed'):
+                self._python_repaired.add(key)
+
         if self.repair and call.name == 'read_file' and result.ok and isinstance(result.data, dict):
             data = result.data
             if (str(data.get('path') or '').replace('\\', '/') == self.repair.target
@@ -1482,9 +1515,9 @@ class WorkbenchHooks:
             if result.code == 'USER_DECLINED_FILE_CHANGE':
                 declined = call.arguments.get('path')
                 if isinstance(declined, str) and declined.strip():
-                    norm_declined = _normalize_workspace_relative_path(declined.strip(), self.workspace_dir).replace('\\', '/')
+                    norm_declined = review_key(declined, self.workspace_dir)
                     if norm_declined:
-                        self._declined_paths.add(os.path.normcase(norm_declined))
+                        self._declined_paths.add(norm_declined)
 
         if call.name == 'run_test':
             target = self._call_key(call)[1]
@@ -1519,9 +1552,32 @@ class WorkbenchHooks:
         from tools.agent_core import VerifyOutcome
 
         notes = self.review_notes() if self.review_notes else ''
+        python_reviews = latest_python_reviews(results, self.workspace_dir)
 
         def reviewed(text):
-            return append_review_notes(text, results, self.workspace_dir) + notes
+            return append_review_notes(text, python_reviews) + notes
+
+        # Check the actual versions before any other verifier can offer a general retry.
+        # A stale receipt must not turn a user's intervening edit into the new repair baseline.
+        issues = {key: review for key, review in python_reviews.items()
+                  if review.status in {'compile_error', 'possible_name_error'} and key not in self._declined_paths}
+        if self._allow_python_auto_fix and not self.plan_confirm:
+            required = self._python_repair_targets.keys() | issues.keys() | {
+                key for key, review in python_reviews.items() if review.status == 'unverified'}
+            for key in required:
+                latest = python_reviews.get(key)
+                if (not latest or latest.status in {'unverified', 'skipped'} or not latest.digest
+                        or _write_problem(self.workspace_dir, dict(path=key, tool='edit_file', after_sha256=latest.digest))):
+                    self.review_only_retry = True
+                    summary = 'Python 文件版本已变化或无法核实，不能确认修复成功。'
+                    return VerifyOutcome(accepted=False, error_code='WORKBENCH_UNVERIFIED',
+                                         final_text=reviewed(summary), retry_feedback=summary + ' 请停止修改并说明情况。')
+            if issues and not self._python_repair_targets:
+                # Other verifiers can consume the shared retry first. Bind these files now,
+                # but do not restrict unrelated checklist operations to Python-only tools.
+                self._python_repair_targets = issues
+                if self.api_registry is not None:
+                    self.api_registry.python_repair_versions = {key: issue.digest for key, issue in issues.items()}
 
         review_summary = ''
         if self.tasks.items:
@@ -1574,7 +1630,7 @@ class WorkbenchHooks:
                     retry_feedback=summary + ' 本次仅更正完成说明，不调用工具。说明已执行的操作和核对限制，'
                                    '不要把文件写入成功说成所有关联都已完成。',
                 )
-            python_retry = self._build_python_repair_outcome(final_text, results, reviewed)
+            python_retry = self._build_python_repair_outcome(final_text, issues, reviewed)
             if python_retry is not None:
                 return python_retry
             return VerifyOutcome(accepted=True, final_text=reviewed(final_text))
@@ -1588,7 +1644,7 @@ class WorkbenchHooks:
                 retry_feedback=detail + ' 请核对磁盘进度后完成交付，保留已经写入的内容。',
                 error_code='ARTIFACT_INCOMPLETE',
             )
-        python_retry = self._build_python_repair_outcome(final_text, results, reviewed)
+        python_retry = self._build_python_repair_outcome(final_text, issues, reviewed)
         if python_retry is not None:
             return python_retry
         return VerifyOutcome(accepted=True, final_text=(reviewed(final_text) + '\n\n' + detail).strip())
@@ -1596,36 +1652,38 @@ class WorkbenchHooks:
     def _allows_python_repair_call(self, call) -> bool:
         if call.name in _WORKBENCH_READ_ONLY_TOOLS:
             return True
+        key = review_key(call.arguments.get('path', ''), self.workspace_dir)
+        if key not in self._python_repair_targets:
+            return not self._python_only_retry
         if call.name not in {'write_file', 'edit_file', 'multi_edit'}:
             return False
-        raw_path = call.arguments.get('path')
-        if not isinstance(raw_path, str) or not raw_path.strip():
-            return False
-        rel = _normalize_workspace_relative_path(raw_path.strip(), self.workspace_dir).replace('\\', '/')
-        return bool(rel and os.path.normcase(rel) in self._python_repair_targets)
+        # A read in the same tool batch has not yet been seen by the model.
+        read = self._python_reads.get(key)
+        return bool(read and read[0] < self._turn_index and key not in self._python_repaired
+                    and key not in self._declined_paths and (call.name != 'write_file' or read[1]))
 
-    def _build_python_repair_outcome(self, final_text: str, results, reviewed):
-        if (not self._allow_python_auto_fix or self._python_repair_attempted
-                or self.plan_confirm or self.repair is not None or self.review_only_retry):
+    def _build_python_repair_outcome(self, final_text: str, issues, reviewed):
+        if not issues or not self._allow_python_auto_fix or self.plan_confirm:
             return None
         from tools.agent_core import VerifyOutcome
 
-        issues = [
-            (rel, note) for rel, note in actionable_review_issues(results, self.workspace_dir)
-            if os.path.normcase(rel) not in self._declined_paths
-        ]
-        if not issues:
-            self._python_repair_targets.clear()
-            return None
-        self._python_repair_attempted = True
-        self._python_repair_targets = {os.path.normcase(rel) for rel, _ in issues}
-        bullets = '\n'.join(f'- {note}' for _, note in issues[:4])
+        uncertain = all(issue.status == 'possible_name_error' for issue in issues.values())
+        if uncertain and acknowledges_uncertain_reference(self.user_prompt, final_text):
+            return None  # Keep the advisory visible without forcing a speculative edit.
+        # The runner allows one retry across all verifiers. Exhaustion never certifies a fix.
+        if self._python_only_retry or self.repair is not None or self.review_only_retry:
+            summary = ('Python 静态复核仍有可能未定义的引用，请人工核对。' if uncertain
+                       else 'Python 静态复核仍有编译错误，未通过校验。')
+            return VerifyOutcome(accepted=False, error_code='WORKBENCH_UNVERIFIED', final_text=reviewed(summary))
+        self._python_only_retry = True
+        bullets = '\n'.join(f'- {issue.note}' for issue in list(issues.values())[:4])
         extra = f'\n另有 {len(issues) - 4} 个文件存在静态问题。' if len(issues) > 4 else ''
         summary = 'Python 静态复核发现本轮写入存在语法或未定义引用问题，尚未通过校验。'
         feedback = (
             f'{summary}\n{bullets}{extra}\n'
-            '请先用 read_file 核对对应报错位置，仅修复上述 Python 文件中的语法或导入/定义遗漏，'
-            '不要修改其他无关文件，不要重复已成功的变更。若某项属于有意设计或用户取消写入，请如实说明。'
+            '请先单独调用 read_file 读取报错行，收到结果后再用 edit_file 或 multi_edit 局部修复。'
+            '每个报错文件只允许一次修复，整文件写入前必须完整读取。若文件已变化，请停止。'
+            '若引用由运行时注入，请明确说明不确定性，不要猜测补写。'
         )
         return VerifyOutcome(
             accepted=False,
