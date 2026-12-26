@@ -20,6 +20,10 @@ _IGNORE = re.compile(r'示例|样例|假设|仅供参考|只读|不要执行|不
                      r'\b(?:example|sample|review only|read.only|do not execute)\b', re.I)
 _DISCUSS = re.compile(r'分析|评估|评审|审核|审查|解释|翻译|总结|校对|是否|[?？]|'
                       r'\b(?:review|evaluate|translate|summarize|discuss|analyze|assess)\b', re.I)
+_ACTION_HEADING = re.compile(
+    r'(?:请(?:帮我)?\s*)?(?:先\s*)?分析\s*(?:并且?|(?:[，,]\s*)?再)\s*(?:完成|执行)\s*'
+    r'(?:下列|以下|下面(?:的)?)\s*(?:任务|事项|操作)\s*[:：]?'
+)
 _ACTIONS = {
     '读取': r'读取|阅读|\bread\b',
     '新建': r'新建|创建|\bcreate\b',
@@ -76,6 +80,7 @@ def _items(prompt: str) -> tuple[tuple[_Item, ...], int]:
     plain = []
     seen = set()
     has_command = False
+    action_heading = False
     for raw in prompt.splitlines():
         line = raw.strip()
         if fence:
@@ -94,8 +99,15 @@ def _items(prompt: str) -> tuple[tuple[_Item, ...], int]:
         if not match:
             if re.fullmatch(r'(?:请)?(?:不要|不用|无需|暂不)(?:提交|推送|打包)(?:代码)?[。！!]*', line):
                 continue
-            if _IGNORE.search(line) or _NON_ACTION.search(line) or _DISCUSS.search(line):
+            # Only exempt a standalone action heading followed by explicit rows.
+            # Additional prose can narrow the request back to discussion or read-only work.
+            if action_heading or _IGNORE.search(line) or _NON_ACTION.search(line):
                 return (), 0
+            if _DISCUSS.search(line):
+                if ordinal or plain or not _ACTION_HEADING.fullmatch(line):
+                    return (), 0
+                action_heading = True
+                continue
             plain.append(line)
             continue
         ordinal += 1
