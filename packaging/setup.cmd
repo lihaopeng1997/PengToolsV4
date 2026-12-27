@@ -17,6 +17,12 @@ if not exist "%app_exe%" (
 )
 
 if not exist "%app_dir%data" mkdir "%app_dir%data"
+if not exist "%app_dir%data\" (
+    echo 无法创建数据目录，请检查写入权限及是否存在同名文件。
+    echo "%app_dir%data"
+    pause
+    exit /b 2
+)
 
 echo 程序目录：%app_dir%
 echo 数据目录：%app_dir%data
@@ -27,3 +33,4 @@ echo           必须保留 PengToolsHub\data 文件夹（里面是你的需求�
 echo.
 pause
 endlocal
+exit /b 0
