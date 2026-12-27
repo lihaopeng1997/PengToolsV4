@@ -41,8 +41,10 @@ from tools.personal_knowledge import (
     search_entries_detailed,
     update_entry_index,
     workbook_display_name,
+    workbook_display_value,
     workbook_group,
     workbook_header_row_index,
+    workbook_sensitive_columns,
     workbook_visible_row_indexes,
 )
 from ui.confirm_dialog import confirm_action, show_info, show_success, show_warning
@@ -324,6 +326,7 @@ class KnowledgeTab(QWidget):
         self._hidden_columns: dict[str, set[int]] = {}
         self._highlighted_cells: list[tuple[QTableWidgetItem, QBrush]] = []
         self._all_workbook_rows: list[list[str]] = []
+        self._sensitive_columns: set[int] = set()
         self._filtered_source_rows: list[int] = []
         self._workbook_rows: list[list[str]] = []
         self._workbook_row_map: list[int] = []
@@ -675,7 +678,7 @@ class KnowledgeTab(QWidget):
         formula_layout.addWidget(self.cell_ref_badge)
 
         self.cell_formula_edit = QLineEdit()
-        self.cell_formula_edit.setPlaceholderText('点击单元格在此查看完整内容；可直接修改并回车保存，或双击表格快速复制')
+        self.cell_formula_edit.setPlaceholderText('敏感内容默认隐藏，按 F2 查看或编辑，双击复制原值')
         self.cell_formula_edit.setFixedHeight(26)
         self.cell_formula_edit.textEdited.connect(self._on_formula_edited)
         self.cell_formula_edit.returnPressed.connect(self._save_formula_edit)
@@ -683,7 +686,7 @@ class KnowledgeTab(QWidget):
 
         self.formula_copy_btn = QPushButton('复制')
         apply_button(self.formula_copy_btn, 'ghost', compact=True)
-        self.formula_copy_btn.setToolTip('复制当前选中单元格完整内容')
+        self.formula_copy_btn.setToolTip('复制当前单元格的原始内容，包括已遮罩的值')
         self.formula_copy_btn.clicked.connect(self._copy_table_cell_action)
         formula_layout.addWidget(self.formula_copy_btn)
 
@@ -1346,7 +1349,7 @@ class KnowledgeTab(QWidget):
 
     @staticmethod
     def _display_workbook_rows(entry):
-        return plaintext_workbook_rows(entry)
+        return masked_workbook_rows(entry)
 
     def _show_workbook(self, entry, *, reset_page: bool = True):
         self._all_workbook_rows = plaintext_workbook_rows(entry)
@@ -1357,23 +1360,18 @@ class KnowledgeTab(QWidget):
         self._rebuild_workbook_view(reset_page=reset_page)
 
     def _populate_filter_columns(self, entry):
+        self._sensitive_columns = workbook_sensitive_columns(entry)
         rows = self._all_workbook_rows
         column_count = max(
             int(entry.get('column_count') or 0),
             max((len(r) for r in rows[:200]), default=0),
         )
-        header_idx = workbook_header_row_index(entry)
-        header_row = rows[header_idx] if (header_idx is not None and header_idx < len(rows)) else []
-
         self.filter_column.blockSignals(True)
         prev_data = self.filter_column.currentData()
         self.filter_column.clear()
         self.filter_column.addItem('全部列', -1)
         for col in range(column_count):
-            letter = self._column_name(col)
-            title = str(header_row[col]).strip() if col < len(header_row) else ''
-            label = f'{letter} · {title}' if title else letter
-            self.filter_column.addItem(label, col)
+            self.filter_column.addItem(self._column_display_label(entry, col), col)
         restore_idx = self.filter_column.findData(prev_data)
         self.filter_column.setCurrentIndex(restore_idx if restore_idx >= 0 else 0)
         self.filter_column.blockSignals(False)
@@ -1469,7 +1467,6 @@ class KnowledgeTab(QWidget):
             return
         rows_all = self._all_workbook_rows
         header_idx = workbook_header_row_index(entry)
-        header_row = rows_all[header_idx] if (header_idx is not None and header_idx < len(rows_all)) else []
         column_count = max(
             int(entry.get('column_count') or 0),
             max((len(r) for r in rows_all[:200]), default=0),
@@ -1492,7 +1489,11 @@ class KnowledgeTab(QWidget):
         end = min(total_filtered, start + page_size)
         page_src_rows = self._filtered_source_rows[start:end]
         self._workbook_row_map = page_src_rows
-        self._workbook_rows = [rows_all[idx] for idx in page_src_rows]
+        # 仅构建当前页的展示值，原文供编辑、复制及已确认的导出使用。
+        self._workbook_rows = [
+            [workbook_display_value(text, col, self._sensitive_columns) for col, text in enumerate(rows_all[idx])]
+            for idx in page_src_rows
+        ]
 
         paginated = total_pages > 1
         self.page_prev_btn.setVisible(paginated)
@@ -1519,9 +1520,7 @@ class KnowledgeTab(QWidget):
                 sort_accent = QColor('#4F46E5')
 
             for col in range(column_count):
-                letter = self._column_name(col)
-                val = str(header_row[col]).strip() if col < len(header_row) else ''
-                base_label = f'{letter} · {val}' if val else letter
+                base_label = self._column_display_label(entry, col)
                 if col == sort_col and sort_dir != 0:
                     arrow = ' ↑' if sort_dir > 0 else ' ↓'
                     h_item = QTableWidgetItem(base_label + arrow)
@@ -1546,7 +1545,7 @@ class KnowledgeTab(QWidget):
                 banner_bg = QColor('#EEF0FF')
 
             for disp_row, src_idx in enumerate(page_src_rows):
-                row_vals = rows_all[src_idx]
+                row_vals = self._workbook_rows[disp_row]
                 is_banner = header_idx is not None and src_idx < header_idx
                 for col in range(column_count):
                     val = str(row_vals[col]) if col < len(row_vals) else ''
@@ -1920,7 +1919,7 @@ class KnowledgeTab(QWidget):
     def _focus_or_edit_current_cell(self):
         if self._formula_cell is None and (self.table_view.currentRow() < 0 or self.table_view.currentColumn() < 0):
             return
-        if self._formula_multiline:
+        if self._formula_multiline or self.cell_formula_edit.isReadOnly():
             self._edit_table_cell()
         else:
             self.cell_formula_edit.setFocus()
@@ -1948,23 +1947,25 @@ class KnowledgeTab(QWidget):
             if col >= len(cached):
                 cached.extend([''] * (col + 1 - len(cached)))
             cached[col] = new_value
-        if src_row in self._workbook_row_map:
+        self._persist_updated_entry(updated, reload_detail=False, refresh_list=False)
+        is_header = src_row == workbook_header_row_index(updated)
+        if is_header or workbook_sensitive_columns(updated) != self._sensitive_columns:
+            self._populate_filter_columns(updated)
+            self._render_workbook_page(preserve_layout=True)
+        elif src_row in self._workbook_row_map:
             disp_row = self._workbook_row_map.index(src_row)
+            self._workbook_rows[disp_row] = [
+                workbook_display_value(text, c, self._sensitive_columns)
+                for c, text in enumerate(self._all_workbook_rows[src_row])
+            ]
             item = self.table_view.item(disp_row, col)
             if item is not None:
-                item.setText(new_value)
-                item.setToolTip(new_value[:1200])
+                shown = self._workbook_rows[disp_row][col]
+                item.setText(shown)
+                item.setToolTip(shown[:1200])
                 if self.table_view._auto_wrap:
                     self.table_view.apply_row_heights()
-        elif src_row == workbook_header_row_index(updated):
-            letter = self._column_name(col)
-            title = new_value.strip()
-            h_item = self.table_view.horizontalHeaderItem(col)
-            if h_item is not None:
-                h_item.setText(f'{letter} · {title}' if title else letter)
-            self._populate_filter_columns(updated)
-
-        self._persist_updated_entry(updated, reload_detail=False, refresh_list=False)
+        self._load_formula_cell(src_row, col, is_header=is_header)
         cell_ref = f'{self._column_name(col)}{src_row + 1}'
         self.table_status.setText(f'✓ 已保存单元格 {cell_ref}')
 
@@ -2030,8 +2031,6 @@ class KnowledgeTab(QWidget):
         new_value = '' if decision['mode'] == 'clear' else editor.toPlainText()
         dialog.deleteLater()
         self._apply_cell_edit_in_place(src_row, column, new_value)
-        is_hdr = src_row == workbook_header_row_index(self._current)
-        self._load_formula_cell(src_row, column, is_header=is_hdr)
 
     def _insert_row_below(self, display_row: int):
         if not self._current or self._current.get('content_type') != 'workbook_sheet':
@@ -2050,6 +2049,7 @@ class KnowledgeTab(QWidget):
         v_scroll = self.table_view.verticalScrollBar().value()
         self._persist_updated_entry(updated, reload_detail=False, refresh_list=False)
         self._all_workbook_rows = plaintext_workbook_rows(updated)
+        self._populate_filter_columns(updated)
         self._rebuild_workbook_view(reset_page=False)
         self.table_view.verticalScrollBar().setValue(v_scroll)
         self.table_status.setText(f'✓ 已在第 {insert_pos + 1} 行插入空白行')
@@ -2076,6 +2076,7 @@ class KnowledgeTab(QWidget):
         v_scroll = self.table_view.verticalScrollBar().value()
         self._persist_updated_entry(updated, reload_detail=False, refresh_list=False)
         self._all_workbook_rows = plaintext_workbook_rows(updated)
+        self._populate_filter_columns(updated)
         self._rebuild_workbook_view(reset_page=False)
         self.table_view.verticalScrollBar().setValue(v_scroll)
         self.table_status.setText(f'✓ 已删除第 {src_row + 1} 行')
@@ -2104,14 +2105,14 @@ class KnowledgeTab(QWidget):
         has_hidden = bool(self._hidden_rows.get(eid) or self._hidden_columns.get(eid))
 
         menu = QMenu(self)
-        menu.addAction('复制单元格（双击）', lambda: self._copy_table_cell(row, col))
+        menu.addAction('复制原值（双击）', lambda: self._copy_table_cell(row, col))
         if selected_count > 1:
             menu.addAction(f'复制选中区域 ({selected_count} 格 · Ctrl+C)', self._copy_selected_cells)
         menu.addAction('复制整行', lambda: self._copy_row_at(row))
         menu.addSeparator()
 
         menu.addAction('编辑单元格 (F2)', self._edit_table_cell)
-        if cell_val.strip():
+        if cell_val.strip() and workbook_display_value(cell_val, col, self._sensitive_columns) != WORKBOOK_MASK:
             short_v = cell_val.strip().replace('\n', ' ')
             if len(short_v) > 20:
                 short_v = short_v[:19] + '…'
@@ -2205,15 +2206,7 @@ class KnowledgeTab(QWidget):
 
     def _copy_table_cell(self, row: int, column: int):
         if 0 <= row < len(self._workbook_row_map) and 0 <= column < self.table_view.columnCount():
-            value = self._source_cell(row, column)
-            QApplication.clipboard().setText(value)
-            preview = ' '.join(str(value or '').split())
-            if len(preview) > 48:
-                preview = preview[:47] + '…'
-            cell_ref = f'{self._column_name(column)}{self._source_row_index(row) + 1}'
-            toast = f'✓ 已复制 ({cell_ref})：{preview}' if preview else f'✓ 已复制空单元格 ({cell_ref})'
-            QToolTip.showText(QCursor.pos(), toast, self.table_view)
-            self.table_status.setText(toast)
+            self._copy_source_cell(self._source_row_index(row), column)
 
     def _copy_selected_cells(self):
         if self._selected_header_col is not None and self._current and self._current.get('content_type') == 'workbook_sheet':
@@ -2902,7 +2895,11 @@ class KnowledgeTab(QWidget):
         self._formula_multiline = '\n' in val
         self._formula_dirty = False
         self.cell_formula_edit.blockSignals(True)
-        if self._formula_multiline:
+        if workbook_display_value(val, col, self._sensitive_columns, header=is_header) == WORKBOOK_MASK:
+            self.cell_formula_edit.setText(WORKBOOK_MASK)
+            self.cell_formula_edit.setReadOnly(True)
+            self.cell_formula_edit.setToolTip('敏感内容已隐藏，按 F2 查看或编辑原值')
+        elif self._formula_multiline:
             self.cell_formula_edit.setText(val.replace('\r\n', '\n').replace('\n', ' ↵ '))
             self.cell_formula_edit.setReadOnly(True)
             self.cell_formula_edit.setToolTip(val + '\n\n（含换行内容，请点右侧「多行编辑」或按 F2 修改）')
@@ -2928,11 +2925,7 @@ class KnowledgeTab(QWidget):
         sort_note = self._current_sort_summary(self._current)
         if hdr_idx is not None and 0 <= hdr_idx < len(self._all_workbook_rows):
             self._load_formula_cell(hdr_idx, column, is_header=True)
-            hdr_text = (
-                str(self._all_workbook_rows[hdr_idx][column]).strip()
-                if column < len(self._all_workbook_rows[hdr_idx]) else ''
-            )
-            label_part = f'（表头：{hdr_text}）' if hdr_text else ''
+            label_part = f'（表头：{self._column_display_label(self._current, column)}）'
             if keep_sort_status and sort_note:
                 self.table_status.setText(f'显示 {len(self._filtered_source_rows):,} 行 · {sort_note}')
             else:
@@ -2954,11 +2947,8 @@ class KnowledgeTab(QWidget):
             else ''
         )
         QApplication.clipboard().setText(value)
-        preview = ' '.join(value.split())
-        if len(preview) > 48:
-            preview = preview[:47] + '…'
         cell_ref = f'{self._column_name(col)}{src_row + 1}'
-        toast = f'✓ 已复制 ({cell_ref})：{preview}' if preview else f'✓ 已复制空单元格 ({cell_ref})'
+        toast = f'✓ 已复制 {cell_ref} 的原值' if value else f'✓ 已复制空单元格 {cell_ref}'
         QToolTip.showText(QCursor.pos(), toast, self.table_view)
         self.table_status.setText(toast)
 
@@ -3000,7 +2990,7 @@ class KnowledgeTab(QWidget):
         hdr_idx = workbook_header_row_index(entry)
         title = ''
         if hdr_idx is not None and 0 <= hdr_idx < len(rows_all) and col < len(rows_all[hdr_idx]):
-            title = str(rows_all[hdr_idx][col]).strip()
+            title = workbook_display_value(rows_all[hdr_idx][col].strip(), col, self._sensitive_columns, header=True)
         return f'{letter} · {title}' if title else letter
 
     def _current_sort_summary(self, entry: dict | None) -> str:

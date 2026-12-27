@@ -1280,7 +1280,7 @@ class QuickPanel(QWidget):
             item = QListWidgetItem(self._learning_item_label(entry))
             item.setData(Qt.ItemDataRole.UserRole, entry)
             item.setSizeHint(QSize(0, 42))
-            tooltip = self._learning_entry_text(entry)[:800]
+            tooltip = self._learning_entry_text(entry, limit=800)
             if tooltip:
                 item.setToolTip(tooltip)
             self.learn_list.addItem(item)
@@ -1309,16 +1309,26 @@ class QuickPanel(QWidget):
         return f'{title}\n{file_type} · {category} · {source}{pin_tag}'
 
     @staticmethod
-    def _learning_entry_text(entry: dict | None) -> str:
+    def _learning_entry_text(entry: dict | None, *, limit: int | None = None) -> str:
         if not entry:
             return ''
         if entry.get('content_type') == 'workbook_sheet':
-            rows = entry.get('rows') or []
-            return '\n'.join(
-                '\t'.join('' if cell is None else str(cell) for cell in (row or []))
-                for row in rows
-            )
-        return str(entry.get('content') or '')
+            from tools.personal_knowledge import workbook_display_value, workbook_header_row_index, workbook_sensitive_columns
+            columns = workbook_sensitive_columns(entry)
+            header = workbook_header_row_index(entry)
+            lines = []
+            size = 0
+            for index, row in enumerate(entry.get('rows') or []):
+                line = '\t'.join(
+                    workbook_display_value('' if cell is None else str(cell), col, columns, header=index == header)
+                    for col, cell in enumerate(row or [])
+                )
+                lines.append(line)
+                size += len(line) + 1
+                if limit is not None and size > limit:
+                    break
+            return '\n'.join(lines)[:limit]
+        return str(entry.get('content') or '')[:limit]
 
     def _show_learning_entry(self, current, _previous=None):
         entry = current.data(Qt.ItemDataRole.UserRole) if current else None

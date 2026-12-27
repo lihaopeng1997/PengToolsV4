@@ -44,8 +44,9 @@ SENSITIVE_PATTERN = re.compile(
 )
 WORKBOOK_MASK = '••••••'
 _SENSITIVE_COLUMN = re.compile(
-    r'(?i)token|secret|authorization|api[\s_-]*key|private[\s_-]*key|credential|jwt|口令|令牌|密钥|凭证'
+    r'token|secret|authorization|api[\s_-]*key|private[\s_-]*key|credential|jwt|口令|令牌|密钥|凭证', re.I
 )
+_SENSITIVE_ASSIGNMENT = re.compile(rf'''(?:{_SENSITIVE_COLUMN.pattern})['"]?\s*[:=：]''', re.I)
 
 
 def plaintext_workbook_rows(entry):
@@ -54,8 +55,8 @@ def plaintext_workbook_rows(entry):
     return [['' if value is None else str(value) for value in (row or [])] for row in rows]
 
 
-def masked_workbook_rows(entry):
-    """Project stored rows with sensitive cells masked (used for export confirmation checks)."""
+def workbook_sensitive_columns(entry):
+    """从有效表头、历史表头和首个非空行识别敏感列。"""
     rows = entry.get('rows') or []
     headers = set(entry.get('header_rows') or [])
     header_idx = workbook_header_row_index(entry)
@@ -64,16 +65,31 @@ def masked_workbook_rows(entry):
     first = next((index for index, row in enumerate(rows) if any(row)), None)
     if first is not None:
         headers.add(first)
-    columns = {
+    return {
         column
-        for index, row in enumerate(rows) if index in headers
-        for column, value in enumerate(row)
+        for index in headers if isinstance(index, int) and 0 <= index < len(rows)
+        for column, value in enumerate(rows[index])
         if SENSITIVE_PATTERN.search(_cell_text(value)) or _SENSITIVE_COLUMN.search(_cell_text(value))
     }
+
+
+def workbook_display_value(text, column, sensitive_columns, *, header=False):
+    if not text:
+        return text
+    if header and (SENSITIVE_PATTERN.fullmatch(text.strip()) or _SENSITIVE_COLUMN.fullmatch(text.strip())):
+        return text
+    if column in sensitive_columns or SENSITIVE_PATTERN.search(text) or _SENSITIVE_ASSIGNMENT.search(text):
+        return WORKBOOK_MASK
+    return text
+
+
+def masked_workbook_rows(entry):
+    """Project stored rows with sensitive cells masked (used for export confirmation checks)."""
+    columns = workbook_sensitive_columns(entry)
     return [
-        [WORKBOOK_MASK if text and (column in columns or SENSITIVE_PATTERN.search(text))
-         else text for column, text in enumerate(map(_cell_text, row))]
-        for row in rows
+        [workbook_display_value(_cell_text(value), column, columns)
+         for column, value in enumerate(row)]
+        for row in entry.get('rows') or []
     ]
 
 
@@ -1133,7 +1149,7 @@ def _meta_term_match_level(rec: dict, term: str) -> tuple[str, int]:
     return best_key, best_score
 
 
-def _format_row_snippet(row: list[str], header_row: list[str], terms: list[str], max_len: int = 86) -> str:
+def _format_row_snippet(row: list[str], header_row: list[str], terms: list[str], sensitive_columns, max_len: int = 86) -> str:
     """Build a readable compact snippet highlighting the matched cells in a spreadsheet row."""
     matched_parts: list[str] = []
     fallback_parts: list[str] = []
@@ -1141,9 +1157,11 @@ def _format_row_snippet(row: list[str], header_row: list[str], terms: list[str],
         val = str(cell or '').strip()
         if not val:
             continue
-        col_name = str(header_row[idx]).strip() if idx < len(header_row) else ''
-        piece = f'{col_name}: {val}' if col_name and col_name != val else val
         low = val.casefold()
+        val = workbook_display_value(val, idx, sensitive_columns)
+        col_name = str(header_row[idx]).strip() if idx < len(header_row) else ''
+        col_name = workbook_display_value(col_name, idx, sensitive_columns, header=True)
+        piece = f'{col_name}: {val}' if col_name and col_name != val else val
         if any(t in low for t in terms):
             matched_parts.append(piece)
         elif len(fallback_parts) < 3:
@@ -1216,7 +1234,7 @@ def score_entry_match(entry: dict, query: str) -> dict | None:
                         exact_row_hits += 1
             if matched_rows:
                 score += 120 + min(140, len(matched_rows) * 12) + (60 if exact_row_hits else 0)
-                snippet = _format_row_snippet(rows[matched_rows[0]], header_row, terms)
+                snippet = _format_row_snippet(rows[matched_rows[0]], header_row, terms, workbook_sensitive_columns(entry))
             else:
                 snippet = f"工作表：{entry.get('sheet_name') or ''}（{max(0, len(rows) - (1 if header_idx is not None else 0))} 行）"
             return {
@@ -1252,7 +1270,7 @@ def score_entry_match(entry: dict, query: str) -> dict | None:
         score += (160 if exact_row_hits else 50) + min(150, len(matched_rows) * 12)
         if all_terms_single_row:
             score += 90
-        snippet = _format_row_snippet(rows[matched_rows[0]], header_row, unmatched_terms)
+        snippet = _format_row_snippet(rows[matched_rows[0]], header_row, unmatched_terms, workbook_sensitive_columns(entry))
         return {
             'entry': entry,
             'score': score,
