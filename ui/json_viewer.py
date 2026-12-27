@@ -18,7 +18,7 @@ from ui.field_metrics import size_line
 from ui.table_utils import autofit_columns
 from tools.json_viewer import (
     find_duplicate_json_keys, json_path_child, json_type_name, node_json_text,
-    node_value_text, parse_json_text,
+    JSON_TOKEN, layout_json_source, node_value_text, parse_json_text,
 )
 from ui.confirm_dialog import confirm_action, show_warning
 from ui.foldable_text_edit import FoldablePlainTextEdit
@@ -39,7 +39,6 @@ _TYPE_COL_DEFAULT = 88
 _VALUE_PREVIEW_MAX = 280
 _NODE_LIMIT = 20_000
 _NODE_ROLE = Qt.ItemDataRole.UserRole + 1
-_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[{}\[\]]|-Infinity|Infinity|NaN|true|false|null|[-+0-9.eE]+')
 _COLON = re.compile(r'\s*:')
 _NON_BMP = re.compile(r'[\U00010000-\U0010ffff]')
 _DECODER = json.JSONDecoder()
@@ -107,8 +106,10 @@ def _source_nodes(text, non_bmp):
     parents = []
     pending_key = None
     truncated = False
-    for token in _TOKEN.finditer(text):
+    for token in JSON_TOKEN.finditer(text):
         literal = token.group()
+        if literal in (',', ':'):
+            continue
         if literal in ('}', ']'):
             index = parents.pop()
             if index is not None:
@@ -137,7 +138,8 @@ def _source_nodes(text, non_bmp):
                 type_name, value_text = ('object' if literal == '{' else 'array'), ''
             else:
                 value = json.loads(literal)
-                type_name, value_text = json_type_name(value), node_value_text(value)
+                type_name = json_type_name(value)
+                value_text = literal if type_name == 'number' else node_value_text(value)
             index = len(nodes)
             nodes.append(_JsonNode(
                 parent_index, label, path, qt_position(start), token.start(),
@@ -471,13 +473,6 @@ class JsonViewer(QWidget):
         except RecursionError:
             return None, 'JSON 嵌套过深' if self.language == 'zh' else 'JSON nesting is too deep'
 
-    @staticmethod
-    def _formatted(data):
-        try:
-            return json.dumps(data, ensure_ascii=False, indent=2).replace('\u2028', '\\u2028').replace('\u2029', '\\u2029')
-        except RecursionError as exc:
-            raise ValueError('JSON 嵌套过深，无法格式化') from exc
-
     def set_text(self, text, auto_format=True):
         self._refresh_timer.stop()
         raw_text = str(text or '')
@@ -493,15 +488,8 @@ class JsonViewer(QWidget):
             elif len(raw_text) > _LARGE_JSON_FOLD_LIMIT:
                 # 超大文本默认保留原文不自动美化，避免主线程生成数十 MB 缩进文本冻结界面
                 pass
-            else:
-                try:
-                    raw_text = self._formatted(data)
-                except (ValueError, RecursionError):
-                    error = (
-                        'JSON 嵌套过深，已保留原文（无法自动格式化）'
-                        if self.language == 'zh' else
-                        'JSON nesting is too deep; kept raw text without auto-formatting'
-                    )
+            elif not find_duplicate_json_keys(raw_text, limit=1):
+                raw_text = layout_json_source(raw_text, compact=False)
         text = raw_text.replace('\r\n', '\n').replace('\r', '\n')
         self._setting_text = True
         try:
@@ -578,7 +566,7 @@ class JsonViewer(QWidget):
 
     def format_current(self):
         text = self._source if not self._refresh_timer.isActive() else self._editor_source()
-        data, error = self._parse(text)
+        _, error = self._parse(text)
         if error is not None:
             show_warning(self, 'PengTools JSON', error)
             return False
@@ -590,31 +578,25 @@ class JsonViewer(QWidget):
                 self,
                 '检测到重复键' if zh else 'Duplicate keys detected',
                 (
-                    f'当前 JSON 存在重复键（{preview}）。继续格式化将仅保留每个键最后一次出现的值，是否继续？'
+                    f'当前 JSON 存在重复键（{preview}）。格式化会保留所有同名字段，是否继续？'
                     if zh else
-                    f'Duplicate JSON keys found ({preview}). Formatting keeps only the last value per key. Continue?'
+                    f'Duplicate JSON keys found ({preview}). Formatting will keep all occurrences. Continue?'
                 ),
                 confirm_text='仍要格式化' if zh else 'Format anyway',
-                danger=True,
+                danger=False,
             )
             if not ok:
                 return False
-        try:
-            formatted = self._formatted(data)
-        except (ValueError, RecursionError) as exc:
-            msg = str(exc) if self.language == 'zh' else 'JSON nesting is too deep to format'
-            self.json_status.setText(msg)
-            show_warning(self, 'PengTools JSON', msg)
-            return False
+        formatted = layout_json_source(text, compact=False)
         return self.set_text(formatted, auto_format=False)
 
     def minify_current(self):
         text = self._source if not self._refresh_timer.isActive() else self._editor_source()
-        data, error = self._parse(text)
+        _, error = self._parse(text)
         if error is not None:
             show_warning(self, 'PengTools JSON', error)
             return False
-        compact = json.dumps(data, ensure_ascii=False, separators=(',', ':'))
+        compact = layout_json_source(text, compact=True)
         return self.set_text(compact, auto_format=False)
 
     def _fit_key_column(self):
@@ -851,7 +833,7 @@ class JsonViewer(QWidget):
 
     def _copy_item_value(self, item, _column=0):
         if item and self._nodes[item.data(0, _NODE_ROLE)].type_name not in ('object', 'array'):
-            self._copy_text(node_value_text(self._value_for_item(item)))
+            self._copy_text(self._nodes[item.data(0, _NODE_ROLE)].value_text)
 
     def _show_context_menu(self, position):
         item = self.tree.itemAt(position)
@@ -869,10 +851,13 @@ class JsonViewer(QWidget):
         chosen = menu.exec(self.tree.viewport().mapToGlobal(position))
         if self._items.get(index) is not item:
             return
-        if chosen is value_action:
-            self._copy_text(node_value_text(self._value_for_item(item)))
-        elif chosen is json_action:
-            self._copy_text(node_json_text(self._value_for_item(item)))
+        if chosen is value_action or chosen is json_action:
+            node = self._nodes[index]
+            if chosen is value_action and node.type_name not in ('object', 'array'):
+                self._copy_text(node.value_text)
+            else:
+                _, end = _DECODER.raw_decode(self._source, node.value_start)
+                self._copy_text(layout_json_source(self._source[node.value_start:end], compact=chosen is value_action))
         elif chosen is path_action:
             self._copy_text(item.data(0, Qt.ItemDataRole.UserRole))
         elif chosen is expand_action:

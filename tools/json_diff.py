@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from decimal import Decimal
 from difflib import SequenceMatcher
 import json
 from typing import Any
@@ -61,12 +62,13 @@ class JsonDiffResult:
         }
 
 
-def _canonical_sort_key(value: Any) -> str:
+def _canonical_sort_key(value: Any) -> tuple:
     """数组无序比较时的稳定排序键。"""
-    try:
-        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
-    except TypeError:
-        return str(value)
+    if isinstance(value, dict):
+        return 'object', tuple((key, _canonical_sort_key(value[key])) for key in sorted(value))
+    if isinstance(value, list):
+        return 'array', tuple(map(_canonical_sort_key, value))
+    return json_type_name(value), value
 
 
 def _normalize_for_compare(value: Any, *, ignore_array_order: bool) -> Any:
@@ -81,6 +83,8 @@ def _normalize_for_compare(value: Any, *, ignore_array_order: bool) -> Any:
 
 
 def _encode_scalar(value: Any) -> str:
+    if isinstance(value, Decimal):
+        return str(value)
     return json.dumps(value, ensure_ascii=False).replace('\u2028', '\\u2028').replace('\u2029', '\\u2029')
 
 
@@ -143,6 +147,10 @@ def _loose_scalar_key(value: Any) -> tuple[str, Any]:
         return ('null', None)
     if isinstance(value, bool):
         return ('scalar', 'true' if value else 'false')
+    if isinstance(value, Decimal):
+        if value == value.to_integral_value() and value.adjusted() < 1000:
+            return ('scalar', str(int(value)))
+        return ('scalar', str(value))
     if isinstance(value, (int, float)):
         if isinstance(value, float) and value.is_integer():
             return ('scalar', str(int(value)))
@@ -210,11 +218,11 @@ def compare_json_texts(
 ) -> JsonDiffResult:
     """解析并对比两份 JSON，返回格式化文本、结构化差异表及行/行内高亮元数据。"""
     try:
-        left_data = parse_json_text(left_text)
+        left_data = parse_json_text(left_text, exact_numbers=True, reject_duplicates=True)
     except ValueError as exc:
         raise JsonDiffError('left', f'左侧 {exc}') from exc
     try:
-        right_data = parse_json_text(right_text)
+        right_data = parse_json_text(right_text, exact_numbers=True, reject_duplicates=True)
     except ValueError as exc:
         raise JsonDiffError('right', f'右侧 {exc}') from exc
 
@@ -340,7 +348,10 @@ def _nearest_parent_line(pmap: dict[str, tuple[int, int]], path: str) -> int:
 def format_value_preview(value: Any, max_len: int = 120) -> str:
     if value is None:
         return 'null'
-    text = node_value_text(value)
+    if isinstance(value, (list, dict)):
+        text = ' '.join(line.strip() for line in format_json_with_paths(value, sort_keys=False)[0].split('\n'))
+    else:
+        text = str(value) if isinstance(value, Decimal) else node_value_text(value)
     if len(text) > max_len:
         return text[:max_len] + '…'
     return text

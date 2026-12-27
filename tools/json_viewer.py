@@ -2,16 +2,27 @@
 """JSON 查看器使用的纯逻辑，和 Qt 界面解耦以便回归测试。"""
 import json
 import re
+from decimal import Decimal, InvalidOperation
 
 
 _SIMPLE_KEY = re.compile(r'^[A-Za-z_$][A-Za-z0-9_$]*$')
+JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[{}\[\],:]|-Infinity|Infinity|NaN|true|false|null|[-+0-9.eE]+')
 
 
-def parse_json_text(text):
+def parse_json_text(text, *, exact_numbers=False, reject_duplicates=False):
     if not text or not text.strip():
         raise ValueError('JSON 内容为空')
     try:
-        return json.loads(text)
+        def unique_object(pairs):
+            obj = dict(pairs)
+            if len(obj) != len(pairs):
+                raise ValueError('JSON 存在重复键，请先确认每个同名字段的取值再对比')
+            return obj
+
+        return json.loads(text, parse_float=Decimal if exact_numbers else None,
+                          object_pairs_hook=unique_object if reject_duplicates else None)
+    except InvalidOperation as exc:
+        raise ValueError('JSON 数字超出可比较的范围') from exc
     except json.JSONDecodeError as exc:
         raise ValueError(f'JSON 格式错误：第 {exc.lineno} 行，第 {exc.colno} 列，{exc.msg}') from exc
     except RecursionError as exc:
@@ -42,6 +53,28 @@ def find_duplicate_json_keys(text, limit=10):
     except (json.JSONDecodeError, RecursionError, ValueError):
         return []
     return duplicates
+
+
+def layout_json_source(text: str, *, compact: bool) -> str:
+    """仅调整已校验 JSON 的结构空白，保留重复字段、数字原文和字符串转义。"""
+    parts = []
+    previous = ''
+    depth = 0
+    for match in JSON_TOKEN.finditer(text):
+        token = match.group()
+        if not compact:
+            closing = token in (']', '}')
+            if closing:
+                depth -= 1
+            if previous == ':':
+                parts.append(' ')
+            elif previous == ',' or (previous in ('[', '{')) != closing:
+                parts.append('\n' + '  ' * depth)
+            if token in ('[', '{'):
+                depth += 1
+        parts.append(token)
+        previous = token
+    return ''.join(parts).replace('\u2028', '\\u2028').replace('\u2029', '\\u2029')
 
 
 def format_json_text(text):
@@ -87,7 +120,7 @@ def json_type_name(value):
         return 'array'
     if isinstance(value, str):
         return 'string'
-    if isinstance(value, (int, float)):
+    if isinstance(value, (int, float, Decimal)):
         return 'number'
     return type(value).__name__
 

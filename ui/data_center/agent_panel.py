@@ -36,6 +36,7 @@ from PyQt6.QtWidgets import (
 
 from tools.data_center.contracts import AgentEvent
 from tools.data_center.sql_script import format_sql_with_semicolons
+from tools.sql_tool import normalize_sql_text
 from ui import layout_metrics as _lm
 from ui.chat_kit import ChatView, MessageBubble
 from ui.design_system import apply_button, apply_surface
@@ -1528,7 +1529,7 @@ class DataCenterAgentPanel(QWidget):
         formatted = format_sql_with_semicolons(raw_sql)
         if not formatted:
             return
-        key = " ".join(formatted.rstrip("; \t\r\n").split()).casefold()
+        key = normalize_sql_text(formatted, comparison=True)
         if not key or key in self._seen_sql_keys:
             return
         self._seen_sql_keys.add(key)

@@ -25,6 +25,7 @@ from copy import deepcopy
 from collections import Counter
 
 from tools.docx_template_registry import match_document_template
+from tools.sql_tool import normalize_sql_text, tokenize_sql_text
 
 try:
     from docx import Document
@@ -116,22 +117,20 @@ def _split_sql_list(text):
 
 def split_sql_statements(sql_content):
     """Split SQL at top-level semicolons while preserving quoted text."""
-    statements, start, in_string = [], 0, False
-    index = 0
-    while index < len(sql_content):
-        char = sql_content[index]
-        if char == "'" and in_string and index + 1 < len(sql_content) and sql_content[index + 1] == "'":
-            index += 2
-            continue
-        if char == "'":
-            in_string = not in_string
-        elif char == ";" and not in_string:
-            statement = sql_content[start:index].strip()
+    try:
+        tokens = tokenize_sql_text(sql_content)
+    except ValueError:
+        return [sql_content] if sql_content.strip() else []
+    statements, current = [], []
+    for kind, text in tokens:
+        if kind == 'PUNCT' and text == ';':
+            statement = ''.join(current).strip()
             if statement:
                 statements.append(statement + ";")
-            start = index + 1
-        index += 1
-    tail = sql_content[start:].strip()
+            current.clear()
+        else:
+            current.append(text)
+    tail = ''.join(current).strip()
     if tail:
         statements.append(tail if tail.endswith(";") else tail + ";")
     return statements
@@ -139,8 +138,7 @@ def split_sql_statements(sql_content):
 
 def normalize_sql_statement(statement):
     """Canonical representation used only for duplicate comparison."""
-    statement = re.sub(r"(?m)^\s*--[^\n]*(?:\n|$)", "", statement)
-    return re.sub(r"\s+", " ", statement.strip().rstrip(";")).casefold()
+    return normalize_sql_text(statement, comparison=True)
 
 
 def deduplicate_sql(sql_content):

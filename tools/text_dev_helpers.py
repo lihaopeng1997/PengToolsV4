@@ -46,14 +46,19 @@ def decode_url(text: str) -> str:
         raise TextHelperError(f'URL 解码失败：{exc}') from exc
 
 
-_UNICODE_ESCAPE_RE = re.compile(r'\\u([0-9a-fA-F]{4})')
+_UNICODE_ESCAPE_RE = re.compile(
+    r'\\u[dD][89aAbB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}'
+)
 
 
 def encode_unicode_escapes(text: str) -> str:
     out = []
     for ch in text or '':
         code = ord(ch)
-        if code > 127:
+        if code > 0xffff:
+            # JSON 的 ASCII 编码会将扩展平面字符写成一对 UTF-16 转义。
+            out.append(json.dumps(ch, ensure_ascii=True)[1:-1])
+        elif code > 127:
             out.append(f'\\u{code:04x}')
         else:
             out.append(ch)
@@ -62,7 +67,12 @@ def encode_unicode_escapes(text: str) -> str:
 
 def decode_unicode_escapes(text: str) -> str:
     def repl(match):
-        return chr(int(match.group(1), 16))
+        escape = match.group()
+        if len(escape) == 12:
+            return json.loads('"' + escape + '"')
+        code = int(escape[2:], 16)
+        # 不完整的代理对保留原文，避免把孤立代理码写入 Qt 文本控件。
+        return escape if 0xd800 <= code <= 0xdfff else chr(code)
 
     # 仅替换 \uXXXX；普通反斜杠保留
     return _UNICODE_ESCAPE_RE.sub(repl, text or '')

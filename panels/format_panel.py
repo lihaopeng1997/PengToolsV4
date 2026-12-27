@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import os
-import re
 
 from PyQt6.QtCore import QBuffer, QIODevice, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont, QImage, QPixmap
@@ -20,7 +19,7 @@ from tools.media_base64 import (
     format_media_base64_output,
 )
 from tools.sql_tool import (
-    deduplicate_sql_statements, split_statements, strip_comments,
+    deduplicate_sql_statements, normalize_sql_text, split_statements, strip_comments,
     validate_oracle_sql_detailed,
 )
 from tools.text_dev_helpers import (
@@ -40,15 +39,8 @@ from ui.xml_workspace import XmlWorkspace
 
 
 def _compact_sql(sql: str) -> str:
-    """压缩为单行：去注释后折叠空白，语句间保留分号。"""
-    clean = strip_comments(sql or '')
-    stmts = split_statements(clean)
-    parts = []
-    for stmt in stmts:
-        one = re.sub(r'\s+', ' ', stmt).strip()
-        if one:
-            parts.append(one if one.endswith(';') else one + ';')
-    return ' '.join(parts)
+    """只压缩引号外的空白，字面量中的换行原样保留。"""
+    return normalize_sql_text(sql or '', comparison=False)
 
 
 def _pretty_sql(sql: str) -> str:
@@ -576,6 +568,7 @@ class _MediaEncodeWorker(QThread):
     def __init__(self, path: str, parent=None):
         super().__init__(parent)
         self._path = path
+        self.superseded = False
 
     def run(self):
         try:
@@ -945,7 +938,7 @@ class _MediaBase64Tab(QWidget):
             except Exception as exc:
                 show_warning(self, 'PengTools', str(exc))
             return
-        if self._worker is not None and self._worker.isRunning():
+        if self._worker is not None:
             return
         self.pick_btn.setEnabled(False)
         self.status_lbl.setText(f'正在编码 {os.path.basename(path)}（{format_byte_size(fsize)}）…' if zh else f'Encoding {os.path.basename(path)}…')
@@ -957,13 +950,16 @@ class _MediaBase64Tab(QWidget):
         worker.start()
 
     def _on_worker_done(self, result: MediaBase64Result):
-        self._worker = None
+        worker, self._worker = self._worker, None
         self.pick_btn.setEnabled(True)
-        self._apply_encode_result(result)
+        if worker is not None and not worker.superseded:
+            self._apply_encode_result(result)
 
     def _on_worker_failed(self, err: str):
-        self._worker = None
+        worker, self._worker = self._worker, None
         self.pick_btn.setEnabled(True)
+        if worker is None or worker.superseded:
+            return
         self.status_lbl.setText('')
         show_warning(self, 'PengTools', err)
 
@@ -1004,6 +1000,8 @@ class _MediaBase64Tab(QWidget):
             show_warning(self, 'PengTools', str(exc))
 
     def _apply_encode_result(self, res: MediaBase64Result):
+        if self._worker is not None:
+            self._worker.superseded = True
         self._current_result = res
         self._decoded_bytes = res.raw_bytes
         self._decoded_ext = res.ext
@@ -1108,6 +1106,7 @@ class _MediaBase64Tab(QWidget):
 
     def _on_editor_text_changed(self):
         # 用户手动粘贴或修改文本后，以编辑器内容为准
+        self._invalidate_media()
         self._output_truncated = False
         self.trunc_banner.hide()
         text = self.b64_edit.toPlainText()
@@ -1120,12 +1119,12 @@ class _MediaBase64Tab(QWidget):
     def _decode_from_editor(self):
         zh = self.language == 'zh'
         source_text = self._full_output_text if self._output_truncated else self.b64_edit.toPlainText()
+        self._invalidate_media()
         try:
             decoded = decode_base64_to_media(source_text)
         except Exception as exc:
             show_warning(self, 'PengTools', str(exc))
             return
-        self._current_result = None
         self._decoded_bytes = decoded.raw_bytes
         self._decoded_ext = decoded.ext
         self._decoded_mime = decoded.mime
@@ -1179,7 +1178,8 @@ class _MediaBase64Tab(QWidget):
             show_error(self, 'PengTools', str(exc))
 
     def _save_restored_file(self):
-        if not self._decoded_bytes:
+        content = self._decoded_bytes
+        if not content:
             return
         zh = self.language == 'zh'
         from tools.dialog_paths import get_dialog_start_dir, remember_dialog_path
@@ -1196,12 +1196,12 @@ class _MediaBase64Tab(QWidget):
             f'Media (*{ext});;All Files (*)',
             language=self.language,
         )
-        if not path:
+        if not path or content is not self._decoded_bytes:
             return
         remember_dialog_path('format_media_base64_save', path)
         try:
             with open(path, 'wb') as stream:
-                stream.write(self._decoded_bytes)
+                stream.write(content)
             show_info(
                 self,
                 '保存成功' if zh else 'Saved',
@@ -1212,13 +1212,21 @@ class _MediaBase64Tab(QWidget):
         except OSError as exc:
             show_error(self, 'PengTools', str(exc))
 
-    def _clear_all(self):
+    def _invalidate_media(self):
+        if self._worker is not None:
+            self._worker.superseded = True
         self._current_result = None
         self._decoded_bytes = b''
         self._decoded_ext = '.bin'
         self._decoded_mime = ''
-        self._source_path = ''
         self._preview_pixmap = None
+        self.save_media_btn.setEnabled(False)
+        self.status_lbl.setText('')
+        self._show_empty_drop_state()
+
+    def _clear_all(self):
+        self._invalidate_media()
+        self._source_path = ''
         self._full_output_text = ''
         self._output_truncated = False
         self.trunc_banner.hide()
@@ -1227,10 +1235,7 @@ class _MediaBase64Tab(QWidget):
         self.b64_edit.blockSignals(False)
         self.copy_b64_btn.setEnabled(False)
         self.export_txt_btn.setEnabled(False)
-        self.save_media_btn.setEnabled(False)
         self.stats_lbl.setText('')
-        self.status_lbl.setText('')
-        self._show_empty_drop_state()
 
 
 class FormatToolsPanel(QWidget):

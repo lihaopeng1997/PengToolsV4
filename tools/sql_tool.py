@@ -129,7 +129,11 @@ def _canonical_sql_statement(statement):
     return ''.join(result).strip()
 
 
-def _tokenize_sql_for_format(raw: str):
+_SQL_QUOTE_KINDS = {"'": 'SQUOTE_STR', '"': 'DQUOTE_IDENT', '`': 'BACKTICK_IDENT', '[': 'BRACKET_IDENT'}
+
+
+def tokenize_sql_text(raw: str):
+    """按原文切分展示用 SQL；引号或注释未闭合时交给调用方保留原文。"""
     tokens = []
     i = 0
     n = len(raw)
@@ -142,7 +146,7 @@ def _tokenize_sql_for_format(raw: str):
         if ch == '-' and nxt == '-':
             start = i
             i += 2
-            while i < n and raw[i] != '\n':
+            while i < n and raw[i] not in '\r\n':
                 i += 1
             if i < n and raw[i] == '\n':
                 i += 1
@@ -158,61 +162,42 @@ def _tokenize_sql_for_format(raw: str):
                     i += 2
                     break
                 i += 1
+            else:
+                raise ValueError('Unclosed SQL comment')
             tokens.append(('BLOCK_COMMENT', raw[start:i]))
             continue
 
-        # 单引号字符串 '...'
-        if ch == "'":
+        # Oracle q'[...]' / nq'{...}' 内部允许单引号和分号。
+        if ch.lower() in ('q', 'n') and (i == 0 or not (raw[i - 1].isalnum() or raw[i - 1] in '_$#')):
+            quote = i + (2 if raw[i:i + 2].lower() == 'nq' else 1)
+            if (ch.lower() == 'q' or quote == i + 2) and quote + 1 < n and raw[quote] == "'":
+                opening = raw[quote + 1]
+                closing = {'[': ']', '{': '}', '(': ')', '<': '>'}.get(opening, opening)
+                end = raw.find(closing + "'", quote + 2)
+                if end < 0:
+                    raise ValueError('Unclosed SQL literal')
+                tokens.append(('SQUOTE_STR', raw[i:end + 2]))
+                i = end + 2
+                continue
+
+        if ch in _SQL_QUOTE_KINDS:
+            closing = ']' if ch == '[' else ch
             start = i
             i += 1
             while i < n:
-                if raw[i] == "'":
-                    if i + 1 < n and raw[i + 1] == "'":
+                if raw[i] == closing:
+                    if raw[i - 1] == '\\':
+                        # 未指定 MySQL 转义模式时，反斜杠后的引号含义不确定。
+                        raise ValueError('Ambiguous SQL quote')
+                    if i + 1 < n and raw[i + 1] == closing:
                         i += 2
                         continue
                     i += 1
                     break
                 i += 1
-            tokens.append(('SQUOTE_STR', raw[start:i]))
-            continue
-
-        # 双引号标识符 "..."
-        if ch == '"':
-            start = i
-            i += 1
-            while i < n:
-                if raw[i] == '"':
-                    if i + 1 < n and raw[i + 1] == '"':
-                        i += 2
-                        continue
-                    i += 1
-                    break
-                i += 1
-            tokens.append(('DQUOTE_IDENT', raw[start:i]))
-            continue
-
-        # MySQL 反引号标识符 `...`
-        if ch == '`':
-            start = i
-            i += 1
-            while i < n:
-                if raw[i] == '`':
-                    i += 1
-                    break
-                i += 1
-            tokens.append(('BACKTICK_IDENT', raw[start:i]))
-            continue
-
-        # 方括号标识符 [...]
-        if ch == '[':
-            start = i
-            i += 1
-            while i < n:
-                if raw[i] == ']':
-                    i += 1
-                    break
-                i += 1
-            tokens.append(('BRACKET_IDENT', raw[start:i]))
+            else:
+                raise ValueError('Unclosed SQL quote')
+            tokens.append((_SQL_QUOTE_KINDS[ch], raw[start:i]))
             continue
 
         # 绑定变量（例如 :policyNo, :1, :dept_id）
@@ -254,7 +239,7 @@ def _tokenize_sql_for_format(raw: str):
             continue
 
         # 标点符号
-        if ch in (',', ';', '(', ')', ':', '.'):
+        if ch in (',', ';', '(', ')', ':', '.', ']'):
             tokens.append(('PUNCT', ch))
             i += 1
             continue
@@ -272,6 +257,41 @@ def _tokenize_sql_for_format(raw: str):
             i += 1
         tokens.append(('WORD', raw[start:i]))
     return tokens
+
+
+def normalize_sql_text(sql: str, *, comparison: bool) -> str:
+    """仅供文本整理和重复比较。引号内容、标识符和数据库提示保持原样。"""
+    try:
+        tokens = tokenize_sql_text(sql)
+    except ValueError:
+        return sql
+    result = []
+    space = False
+    for kind, text in tokens:
+        if kind == 'WS':
+            space = True
+            continue
+        if kind in ('LINE_COMMENT', 'BLOCK_COMMENT') and not comparison:
+            if text.startswith('--+'):
+                # 行提示必须保留换行，不能把下一行拼进注释。
+                return sql
+            if not text.upper().startswith(('/*+', '/*!', '/*M!')):
+                space = True
+                continue
+        if kind == 'PUNCT' and text == ';':
+            if result and result[-1] != ';':
+                result.append(';')
+            space = True
+            continue
+        if result and space:
+            result.append(' ')
+        result.append(text.casefold() if comparison and kind in ('WORD', 'BIND_VAR') else text)
+        space = False
+    if comparison:
+        return ''.join(result).removesuffix(';')
+    if result and result[-1] != ';':
+        result.append(';')
+    return ''.join(result)
 
 
 _MAJOR_CLAUSES = {
@@ -319,7 +339,7 @@ def format_sql(sql: str) -> str:
     if not sql or not str(sql).strip():
         return sql or ''
     try:
-        raw_tokens = _tokenize_sql_for_format(str(sql))
+        raw_tokens = tokenize_sql_text(str(sql))
         if not raw_tokens:
             return sql
 
