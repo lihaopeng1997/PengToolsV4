@@ -145,23 +145,13 @@ class KeyValueEditor(QWidget):
 def _parse_pairs(text: str, mode: str) -> list[tuple[str, str]]:
     pairs: list[tuple[str, str]] = []
     for raw in str(text or '').splitlines():
-        line = raw.strip()
-        if not line or line.startswith('#'):
+        if not raw.strip() or raw.lstrip().startswith('#'):
             continue
-        chunks = line.split('&') if mode == 'query' and '&' in line else [line]
-        for chunk in chunks:
-            item = chunk.strip()
-            if not item:
-                continue
-            if mode == 'query':
-                if '=' in item:
-                    key, value = item.split('=', 1)
-                    pairs.append((key.strip(), value.strip()))
-                else:
-                    pairs.append((item, ''))
-            elif ':' in item:
-                key, value = item.split(':', 1)
-                pairs.append((key.strip(), value.strip()))
-            else:
-                pairs.append((item, ''))
+        if mode == 'query':
+            # 抓包与接口库传入的是已解码的逐行键值，值中的 &、= 和空格均属于数据。
+            key, _, value = raw.partition('=')
+            pairs.append((key.strip(), value))
+        else:
+            key, _, value = raw.partition(':')
+            pairs.append((key.strip(), value.strip()))
     return pairs

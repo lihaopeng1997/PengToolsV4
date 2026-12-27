@@ -298,23 +298,22 @@ def params_text_from_query(query: str) -> str:
 def query_from_params_text(text: str) -> str:
     pairs = []
     for line in (text or '').splitlines():
-        line = line.strip()
-        if not line or line.startswith('#'):
+        if not line.strip() or line.lstrip().startswith('#'):
             continue
         if '=' in line:
             k, v = line.split('=', 1)
-            pairs.append((k.strip(), v.strip()))
+            pairs.append((k.strip(), v))
         else:
-            pairs.append((line, ''))
+            pairs.append((line.strip(), ''))
     return urlencode(pairs, doseq=True)
 
 
 def merge_url_with_params(url: str, params_text: str) -> str:
     parsed = urlparse(url or '')
-    q = query_from_params_text(params_text)
-    # 若 params 为空则保留原 query
-    if not (params_text or '').strip():
-        q = parsed.query or ''
+    # 未编辑时保留原 URL 的编码、顺序及重复参数，避免 %20 被重写为 +。
+    q = parsed.query
+    if (params_text or '').strip() and params_text != params_text_from_query(q):
+        q = query_from_params_text(params_text)
     return urlunparse((parsed.scheme, parsed.netloc, parsed.path or '/', '', q, ''))
 
 
