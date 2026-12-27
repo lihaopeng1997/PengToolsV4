@@ -325,7 +325,7 @@ def load_settings():
     try:
         with open(SETTINGS_FILE, 'r', encoding='utf-8') as stream:
             data = json.load(stream)
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RecursionError):
         return dict(DEFAULT_SETTINGS)
 
     if isinstance(data, dict):
@@ -363,24 +363,55 @@ def load_settings():
     return dict(DEFAULT_SETTINGS)
 
 
-def save_settings(settings):
-    """原子写入界面设置，避免主题切换期间半写入导致下次启动配置损坏。"""
-    ensure_config_dir()
-    normalized = normalize_settings(settings)
-    directory = os.path.dirname(SETTINGS_FILE) or CONFIG_DIR
-    fd, temp_path = tempfile.mkstemp(prefix='.settings-', suffix='.tmp', dir=directory, text=True)
+def atomic_write_json(target, payload, *, prefix='.json-', before_replace=None):
+    """写完临时文件后调用 before_replace(临时路径)，校验或备份失败则保留原文件。"""
+    directory = os.path.dirname(os.path.abspath(target))
+    fd, temp_path = tempfile.mkstemp(prefix=prefix, suffix='.tmp', dir=directory, text=True)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-            json.dump(normalized, stream, ensure_ascii=False, indent=2)
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temp_path, SETTINGS_FILE)
+        if before_replace is not None:
+            before_replace(temp_path)
+        os.replace(temp_path, target)
     except Exception:
         try:
             os.unlink(temp_path)
         except OSError:
             pass
         raise
+
+
+def _preserve_invalid_settings(_staged):
+    """损坏的旧设置在首次回写前留存原始字节，备份失败则不替换。"""
+    try:
+        with open(SETTINGS_FILE, 'rb') as stream:
+            raw = stream.read()
+    except FileNotFoundError:
+        return
+    try:
+        if isinstance(json.loads(raw.decode('utf-8')), dict):
+            return
+    except (ValueError, RecursionError):
+        pass
+    directory = os.path.dirname(os.path.abspath(SETTINGS_FILE))
+    fd, backup = tempfile.mkstemp(prefix='settings.corrupt-', suffix='.bak', dir=directory)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except OSError:
+        os.unlink(backup)
+        raise
+
+
+def save_settings(settings):
+    """原子写入界面设置，避免主题切换期间半写入导致下次启动配置损坏。"""
+    ensure_config_dir()
+    normalized = normalize_settings(settings)
+    atomic_write_json(SETTINGS_FILE, normalized, prefix='.settings-', before_replace=_preserve_invalid_settings)
     return normalized
 
 

@@ -2661,7 +2661,8 @@ def download_remote_file(
         parent = os.path.dirname(os.path.abspath(local))
         if parent and not os.path.isdir(parent):
             os.makedirs(parent, exist_ok=True)
-        expected_total = max(0, int(getattr(st, 'st_size', 0) or 0))
+        source_size = getattr(st, 'st_size', None)
+        expected_total = max(0, int(source_size or 0))
         tmp_path = f'{local}.ptdl-{uuid.uuid4().hex[:8]}.part'
         transferred = 0
         last_cb_at = 0.0
@@ -2701,6 +2702,11 @@ def download_remote_file(
                     _report(force=False)
             if cancel_event is not None and cancel_event.is_set():
                 raise OpsDownloadCancelled('已取消下载')
+            if source_size is not None and transferred < expected_total:
+                raise OpsSshError(
+                    f'远端文件提前结束，预计 {expected_total} 字节，实际收到 {transferred} 字节。'
+                    '本地文件未替换，请检查远端文件是否已变化。'
+                )
             _report(force=True)
             last_replace_err: OSError | None = None
             for attempt in range(5):
@@ -2714,7 +2720,7 @@ def download_remote_file(
             if last_replace_err is not None:
                 raise last_replace_err
             tmp_path = ''
-        except OpsDownloadCancelled:
+        except OpsSshError:
             raise
         except socket.timeout as exc:
             raise OpsSshError(f'下载超时（{int(io_timeout)}s 未收到数据，请检查网络后重试）') from exc

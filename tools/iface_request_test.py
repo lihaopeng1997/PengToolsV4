@@ -213,8 +213,31 @@ def plaintext_bodies(rec: dict) -> dict:
     }
 
 
-def build_export_document(records: list[dict]) -> dict:
-    items = [plaintext_bodies(r) for r in records if isinstance(r, dict)]
+def _session_summary(rec: dict) -> dict:
+    """只导出定位接口所需的字段，不解密、不复制请求头、参数或正文。"""
+    from tools.security_redaction import redact_sensitive_text
+
+    src = urlparse(str(rec.get('url') or rec.get('path') or ''))
+    host = src.hostname or ''
+    authority = f'[{host}]' if ':' in host else host
+    if src.port is not None:
+        authority += f':{src.port}'
+    scheme = src.scheme if src.scheme in ('http', 'https') else ''
+    # 路径段中的分号参数可能包含会话标识。
+    path = '/'.join(part.partition(';')[0] for part in src.path.split('/')) or '/'
+    path = redact_sensitive_text(path)
+    return {
+        'redacted': True,
+        'url': urlunparse((scheme, authority, path, '', '', '')),
+        'host': host, 'path': path, 'scheme': scheme,
+        'method': (rec.get('method') or 'GET').upper(),
+        'status': rec.get('status'), 'duration_ms': rec.get('duration_ms'),
+    }
+
+
+def build_export_document(records: list[dict], *, include_sensitive: bool = False) -> dict:
+    project = plaintext_bodies if include_sensitive else _session_summary
+    items = [project(r) for r in records if isinstance(r, dict)]
     return {
         'pengtools_export': EXPORT_KIND,
         'version': 1,

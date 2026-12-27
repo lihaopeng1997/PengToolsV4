@@ -3803,12 +3803,14 @@ class RequirementPanel(QWidget):
         from tools.list_pin import is_pinned, set_pinned_fields
         if not isinstance(requirement, dict):
             return
-        target = next((item for item in self._requirements if item.get('id') == requirement.get('id')), None)
+        candidate = copy.deepcopy(list(self._requirements))
+        target = next((item for item in candidate if item.get('id') == requirement.get('id')), None)
         if target is None:
             return
         set_pinned_fields(target, not is_pinned(target))
         target['updated_at'] = datetime.datetime.now().isoformat(timespec='seconds')
-        save_requirements(self._requirements)
+        if not self._save_requirements_candidate(candidate):
+            return
         self._current = target
         self._refresh()
         self.requirements_changed.emit()
@@ -3828,11 +3830,14 @@ class RequirementPanel(QWidget):
     def _save_requirements_candidate(self, candidate, error_title='保存失败', error_message='无法写入 requirements.json') -> bool:
         """尝试保存需求候选列表；成功时提交 self._requirements，失败时弹窗报错并保留原状态。"""
         try:
-            save_requirements(candidate)
+            saved = save_requirements(candidate, baseline=self._requirements)
         except Exception as exc:
             show_error(self, error_title, f'{error_message}：\n{exc}')
             return False
-        self._requirements = candidate
+        self._requirements = saved
+        if self._current is not None:
+            current_id = self._current.get('id')
+            self._current = next((row for row in saved if row.get('id') == current_id), None)
         return True
 
     def _persist_test_points(self, points):
@@ -4053,7 +4058,8 @@ class RequirementPanel(QWidget):
         changed = False
         target_month = str(month or '').strip()
         ids = {r if isinstance(r, str) else str((r or {}).get('id') or '') for r in (requirement_ids or [])}
-        for requirement in self._requirements:
+        candidate = copy.deepcopy(list(self._requirements))
+        for requirement in candidate:
             if requirement.get('id') in ids:
                 cur_date = str(requirement.get('actual_release_date') or requirement.get('actual_online_date') or '').strip()
                 if cur_date:
@@ -4068,8 +4074,7 @@ class RequirementPanel(QWidget):
                     requirement['online_month'] = new_month
                     requirement['updated_at'] = now
                     changed = True
-        if changed:
-            save_requirements(self._requirements)
+        if changed and self._save_requirements_candidate(candidate):
             self._refresh()
             self.requirements_changed.emit()
 
@@ -4929,8 +4934,9 @@ class RequirementPanel(QWidget):
         if values.get('online_month'):
             item['online_month'] = values['online_month']
         if values['record_kind'] == 'BUG': item['category'] = '缺陷优化'
-        self._requirements.append(item); self._current = item
-        save_requirements(self._requirements)
+        if not self._save_requirements_candidate([*self._requirements, item], error_message='SVN 已拉取，台账保存失败'):
+            return
+        self._current = item
         self._refresh()
         self.requirements_changed.emit()
         show_success(self, 'SVN 拉取完成', f"已拉取到：\n{info['local_path']}")
@@ -4951,8 +4957,9 @@ class RequirementPanel(QWidget):
     def _update_all_finished(self, results):
         successful = [item for item in results if item.get('ok')]
         failed = [item for item in results if not item.get('ok')]
-        self._requirements, _added, _updated = merge_working_copies(self._requirements, successful)
-        save_requirements(self._requirements)
+        candidate, _added, _updated = merge_working_copies(copy.deepcopy(list(self._requirements)), successful)
+        if not self._save_requirements_candidate(candidate, error_message='SVN 已执行更新，台账保存失败'):
+            return
         self._refresh()
         self.requirements_changed.emit()
         message = f'更新成功 {len(successful)} 个，失败 {len(failed)} 个。'
@@ -4974,8 +4981,9 @@ class RequirementPanel(QWidget):
             return
         candidate['svn_url'] = svn_url.strip()
         apply_auto_inference(candidate, systems=self._systems, only_empty=True)
-        self._requirements.append(candidate); self._current = candidate
-        save_requirements(self._requirements)
+        if not self._save_requirements_candidate([*self._requirements, candidate]):
+            return
+        self._current = candidate
         self._refresh()
         self.requirement_saved.emit(candidate)
         self._offer_next_steps(candidate, context='bug')
@@ -5052,22 +5060,13 @@ class RequirementPanel(QWidget):
                 new_locks[key] = stamp
             elif meta:
                 new_locks[key] = str(meta)
-        old = self._current.get('svn_locks') or {}
-        # 仅在变化时写盘，避免无意义刷盘
-        if dict(old) != new_locks:
-            self._current['svn_locks'] = new_locks
-            # 写回 requirements 列表中的同一对象
-            rid = self._current.get('id')
-            for item in self._requirements:
-                if item.get('id') == rid:
-                    item['svn_locks'] = new_locks
-                    break
-            try:
-                save_requirements(self._requirements)
-            except Exception:
-                pass
-        else:
-            self._current['svn_locks'] = new_locks
+        if (self._current.get('svn_locks') or {}) != new_locks:
+            self._save_current_svn_fields({'svn_locks': new_locks})
+
+    def _save_current_svn_fields(self, fields):
+        rid = self._current.get('id')
+        candidate = [dict(row, **fields) if row.get('id') == rid else row for row in self._requirements]
+        return self._save_requirements_candidate(candidate, error_message='无法保存本地 SVN 状态，请重新加载台账')
 
     def _sorted_file_entries(self, entries):
         col = getattr(self, '_file_sort_column', 0)
@@ -5376,7 +5375,7 @@ class RequirementPanel(QWidget):
         if not self._current:
             return
         root = self._current_path()
-        locks = self._current.setdefault('svn_locks', {})
+        locks = dict(self._current.get('svn_locks') or {})
         now = datetime.datetime.now().isoformat(timespec='seconds')
         for path in result.get('paths') or ([result.get('path')] if result.get('path') else []):
             if not path or not root:
@@ -5386,7 +5385,8 @@ class RequirementPanel(QWidget):
             except ValueError:
                 continue
             locks[relative] = now
-        save_requirements(self._requirements)
+        if not self._save_current_svn_fields({'svn_locks': locks}):
+            return
         self._refresh_file_tree()
         count = int(result.get('count') or len(result.get('paths') or []) or 1)
         show_success(
@@ -5417,7 +5417,7 @@ class RequirementPanel(QWidget):
         if not self._current:
             return
         root = self._current_path()
-        locks = self._current.setdefault('svn_locks', {})
+        locks = dict(self._current.get('svn_locks') or {})
         for path in result.get('paths') or ([result.get('path')] if result.get('path') else []):
             if not path or not root:
                 continue
@@ -5426,7 +5426,8 @@ class RequirementPanel(QWidget):
             except ValueError:
                 continue
             locks.pop(relative, None)
-        save_requirements(self._requirements)
+        if not self._save_current_svn_fields({'svn_locks': locks}):
+            return
         self._refresh_file_tree()
         count = int(result.get('count') or len(result.get('paths') or []) or 1)
         show_success(self, 'SVN 文件已解锁', result.get('output') or f'已解锁 {count} 个文件。')
@@ -5576,9 +5577,10 @@ class RequirementPanel(QWidget):
 
     def _refresh_current_finished(self, info):
         if not self._current: return
-        self._current.update({key: info.get(key, '') for key in ('svn_url', 'svn_revision', 'svn_status')})
-        self._current['updated_at'] = datetime.datetime.now().isoformat(timespec='seconds')
-        save_requirements(self._requirements); self._refresh()
+        fields = {key: info.get(key, '') for key in ('svn_url', 'svn_revision', 'svn_status')}
+        fields['updated_at'] = datetime.datetime.now().isoformat(timespec='seconds')
+        if self._save_current_svn_fields(fields):
+            self._refresh()
 
     def _update_current(self):
         path = self._current_path()
@@ -5890,16 +5892,18 @@ class RequirementPanel(QWidget):
         ):
             return
         targets = {item.get('id') for item in selected}
-        if self._editing_desc_req_id and self._editing_desc_req_id in targets:
+        deleting_draft = self._editing_desc_req_id in targets
+        if not deleting_draft:
+            self._flush_dirty_inline_description()
+        count = len(selected)
+        candidate = [item for item in self._requirements if item.get('id') not in targets]
+        if not self._save_requirements_candidate(candidate):
+            return
+        if deleting_draft:
             self._set_desc_edit_mode(False)
             self._editing_desc_req_id = ''
             self._editing_desc_orig = ''
-        else:
-            self._flush_dirty_inline_description()
-        count = len(selected)
-        self._requirements = [item for item in self._requirements if item.get('id') not in targets]
         self._current = None
-        save_requirements(self._requirements)
         self._refresh()
         self.requirements_changed.emit()
         # 不二次弹窗打断：确认删除后状态栏轻提示即可

@@ -15,7 +15,7 @@ from datetime import datetime
 from typing import Any, Optional
 from urllib.parse import urlparse
 
-from config import CONFIG_DIR, ensure_config_dir
+from config import CONFIG_DIR, atomic_write_json, ensure_config_dir
 
 LIBRARY_FILE = os.path.join(CONFIG_DIR, 'iface_request_library.json')
 
@@ -198,13 +198,39 @@ def normalize_library(data: Any = None) -> dict:
     return result
 
 
+def _read_library(target: str, *, strict: bool = False) -> dict:
+    try:
+        with open(target, 'r', encoding='utf-8') as stream:
+            data = json.load(stream)
+    except FileNotFoundError:
+        return {}
+    except (ValueError, RecursionError) as exc:
+        raise OSError('接口库文件损坏，已停止写入，请检查原文件。') from exc
+    if not isinstance(data, dict):
+        raise OSError('接口库格式异常，已停止写入，请检查原文件。')
+    if not strict:
+        # 保留旧版的容错展示，仍可查看其余有效记录。
+        return data
+    for key in ('categories', 'apis', 'history'):
+        rows = data.get(key, [])
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise OSError('接口库条目异常，已停止写入，请检查原文件。')
+    # 与展示共用旧版 path 兼容和地址解析规则；不可解析或会被过滤的记录禁止覆盖。
+    try:
+        for key, normalize in (('apis', _normalize_api), ('history', _normalize_history)):
+            if any(normalize(row) is None for row in data.get(key, [])):
+                raise ValueError('Invalid request entry')
+    except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+        raise OSError('接口库条目无法解析，已停止写入，请检查原文件。') from exc
+    return data
+
+
 def load_library(path: Optional[str] = None) -> dict:
     target = path or LIBRARY_FILE
     ensure_config_dir()
     try:
-        with open(target, 'r', encoding='utf-8') as stream:
-            return normalize_library(json.load(stream))
-    except (OSError, ValueError, TypeError):
+        return normalize_library(_read_library(target))
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
         return normalize_library()
 
 
@@ -212,8 +238,9 @@ def save_library(data: dict, path: Optional[str] = None) -> dict:
     target = path or LIBRARY_FILE
     ensure_config_dir()
     normalized = normalize_library(data)
-    with open(target, 'w', encoding='utf-8') as stream:
-        json.dump(normalized, stream, ensure_ascii=False, indent=2)
+    # 展示时的空库回退不能成为覆盖损坏文件的依据。
+    atomic_write_json(target, normalized, prefix='.iface-',
+                      before_replace=lambda _: _read_library(target, strict=True))
     return normalized
 
 

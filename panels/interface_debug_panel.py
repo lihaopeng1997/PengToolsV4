@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import time
 from datetime import datetime
@@ -3208,33 +3209,54 @@ class InterfaceDebugPanel(QWidget):
         return 'http://localhost:18031'
 
     def _export_session_detail(self):
-        """导出选中或当前列表会话：URL + 请求/响应明文（能解则解，解不了则原文）。"""
-        from tools.iface_request_test import build_export_document, export_document_to_text
-        one = self._selected_record()
-        if one:
-            recs = [one]
-        else:
-            recs = list(self._filtered or self._records or [])
-        if not recs:
-            show_warning(self, '导出', '没有可导出的会话')
-            return
+        """仅导出当前可见范围，明文需要单独选择并确认。"""
+        from config import atomic_write_json
+        from tools.iface_request_test import build_export_document
         from tools.dialog_paths import get_dialog_save_path, remember_dialog_path
+
+        zh = self.language == 'zh'
+        if self._search_timer.isActive():
+            self._search_timer.stop()
+            self._rebuild_table()
+        selected = self._selected_id
+        recs = [r for r in self._filtered if selected is None or r.get('id') == selected]
+        if not recs:
+            show_warning(self, '导出' if zh else 'Export',
+                         '当前筛选或选中范围内没有可导出的会话' if zh else 'No visible sessions to export.')
+            return
+        # 保存对话框运行期间抓包会继续，固定用户点击时选中的内容。
+        recs = copy.deepcopy(recs)
+        scope = ('当前选中' if selected is not None else '当前列表') if zh else (
+            'Selection' if selected is not None else 'Current list')
+        summary = '脱敏摘要 - 保留主机和路径 (*.json)' if zh else 'Summary - host and path retained (*.json)'
+        raw = '原始明细 - 含敏感信息 (*.json)' if zh else 'Full details - sensitive data (*.json)'
         start = get_dialog_save_path('interface_session_export', 'pengtools_iface_session.json')
-        path, _ = get_save_file_name(
-            self, '导出会话明细', start, 'JSON (*.json)',
-            language=getattr(self, 'language', 'zh'),
+        path, selected_filter = get_save_file_name(
+            self, f'导出会话 · {scope} {len(recs)} 条' if zh else f'Export sessions · {scope} ({len(recs)})',
+            start, f'{summary};;{raw}', language=self.language,
         )
         if not path:
             return
-        remember_dialog_path('interface_session_export', path)
+        include_sensitive = selected_filter == raw
+        if include_sensitive and not confirm_action(
+            self, '导出原始会话' if zh else 'Export full sessions',
+            (f'{scope} {len(recs)} 条会话将包含原始 URL、认证头、Cookie、密钥字段和可解密的明文报文。'
+             '请确认有权导出并妥善保管文件。' if zh else
+             f'{scope} ({len(recs)}) may include full URLs, credentials, cookies, key fields and decrypted bodies. '
+             'Confirm authorization and keep the file private.'),
+            confirm_text='仍要导出原文' if zh else 'Export full details', danger=True,
+        ):
+            return
         try:
-            doc = build_export_document(recs)
-            with open(path, 'w', encoding='utf-8') as stream:
-                stream.write(export_document_to_text(doc))
-            tip = '（当前选中）' if one else '（当前列表）'
-            show_success(self, '导出', f'已导出 {len(doc.get("items") or [])} 条{tip}：{path}')
+            doc = build_export_document(recs, include_sensitive=include_sensitive)
+            atomic_write_json(path, doc)
         except Exception as exc:
             show_warning(self, '导出', str(exc))
+            return
+        remember_dialog_path('interface_session_export', path)
+        mode = (raw if include_sensitive else summary).removesuffix(' (*.json)')
+        show_success(self, '导出' if zh else 'Export',
+                     f'{scope} · {len(recs)} · {mode}\n{path}')
 
     def _rt_fill_from_selection(self, silent: bool = False):
         rec = self._selected_record()
@@ -3604,7 +3626,13 @@ class InterfaceDebugPanel(QWidget):
         form = fill_request_form_from_item(item, base)
         self.workspace_tabs.setCurrentWidget(self.draft_page)
         self._rt_apply_form(form)
-        show_success(self, '导入', f'已加载 {len(items)} 条中的第 1 条到请求测试')
+        zh = self.language == 'zh'
+        message = (f'已加载 {len(items)} 条中的第 1 条到请求测试' if zh else
+                   f'Loaded the first of {len(items)} sessions into Request Verification.')
+        if item.get('redacted'):
+            message += ('（脱敏摘要，不含查询参数、请求头和正文）' if zh else
+                        ' This summary omits query parameters, headers and bodies.')
+        show_success(self, '导入' if zh else 'Import', message)
 
     def eventFilter(self, watched, event):
         # 请求测试页拖入 JSON
@@ -4278,10 +4306,13 @@ class InterfaceDebugPanel(QWidget):
         )
         try:
             self._rt_lib = append_history(self._rt_lib_data(), entry)
-            # 列表在历史模式时刷新；库模式也更新计数
-            self._rt_lib_refresh_list()
-        except Exception:
-            pass
+        except (OSError, TypeError, ValueError, RecursionError):
+            zh = self.language == 'zh'
+            show_warning(self, '请求历史' if zh else 'Request history',
+                         '本次请求历史未保存，请检查接口库文件和磁盘空间。' if zh else
+                         'Request history was not saved. Check the library file and free disk space.')
+            return
+        self._rt_lib_refresh_list()
 
     def _show_environment_config_dialog(self):
         """集中管理非敏感环境 Base；请求报文永不进入该配置。"""
@@ -4853,6 +4884,10 @@ class InterfaceDebugPanel(QWidget):
             self.del_target_btn.setToolTip('删除环境' if zh else 'Delete environment')
         if hasattr(self, 'export_list_btn'):
             self.export_list_btn.setText('导出明细' if zh else 'Export')
+            self.export_list_btn.setToolTip(
+                '默认省略查询参数、请求头与正文。需要原文时，请在保存窗口切换文件类型。' if zh else
+                'The summary omits query parameters, headers and bodies. Choose full details in the save dialog.'
+            )
         self.draft_hint.setText(
             '「已保存」是收藏的请求；「发送记录」是点发送后自动留下的。环境 Base 只替换 host。'
             if zh else

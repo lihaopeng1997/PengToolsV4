@@ -4,10 +4,10 @@ import datetime
 import json
 import os
 import re
-import tempfile
+import threading
 import uuid
 
-from config import REQUIREMENTS_FILE, ensure_config_dir
+from config import REQUIREMENTS_FILE, atomic_write_json, ensure_config_dir
 from tools.svn_workspace import month_end_date
 
 
@@ -536,17 +536,35 @@ def normalize_requirement(requirement):
     return item
 
 
+_ledger_write_lock = threading.Lock()
+
+
+def _ledger_bytes(target):
+    try:
+        with open(target, 'rb') as stream:
+            return stream.read()
+    except FileNotFoundError:
+        return None
+
+
+class _RequirementLedger(list):
+    """保留原始字节，只有磁盘内容变化时才重新解析旧版本作比对。"""
+
+    def __init__(self, rows, target, source=None):
+        super().__init__(rows)
+        self.target = os.path.normcase(os.path.abspath(target))
+        self.source = source
+
+
 def load_requirements(path=None, *, strict=False):
     target = path or REQUIREMENTS_FILE
     try:
-        with open(target, 'r', encoding='utf-8') as stream:
-            value = json.load(stream)
+        source = _ledger_bytes(target)
+        value = [] if source is None else json.loads(source.decode('utf-8'))
         if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
             raise ValueError('Invalid requirements ledger')
-        return [normalize_requirement(item) for item in value]
-    except FileNotFoundError:
-        return []
-    except (OSError, ValueError, TypeError) as exc:
+        return _RequirementLedger((normalize_requirement(item) for item in value), target, source)
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
         if strict:
             raise OSError('需求台账读取失败或格式异常，已停止写入，请检查原文件。') from exc
         return []
@@ -556,37 +574,58 @@ def load_requirements(path=None, *, strict=False):
             clear_requirement_search_cache()
 
 
-def _atomic_write_json(target, payload):
-    """先写临时文件再 replace，避免中途崩溃留下半截 JSON。"""
-    directory = os.path.dirname(os.path.abspath(target)) or '.'
-    os.makedirs(directory, exist_ok=True)
-    fd, temp_path = tempfile.mkstemp(prefix='.req-', suffix='.tmp', dir=directory, text=True)
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-            json.dump(payload, stream, ensure_ascii=False, indent=2)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temp_path, target)
-    except Exception:
-        try:
-            os.unlink(temp_path)
-        except OSError:
-            pass
-        raise
+def _merge_ledger_changes(base, candidate, latest):
+    """仅合入本次修改的记录。同一需求被双方改动时保留磁盘版本并拒绝整批保存。"""
+    def by_id(rows):
+        index = {str(row.get('id') or ''): row for row in rows}
+        if '' in index or len(index) != len(rows):
+            raise OSError('台账已变化且需求 ID 缺失或重复，请重新加载后核对。')
+        return index
+
+    original = json.loads(base.source.decode('utf-8')) if base.source is not None else []
+    before = {key: normalize_requirement(row) for key, row in by_id(original).items()}
+    edits, disk = by_id(candidate), by_id(latest)
+    changed = {key for key in before.keys() | edits.keys() if edits.get(key) != before.get(key)}
+    for key in changed:
+        if disk.get(key) != before.get(key) and disk.get(key) != edits.get(key):
+            raise OSError('同一需求已在其他入口修改或删除，请重新加载台账后再保存。')
+    merged = [edits[key] if key in changed else row for key, row in disk.items()
+              if key not in changed or key in edits]
+    merged.extend(row for key, row in edits.items() if key in changed and key not in disk)
+    return merged
 
 
-def save_requirements(requirements, path=None):
+def save_requirements(requirements, path=None, *, baseline=None):
+    """从读取快照保存时按 ID 检查冲突；新建的普通列表可显式传入原台账作为 baseline。"""
     target = path or REQUIREMENTS_FILE
     if path is None:
         ensure_config_dir()
     else:
         os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
-    # Do not replace an unreadable ledger with the empty display fallback.
-    load_requirements(target, strict=True)
-    payload = [normalize_requirement(item) for item in (requirements or []) if isinstance(item, dict)]
-    _atomic_write_json(target, payload)
+    base = requirements if baseline is None else baseline
+    with _ledger_write_lock:
+        latest = load_requirements(target, strict=True)
+        rows = [item for item in (requirements or []) if isinstance(item, dict)]
+        if isinstance(base, _RequirementLedger) and base.target == latest.target and base.source != latest.source:
+            rows = _merge_ledger_changes(base, rows, latest)
+        payload = [normalize_requirement(item) for item in rows]
+        saved = _RequirementLedger(rows, target)
+
+        def check_version(staged):
+            # 从待发布文件获取新版本，不把其他进程随后写入的数据误认为本次保存结果。
+            saved.source = _ledger_bytes(staged)
+            if _ledger_bytes(target) != latest.source:
+                raise OSError('保存期间台账已变化，请重新加载后再试。')
+
+        atomic_write_json(target, payload, prefix='.req-', before_replace=check_version)
+        if baseline is None and isinstance(requirements, _RequirementLedger):
+            requirements[:] = payload
+            requirements.target = saved.target
+            requirements.source = saved.source
+            saved = requirements
     if path is None or path == REQUIREMENTS_FILE:
         clear_requirement_search_cache()
+    return saved
 
 
 # 工作台「标记上线 / 恢复待办」与需求状态对齐
