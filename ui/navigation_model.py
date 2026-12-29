@@ -30,6 +30,7 @@ MainWindow 侧栏、QuickPanel 悬浮快捷与设置页编辑器必须从本模�
     21  达梦         (DamengWorkbenchPanel)
     22  Redis        (RedisWorkbenchPanel)
     23  MongoDB      (MongoDBWorkbenchPanel)
+    24  AI 代码合并   (CodeMergePanel)
 """
 
 from __future__ import annotations
@@ -65,6 +66,7 @@ NAV_MODEL = [
     ]),
     ('delivery', [
         (10, '需求管理', 'Requirements', 'requirements'),
+        (24, 'AI 代码合并', 'AI Code Merge', 'code-merge'),
         (2, '发版联动', 'Release Link', 'release'),
         (3, '接口文档更新', 'Interface Docs', 'doc-update'),
         (9, '日报', 'Daily Report', 'daily-report'),
@@ -104,6 +106,7 @@ AI_WORKBENCH_NAV = 17         # Agent 工作台
 
 SQL_DB_NAV_START = 18         # 第一个数据库面板索引（Oracle）
 SQL_DB_NAV_MAX = 24           # MongoDB + 1
+CODE_MERGE_NAV = 24           # AI 代码合并（交付管理独立页面）
 
 # dialect → nav index（供运行时按方言定位面板）
 DIALECT_NAV_INDEX = {page[1]: page[2] for page in FIXED_DB_PAGES}
@@ -153,9 +156,10 @@ def _build_items() -> dict[int, NavItem]:
         21: ('达梦工作台：模式浏览与 SQL 编辑', 'Dameng workbench: schema tree and SQL editor'),
         22: ('Redis 工作台：Key 树浏览、TTL 管理与命令行', 'Redis workbench: key tree, TTL and CLI'),
         23: ('MongoDB 工作台：集合树、文档浏览器与 Shell', 'MongoDB workbench: collections, documents and shell'),
+        24: ('SVN 手动选版合并、只读预检与受控回归审查', 'SVN manual revision merge, read-only preflight and review'),
     }
     # 首页、数据中心、模型父级以及已合并/下线的 4(VIN)、5(加解密) 不进悬浮快捷位。
-    floating_ok = {1, 2, 3, 6, 8, 9, 10, 11, 12, 13, 16, 17}
+    floating_ok = {1, 2, 3, 6, 8, 9, 10, 11, 12, 13, 16, 17, 24}
     items: dict[int, NavItem] = {}
     for group_key, entries in NAV_MODEL:
         for nav_index, name_zh, name_en, icon_role in entries:
@@ -214,7 +218,7 @@ def _build_items() -> dict[int, NavItem]:
 NAV_ITEMS: dict[int, NavItem] = _build_items()
 
 # 编辑列表展示顺序（不含首页、设置、父级 14/15 及已合并/下线的 4/5）
-FLOATING_EDIT_ORDER = [16, 17, 10, 2, 3, 9, 13, 6, 12, 11, 1, 8]
+FLOATING_EDIT_ORDER = [16, 17, 10, 24, 2, 3, 9, 13, 6, 12, 11, 1, 8]
 
 # ---------------------------------------------------------------------------
 # 导航索引工具函数

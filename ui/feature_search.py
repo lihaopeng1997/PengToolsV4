@@ -48,6 +48,7 @@ _ENGINE_ALIASES = {
     14: 'oracle mysql oceanbase 达梦 dameng redis mongodb 数据库 sql查询 表结构',
     16: '模型聊天 ai对话 大模型 问答',
     17: 'agent 工作台 智能体 自动分析',
+    24: 'ai 代码合并 svn 合并 选版 dev int 分支 冲突 回归 merge',
 }
 
 

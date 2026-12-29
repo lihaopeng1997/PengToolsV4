@@ -19,7 +19,7 @@ from ui.field_metrics import size_combo
 from ui.icons import NAV_ICON_BY_INDEX, apply_icon, brand_pixmap, qicon
 from ui.navigation_model import (
     GROUP_LABELS, NAV_MODEL, SQL_CONSOLE_NAV, AI_PARENT_NAV, AI_CHAT_NAV, AI_WORKBENCH_NAV,
-    SQL_DB_NAV_START, SQL_DB_NAV_MAX, FIXED_DB_PAGES,
+    SQL_DB_NAV_START, SQL_DB_NAV_MAX, FIXED_DB_PAGES, CODE_MERGE_NAV,
     canonical_nav_index, dialect_for_nav, display_name, icon_role_for, is_parent_nav,
     nav_is_db_slot, resolve_db_slot_index,
 )
@@ -47,9 +47,11 @@ _BUILTIN_ATTRS = (
 )
 DB_ATTRS = tuple(f'db_panel_{i}' for i in range(32))
 _DATA_CENTER_ATTR = 'data_center_panel'
-_STACK_PANEL_ATTRS = _BUILTIN_ATTRS + DB_ATTRS + (_DATA_CENTER_ATTR,)
+_CODE_MERGE_ATTR = 'code_merge_panel'
+_STACK_PANEL_ATTRS = _BUILTIN_ATTRS + DB_ATTRS + (_DATA_CENTER_ATTR, _CODE_MERGE_ATTR)
 STACK_DB_START = 15  # stack index 15 → nav 18 (SQL_DB_NAV_START) Oracle 面板
 STACK_DATA_CENTER = len(_BUILTIN_ATTRS) + len(DB_ATTRS)
+STACK_CODE_MERGE = STACK_DATA_CENTER + 1
 
 
 
@@ -943,6 +945,8 @@ class MainWindow(QMainWindow):
             return None
         if nav_index == 14:
             return self._ensure_data_center_panel()
+        if nav_index == CODE_MERGE_NAV:
+            return self._ensure_code_merge_panel()
         if nav_is_db_slot(nav_index):
             return self._ensure_db_panel(nav_index)
         stack = self._stack_index_for_nav(nav_index)
@@ -2083,6 +2087,9 @@ class MainWindow(QMainWindow):
         data_center = getattr(self, _DATA_CENTER_ATTR, None)
         if data_center is not None:
             yield data_center
+        code_merge = getattr(self, _CODE_MERGE_ATTR, None)
+        if code_merge is not None:
+            yield code_merge
         # 已创建的 DB 面板
         for attr in DB_ATTRS:
             panel = getattr(self, attr, None)
@@ -2165,6 +2172,8 @@ class MainWindow(QMainWindow):
         index = canonical_nav_index(index)
         if index == 14:
             return STACK_DATA_CENTER
+        if index == CODE_MERGE_NAV:
+            return STACK_CODE_MERGE
         if index in (8, 9):
             return 8  # personal
         if index == 10:
@@ -4067,7 +4076,7 @@ class MainWindow(QMainWindow):
         complete = True
         first_error = ''
         for attr in ('agent_workbench_panel', 'model_chat_panel', 'interface_debug_panel',
-                     'ops_log_panel', _DATA_CENTER_ATTR) + DB_ATTRS:
+                     'ops_log_panel', _DATA_CENTER_ATTR, _CODE_MERGE_ATTR) + DB_ATTRS:
             panel = getattr(self, attr, None)
             if panel is None:
                 continue
@@ -4110,3 +4119,14 @@ class MainWindow(QMainWindow):
                 'Agent stop encountered an issue; retrying…'
             )
         self._schedule_agent_shutdown_poll()
+
+    def _ensure_code_merge_panel(self):
+        panel = getattr(self, _CODE_MERGE_ATTR, None)
+        if panel is not None:
+            return panel
+        from panels.code_merge_panel import CodeMergePanel
+        panel = CodeMergePanel(self.language)
+        self._mount_panel(STACK_CODE_MERGE, panel)
+        setattr(self, _CODE_MERGE_ATTR, panel)
+        self._apply_panel_chrome(panel)
+        return panel
