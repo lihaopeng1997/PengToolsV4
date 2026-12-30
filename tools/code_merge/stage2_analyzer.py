@@ -7,7 +7,10 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import replace
+import hashlib
 import json
+import os
 import re
 from typing import Callable
 
@@ -16,6 +19,7 @@ from tools.code_merge.diff_hunks import (
     ReadOnlyVirtualTargetFiles,
     STAGE2_LARGE_FILE_MAX_BYTES,
     assess_revision_split,
+    compute_hunk_fingerprint,
     hunk_pre_lines,
     parse_unified_diff_bytes,
     validate_cumulative_config_files,
@@ -23,8 +27,10 @@ from tools.code_merge.diff_hunks import (
 from tools.code_merge.history_check import check_revisions_history_and_reverts
 from tools.code_merge.models import (
     CONFIG_TRIAGE_ACTIONS,
+    CONFIRMABLE_LOGIC_RISK_CODES,
     ConfigTriageDecision,
     ConfigTriageItem,
+    NON_CONFIRMABLE_LOGIC_RISK_CODES,
     RevisionHistoryFinding,
     RevisionSplitAssessment,
     Stage1PreflightReport,
@@ -33,6 +39,7 @@ from tools.code_merge.models import (
     Stage2ScanCache,
     SvnLogEntry,
     ValidationIssue,
+    compute_logic_risk_confirmation_id,
     compute_preflight_snapshot_fingerprint,
 )
 from tools.code_merge.strict_model_channel import (
@@ -305,6 +312,8 @@ def run_stage2_readonly_analysis(
     excluded_hunk_ids: set[str] | frozenset[str] = frozenset(),
     confirmed_revert_revs: set[int] | frozenset[int] = frozenset(),
     confirmed_revert_bindings: dict[int, tuple] | None = None,
+    confirmed_logic_risk_ids: set[str] | frozenset[str] = frozenset(),
+    confirmed_logic_risk_bindings: dict[str, tuple[str, str, str, str]] | None = None,
     confirmed_suspected_ids: set[str] | frozenset[str] = frozenset(),
     config_decisions: dict[str, ConfigTriageDecision] | None = None,
     model_profile: dict | None = None,
@@ -639,14 +648,89 @@ def run_stage2_readonly_analysis(
             ))
 
     # 2.5 仅对实际拟应用的差异块做原有业务逻辑保护核查（已合入/已存在/已排除块不再阻断或误报）
-    logic_risk_issues = assess_target_logic_risks(
+    logic_risk_issues = list(assess_target_logic_risks(
         split_tuple,
         history_findings=history_findings,
         pre_hunk_contexts=pre_hunk_contexts,
-    )
+        target_wc_path=preflight_report.target_wc_path,
+        repo_uuid=pf_repo_uuid,
+    ))
+    # Stage 3B S3B-1：纯净未合入整版修订的纯文本上下文分叉生成可勾选 NATIVE_MERGE_CONFLICT_POSSIBLE（绑定目标快照 + 源差异指纹）
+    raw_cfg_decisions = dict(config_decisions or {})
+    for hf in history_findings:
+        if hf.status != 'not_merged_conflict_possible':
+            continue
+        sa_cur = assessment_by_rev.get(hf.revision)
+        has_partial_cfg_for_rev = any(
+            int(dec.revision) == int(hf.revision) and dec.action in ('keep_target', 'defer', 'merge_selected_hunks')
+            for dec in raw_cfg_decisions.values()
+        )
+        if sa_cur is None or sa_cur.is_partial or sa_cur.excluded_hunk_ids or has_partial_cfg_for_rev:
+            blocking_issues.append(ValidationIssue(
+                code='NATIVE_MERGE_PARTIAL_DISALLOWED',
+                severity='block',
+                message=(
+                    f'r{hf.revision} 存在上下文分叉且同时排除了部分差异块/配置项，无法整版执行 `svn merge --accept postpone`，'
+                    '请取消部分排除或转 IDEA/TortoiseSVN 人工合并。'
+                ),
+                detail=f'r{hf.revision}',
+            ))
+            continue
+        h_map = {h.hunk_id: h for fp in sa_cur.files for h in fp.hunks}
+        for hid in hf.diverged_hunk_ids:
+            h_obj = h_map.get(hid)
+            if h_obj is None:
+                continue
+            pre_ctx_tuple = pre_hunk_contexts.get(hid)
+            pre_txt = pre_ctx_tuple[0] if pre_ctx_tuple is not None else None
+            target_sha = _compute_full_target_sha256(preflight_report.target_wc_path, h_obj.relative_path, pre_txt)
+            source_fp = compute_hunk_fingerprint(
+                repo_uuid=pf_repo_uuid,
+                revision=hf.revision,
+                relative_path=h_obj.relative_path,
+                raw_lines=h_obj.raw_lines,
+                old_no_newline=bool(getattr(h_obj, 'old_no_newline', False)),
+                new_no_newline=bool(getattr(h_obj, 'new_no_newline', False)),
+            )
+            cid = compute_logic_risk_confirmation_id(
+                hunk_id=hid,
+                issue_code='NATIVE_MERGE_CONFLICT_POSSIBLE',
+                target_snapshot_sha256=target_sha,
+                source_diff_fingerprint=source_fp,
+            )
+            logic_risk_issues.append(ValidationIssue(
+                code='NATIVE_MERGE_CONFLICT_POSSIBLE',
+                severity='block',
+                message=(
+                    f'r{hf.revision} `{h_obj.relative_path}` 目标分支对应位置已有上下文改动，'
+                    '开始合并后将执行 SVN 三方合并并在冲突处暂停由人工或 AI 辅助处理。'
+                ),
+                detail=hid,
+                confirmable=True,
+                confirmation_id=cid,
+                risk_hunk_id=hid,
+                target_snapshot_sha256=target_sha,
+                source_diff_fingerprint=source_fp,
+            ))
+
+    accepted_logic_ids: set[str] = set()
+    accepted_logic_bindings: set[tuple[str, str, str, str]] = set()
+    req_logic_ids = {str(x) for x in (confirmed_logic_risk_ids or ()) if str(x).strip()}
+    req_logic_bindings = dict(confirmed_logic_risk_bindings or {})
     for issue in logic_risk_issues:
         if issue.severity == 'block':
             blocking_issues.append(issue)
+            if issue.confirmable and issue.confirmation_id in req_logic_ids:
+                live_tuple = (
+                    issue.risk_hunk_id,
+                    issue.code,
+                    issue.target_snapshot_sha256,
+                    issue.source_diff_fingerprint,
+                )
+                bound = req_logic_bindings.get(issue.confirmation_id)
+                if bound is None or tuple(bound) == live_tuple:
+                    accepted_logic_ids.add(issue.confirmation_id)
+                    accepted_logic_bindings.add(live_tuple)
         else:
             warnings.append(issue)
 
@@ -891,6 +975,8 @@ def run_stage2_readonly_analysis(
         blocking_issues=tuple(blocking_issues),
         warnings=tuple(warnings),
         confirmed_suspected_ids=tuple(sorted(confirmed_suspected_ids)),
+        confirmed_logic_risk_ids=tuple(sorted(accepted_logic_ids)),
+        confirmed_logic_risk_bindings=tuple(sorted(accepted_logic_bindings)),
         config_decisions=accepted_cfg_decisions,
         target_wc_revision=int(live_wc.info.revision),
         target_repo_uuid=live_wc.info.repo_uuid,
@@ -1576,8 +1662,157 @@ def _detect_early_exit_bypass(
     return None
 
 
+_PURE_LOG_HEADER_RE = re.compile(r'^(?:log|logger|LOGGER)\.(?:trace|debug|info|warn)\s*\(')
+_PURE_LOG_FORBIDDEN_KW_RE = re.compile(r'\bnew\s+')
+
+
+def _is_pure_log_stmt(stmt: str) -> bool:
+    """窄豁免判定：仅允许独立、无嵌套调用、无 f-string/lambda/new/链式调用的纯日志输出语句。
+
+    - 接收者必须精确为 `log` / `logger` / `LOGGER`（排除 `audit.log` 等链式属性）；
+    - 方法名必须精确为 `trace` / `debug` / `info` / `warn`（不含 `error`）；
+    - 引号感知扫描括号内参数：若存在任意嵌套方法调用（如 `logger.info("x={}", saveOrder(req))`）、
+      Python f-string（`f"..."`）、`->`/`=>`/`new`/`;` 或闭合括号后接其他调用/语句，一律返回 False 继续拦截。
+    """
+    s = str(stmt or '').strip()
+    if not s:
+        return False
+    m = _PURE_LOG_HEADER_RE.match(s)
+    if not m:
+        return False
+    open_idx = m.end() - 1
+    n = len(s)
+    depth = 1
+    quote = ''
+    i = open_idx + 1
+    prev_sig = '('
+    unquoted_buf: list[str] = []
+    while i < n and depth > 0:
+        ch = s[i]
+        if quote:
+            if ch == '\\' and i + 1 < n:
+                i += 2
+                continue
+            if ch == quote:
+                quote = ''
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            # Python f-string / rf-string / fr-string 引号内可能含任意表达式调用，保守拒绝豁免
+            j = i - 1
+            while j >= 0 and (s[j].isalnum() or s[j] == '_'):
+                j -= 1
+            prefix = s[j + 1:i]
+            if prefix and all(c in 'fFrRbBuU' for c in prefix) and ('f' in prefix or 'F' in prefix):
+                return False
+            quote = ch
+            prev_sig = 'S'
+            unquoted_buf.append(' ')
+            i += 1
+            continue
+        if ch == ':' and i + 1 < n and s[i + 1] == '=':
+            return False
+        if ch == '(':
+            if prev_sig and (prev_sig.isalnum() or prev_sig in ('_', ')', ']')):
+                return False
+            depth += 1
+            prev_sig = '('
+            unquoted_buf.append(ch)
+            i += 1
+            continue
+        if ch == ')':
+            depth -= 1
+            prev_sig = ')'
+            if depth > 0:
+                unquoted_buf.append(ch)
+            i += 1
+            continue
+        if ch == ';':
+            return False
+        if ch == '-' and i + 1 < n and s[i + 1] == '>':
+            return False
+        if ch == '=' and i + 1 < n and s[i + 1] == '>':
+            return False
+        if not ch.isspace():
+            prev_sig = ch
+        unquoted_buf.append(ch)
+        i += 1
+    if quote or depth != 0:
+        return False
+    if _PURE_LOG_FORBIDDEN_KW_RE.search(''.join(unquoted_buf)):
+        return False
+    tail = s[i:].strip()
+    return tail in ('', ';')
+
+
+def _compute_full_target_sha256(target_wc_path: str, rel_path: str, pre_text: str | None) -> str:
+    """计算目标文件完整 64 位 SHA-256（优先读取磁盘实时字节，独立无工作副本调用时回退到 pre_text）。"""
+    wc = str(target_wc_path or '').strip()
+    if wc:
+        wc_abs = os.path.abspath(wc)
+        norm_rel = str(rel_path or '').replace('\\', '/').lstrip('/')
+        abs_p = os.path.normpath(os.path.join(wc_abs, norm_rel))
+        try:
+            if os.path.commonpath([wc_abs, os.path.abspath(abs_p)]) == wc_abs and os.path.isfile(abs_p):
+                h = hashlib.sha256()
+                with open(abs_p, 'rb') as stream:
+                    for chunk in iter(lambda: stream.read(65536), b''):
+                        h.update(chunk)
+                return h.hexdigest()
+        except (ValueError, OSError):
+            pass
+    if pre_text is not None:
+        return hashlib.sha256(pre_text.encode('utf-8', errors='surrogateescape')).hexdigest()
+    return 'MISSING'
+
+
+def _bind_logic_risk_issue(
+    issue: ValidationIssue,
+    *,
+    hunk,
+    revision: int,
+    rel_path: str,
+    target_wc_path: str,
+    repo_uuid: str,
+    pre_text: str | None,
+) -> ValidationIssue:
+    """为可确认 LOGIC_* 风险绑定无明文哈希键；LOGIC_SCOPE_SCAN_INCOMPLETE 强制不可勾选。"""
+    if issue.code in NON_CONFIRMABLE_LOGIC_RISK_CODES:
+        msg = issue.message
+        if 'IDEA' not in msg and 'TortoiseSVN' not in msg:
+            msg = f'{msg}（不可勾选放行，请转 IDEA 或 TortoiseSVN 人工合并）'
+        return replace(issue, message=msg, confirmable=False, confirmation_id='')
+    if issue.code not in CONFIRMABLE_LOGIC_RISK_CODES or hunk is None:
+        return issue
+    target_sha = _compute_full_target_sha256(target_wc_path, rel_path, pre_text)
+    source_fp = compute_hunk_fingerprint(
+        repo_uuid=repo_uuid,
+        revision=revision,
+        relative_path=rel_path,
+        raw_lines=hunk.raw_lines,
+        old_no_newline=bool(getattr(hunk, 'old_no_newline', False)),
+        new_no_newline=bool(getattr(hunk, 'new_no_newline', False)),
+    )
+    cid = compute_logic_risk_confirmation_id(
+        hunk_id=hunk.hunk_id,
+        issue_code=issue.code,
+        target_snapshot_sha256=target_sha,
+        source_diff_fingerprint=source_fp,
+    )
+    return replace(
+        issue,
+        confirmable=True,
+        confirmation_id=cid,
+        risk_hunk_id=hunk.hunk_id,
+        target_snapshot_sha256=target_sha,
+        source_diff_fingerprint=source_fp,
+    )
+
+
 def _is_protected_method_stmt(norm_stmt: str, cleaned_stmt: str) -> bool:
     if not norm_stmt or norm_stmt in ('{', '}', ';'):
+        return False
+    if _is_pure_log_stmt(norm_stmt):
         return False
     if _LOGIC_GUARD_LINE_RE.search(cleaned_stmt):
         return True
@@ -2446,6 +2681,8 @@ def assess_target_logic_risks(
     *,
     history_findings: tuple[RevisionHistoryFinding, ...] = (),
     pre_hunk_contexts: dict[str, tuple[str | None, int | None, int]] | None = None,
+    target_wc_path: str = '',
+    repo_uuid: str = '',
 ) -> tuple[ValidationIssue, ...]:
     """即使 SVN 零冲突也主动阻断可能破坏目标测试分支原有逻辑的差异块（仅检查实际拟应用的块）。"""
     issues: list[ValidationIssue] = []
@@ -2492,6 +2729,7 @@ def assess_target_logic_risks(
                     if ctx[0] == file_pre_text:
                         file_hunks_with_lines.append((h, int(ctx[1])))
 
+            hunk_by_id = {h.hunk_id: h for h in cand_hunks}
             if file_pre_text is not None and file_hunks_with_lines:
                 method_issues, covered_all = _check_enclosing_methods_for_file(
                     revision=assessment.revision,
@@ -2501,7 +2739,18 @@ def assess_target_logic_risks(
                     hunks_with_lines=file_hunks_with_lines,
                     is_python=is_python,
                 )
-                issues.extend(method_issues)
+                for m_issue in method_issues:
+                    detail_hid = str(m_issue.detail or '').split('|', 1)[0].strip()
+                    matched_hunk = hunk_by_id.get(detail_hid) or file_hunks_with_lines[0][0]
+                    issues.append(_bind_logic_risk_issue(
+                        m_issue,
+                        hunk=matched_hunk,
+                        revision=assessment.revision,
+                        rel_path=fp.relative_path,
+                        target_wc_path=target_wc_path,
+                        repo_uuid=repo_uuid,
+                        pre_text=file_pre_text,
+                    ))
                 if covered_all:
                     method_checked_hunks.update(h.hunk_id for h, _ln in file_hunks_with_lines)
                 if method_issues:
@@ -2539,45 +2788,69 @@ def assess_target_logic_risks(
 
                     removed_guards = [
                         n_line for n_line, c_line in net_removed
-                        if _LOGIC_GUARD_LINE_RE.search(c_line)
+                        if not _is_pure_log_stmt(n_line) and _LOGIC_GUARD_LINE_RE.search(c_line)
                     ]
                     if removed_guards:
                         sample = removed_guards[0][:90]
-                        issues.append(ValidationIssue(
-                            code='LOGIC_GUARD_REMOVED',
-                            severity='block',
-                            message=(
-                                f'r{assessment.revision} `{hunk.relative_path}` 会删除或修改现有条件/校验/过滤/返回逻辑，'
-                                '已暂停自动放行，请确认不会破坏目标分支原有业务规则。'
+                        issues.append(_bind_logic_risk_issue(
+                            ValidationIssue(
+                                code='LOGIC_GUARD_REMOVED',
+                                severity='block',
+                                message=(
+                                    f'r{assessment.revision} `{hunk.relative_path}` 会删除或修改现有条件/校验/过滤/返回逻辑，'
+                                    '已暂停自动放行，请确认不会破坏目标分支原有业务规则。'
+                                ),
+                                detail=f'{hunk.hunk_id} | -{sample}',
                             ),
-                            detail=f'{hunk.hunk_id} | -{sample}',
+                            hunk=hunk,
+                            revision=assessment.revision,
+                            rel_path=fp.relative_path,
+                            target_wc_path=target_wc_path,
+                            repo_uuid=repo_uuid,
+                            pre_text=(ctx_map.get(hunk.hunk_id) or (None,))[0],
                         ))
                         continue
 
                     removed_calls = [
                         n_line for n_line, c_line in net_removed
-                        if _CALL_ORDER_LINE_RE.search(c_line)
+                        if not _is_pure_log_stmt(n_line) and _CALL_ORDER_LINE_RE.search(c_line)
                     ]
                     if removed_calls:
                         if any(added_norm):
-                            issues.append(ValidationIssue(
-                                code='LOGIC_CALL_ORDER_CHANGED',
-                                severity='block',
-                                message=(
-                                    f'r{assessment.revision} `{hunk.relative_path}` 修改了现有方法调用语句，'
-                                    '无法自动确认副作用与调用顺序安全，已暂停交人工核实。'
+                            issues.append(_bind_logic_risk_issue(
+                                ValidationIssue(
+                                    code='LOGIC_CALL_ORDER_CHANGED',
+                                    severity='block',
+                                    message=(
+                                        f'r{assessment.revision} `{hunk.relative_path}` 修改了现有方法调用语句，'
+                                        '无法自动确认副作用与调用顺序安全，已暂停交人工核实。'
+                                    ),
+                                    detail=hunk.hunk_id,
                                 ),
-                                detail=hunk.hunk_id,
+                                hunk=hunk,
+                                revision=assessment.revision,
+                                rel_path=fp.relative_path,
+                                target_wc_path=target_wc_path,
+                                repo_uuid=repo_uuid,
+                                pre_text=(ctx_map.get(hunk.hunk_id) or (None,))[0],
                             ))
                         else:
-                            issues.append(ValidationIssue(
-                                code='LOGIC_GUARD_REMOVED',
-                                severity='block',
-                                message=(
-                                    f'r{assessment.revision} `{hunk.relative_path}` 删除了现有方法调用语句（`{removed_calls[0][:70]}`），'
-                                    '已暂停自动放行，请确认不会破坏目标分支原有业务规则。'
+                            issues.append(_bind_logic_risk_issue(
+                                ValidationIssue(
+                                    code='LOGIC_GUARD_REMOVED',
+                                    severity='block',
+                                    message=(
+                                        f'r{assessment.revision} `{hunk.relative_path}` 删除了现有方法调用语句（`{removed_calls[0][:70]}`），'
+                                        '已暂停自动放行，请确认不会破坏目标分支原有业务规则。'
+                                    ),
+                                    detail=f'{hunk.hunk_id} | -{removed_calls[0][:90]}',
                                 ),
-                                detail=f'{hunk.hunk_id} | -{removed_calls[0][:90]}',
+                                hunk=hunk,
+                                revision=assessment.revision,
+                                rel_path=fp.relative_path,
+                                target_wc_path=target_wc_path,
+                                repo_uuid=repo_uuid,
+                                pre_text=(ctx_map.get(hunk.hunk_id) or (None,))[0],
                             ))
                         continue
 
@@ -2586,43 +2859,67 @@ def assess_target_logic_risks(
                             added_norm,
                             [l for l in hunk.added_lines if not _is_code_comment_line(l)],
                         )
-                        if n and _LOGIC_GUARD_LINE_RE.search(_strip_inline_code_noise(ln, is_python=is_python))
+                        if n and not _is_pure_log_stmt(n) and _LOGIC_GUARD_LINE_RE.search(_strip_inline_code_noise(ln, is_python=is_python))
                     ]
                     if added_guards and net_removed:
-                        issues.append(ValidationIssue(
-                            code='LOGIC_PRESERVATION_REVIEW',
-                            severity='block',
-                            message=(
-                                f'r{assessment.revision} `{hunk.relative_path}` 在修改现有代码的同时调整了判断或过滤逻辑，'
-                                '无法自动确认保留目标分支原行为，已暂停交人工核实。'
+                        issues.append(_bind_logic_risk_issue(
+                            ValidationIssue(
+                                code='LOGIC_PRESERVATION_REVIEW',
+                                severity='block',
+                                message=(
+                                    f'r{assessment.revision} `{hunk.relative_path}` 在修改现有代码的同时调整了判断或过滤逻辑，'
+                                    '无法自动确认保留目标分支原行为，已暂停交人工核实。'
+                                ),
+                                detail=f'{hunk.hunk_id} | +{added_guards[0][:90]}',
                             ),
-                            detail=f'{hunk.hunk_id} | +{added_guards[0][:90]}',
+                            hunk=hunk,
+                            revision=assessment.revision,
+                            rel_path=fp.relative_path,
+                            target_wc_path=target_wc_path,
+                            repo_uuid=repo_uuid,
+                            pre_text=(ctx_map.get(hunk.hunk_id) or (None,))[0],
                         ))
                         continue
 
                     wrapped_ctx = _detect_added_branch_wrap(hunk.raw_lines, is_python=is_python)
                     if wrapped_ctx is not None:
-                        issues.append(ValidationIssue(
-                            code='LOGIC_GUARD_WRAPPED',
-                            severity='block',
-                            message=(
-                                f'r{assessment.revision} `{hunk.relative_path}` 新增条件分支包裹现有代码（如 `{wrapped_ctx}`），'
-                                '可能导致原有校验或调用被跳过，已暂停交人工核实。'
+                        issues.append(_bind_logic_risk_issue(
+                            ValidationIssue(
+                                code='LOGIC_GUARD_WRAPPED',
+                                severity='block',
+                                message=(
+                                    f'r{assessment.revision} `{hunk.relative_path}` 新增条件分支包裹现有代码（如 `{wrapped_ctx}`），'
+                                    '可能导致原有校验或调用被跳过，已暂停交人工核实。'
+                                ),
+                                detail=f'{hunk.hunk_id} | {wrapped_ctx}',
                             ),
-                            detail=f'{hunk.hunk_id} | {wrapped_ctx}',
+                            hunk=hunk,
+                            revision=assessment.revision,
+                            rel_path=fp.relative_path,
+                            target_wc_path=target_wc_path,
+                            repo_uuid=repo_uuid,
+                            pre_text=(ctx_map.get(hunk.hunk_id) or (None,))[0],
                         ))
                         continue
 
                     # 兜底安全阀：无法归属到已识别方法体时，若差异块同时删除并重加了受保护调用/条件（防文本数量抵消漏报移动或重缩进）
                     if _fallback_protected_rearranged_or_branch_changed(hunk, is_python=is_python):
-                        issues.append(ValidationIssue(
-                            code='LOGIC_PRESERVATION_REVIEW',
-                            severity='block',
-                            message=(
-                                f'r{assessment.revision} `{hunk.relative_path}` 无法完整识别所属方法/分支范围，'
-                                '且差异涉及原有校验/条件或调用语句的重排/缩进/分支调整，已暂停交人工核实。'
+                        issues.append(_bind_logic_risk_issue(
+                            ValidationIssue(
+                                code='LOGIC_PRESERVATION_REVIEW',
+                                severity='block',
+                                message=(
+                                    f'r{assessment.revision} `{hunk.relative_path}` 无法完整识别所属方法/分支范围，'
+                                    '且差异涉及原有校验/条件或调用语句的重排/缩进/分支调整，已暂停交人工核实。'
+                                ),
+                                detail=hunk.hunk_id,
                             ),
-                            detail=hunk.hunk_id,
+                            hunk=hunk,
+                            revision=assessment.revision,
+                            rel_path=fp.relative_path,
+                            target_wc_path=target_wc_path,
+                            repo_uuid=repo_uuid,
+                            pre_text=(ctx_map.get(hunk.hunk_id) or (None,))[0],
                         ))
                         continue
 
@@ -2630,11 +2927,19 @@ def assess_target_logic_risks(
                 bypass = _detect_early_exit_bypass(hunk, pre_context=ctx_map.get(hunk.hunk_id))
                 if bypass is not None:
                     code, msg, detail = bypass
-                    issues.append(ValidationIssue(
-                        code=code,
-                        severity='block',
-                        message=msg,
-                        detail=detail,
+                    issues.append(_bind_logic_risk_issue(
+                        ValidationIssue(
+                            code=code,
+                            severity='block',
+                            message=msg,
+                            detail=detail,
+                        ),
+                        hunk=hunk,
+                        revision=assessment.revision,
+                        rel_path=fp.relative_path,
+                        target_wc_path=target_wc_path,
+                        repo_uuid=repo_uuid,
+                        pre_text=(ctx_map.get(hunk.hunk_id) or (None,))[0],
                     ))
     return tuple(issues)
 

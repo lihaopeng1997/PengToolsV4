@@ -92,6 +92,9 @@ class MergeSelectionSession:
     confirmed_revert_revs: set[int] = field(default_factory=set)
     confirmed_revert_bindings: dict[int, tuple] = field(default_factory=dict)
     stage2_revert_evidence_snapshots: dict[int, tuple] = field(default_factory=dict)
+    confirmed_logic_risk_ids: set[str] = field(default_factory=set)
+    confirmed_logic_risk_bindings: dict[str, tuple[str, str, str, str]] = field(default_factory=dict)
+    stage2_logic_risk_snapshots: dict[str, tuple[str, str, str, str]] = field(default_factory=dict)
     confirmed_suspected_ids: set[str] = field(default_factory=set)
     config_decisions: dict[str, ConfigTriageDecision] = field(default_factory=dict)
     stage2_scan_cache: Stage2ScanCache = field(default_factory=Stage2ScanCache)
@@ -307,6 +310,9 @@ class MergeSelectionSession:
         self.confirmed_revert_revs.clear()
         self.confirmed_revert_bindings.clear()
         self.stage2_revert_evidence_snapshots.clear()
+        self.confirmed_logic_risk_ids.clear()
+        self.confirmed_logic_risk_bindings.clear()
+        self.stage2_logic_risk_snapshots.clear()
         self.confirmed_suspected_ids.clear()
         self.config_decisions.clear()
         self.stage2_scan_cache = Stage2ScanCache()
@@ -323,6 +329,15 @@ class MergeSelectionSession:
                     binding = self._build_revert_confirmation_binding(hf.revision)
                     if binding is not None:
                         self.stage2_revert_evidence_snapshots[hf.revision] = binding
+            # Stage 3B：同步缓存可确认 LOGIC_* 风险快照，支持一次连续勾选多项后再统一复核
+            self.stage2_logic_risk_snapshots.clear()
+            for issue in report.confirmable_logic_risks():
+                self.stage2_logic_risk_snapshots[issue.confirmation_id] = (
+                    issue.risk_hunk_id,
+                    issue.code,
+                    issue.target_snapshot_sha256,
+                    issue.source_diff_fingerprint,
+                )
 
     def set_hunk_excluded(self, hunk_id: str, excluded: bool) -> bool:
         hid = str(hunk_id or '').strip()
@@ -335,11 +350,14 @@ class MergeSelectionSession:
             self.excluded_hunk_ids.discard(hid)
         changed = (hid in self.excluded_hunk_ids) != before
         if changed:
-            # 调整差异块勾选范围时，关联配置裁决、历史回退确认与旧回退证据快照全部立即失效（P1-01）
+            # 调整差异块勾选范围时，关联配置裁决、历史回退确认、逻辑风险确认与快照全部立即失效（P1-01）
             self._invalidate_config_decisions_for_hunk(hid)
             self.confirmed_revert_revs.clear()
             self.confirmed_revert_bindings.clear()
             self.stage2_revert_evidence_snapshots.clear()
+            self.confirmed_logic_risk_ids.clear()
+            self.confirmed_logic_risk_bindings.clear()
+            self.stage2_logic_risk_snapshots.clear()
             self.stage2_report = None
         return changed
 
@@ -462,10 +480,13 @@ class MergeSelectionSession:
             self.config_decisions.pop(key, None)
 
     def stage2_verdict_status(self) -> tuple[str, str]:
-        """实时返回 Stage 2 四态核查结论（含最新人工疑似确认状态）。"""
+        """实时返回 Stage 2 四态核查结论（含最新人工疑似与 LOGIC_* 确认状态）。"""
         if self.stage2_report is None:
             return 'not_run', '尚未执行 Stage 2 深度核查。'
-        return self.stage2_report.evaluate_verdict(self.confirmed_suspected_ids)
+        return self.stage2_report.evaluate_verdict(
+            self.confirmed_suspected_ids,
+            self.confirmed_logic_risk_ids,
+        )
 
     def _build_revert_confirmation_binding(self, revision: int) -> tuple | None:
         """为指定修订生成绑定实际批准差异块、目标工作副本快照及回退证据的不可伪造确认键（P1-01）。"""
@@ -533,6 +554,9 @@ class MergeSelectionSession:
         self.confirmed_revert_revs.clear()
         self.confirmed_revert_bindings.clear()
         self.stage2_revert_evidence_snapshots.clear()
+        self.confirmed_logic_risk_ids.clear()
+        self.confirmed_logic_risk_bindings.clear()
+        self.stage2_logic_risk_snapshots.clear()
         self.confirmed_suspected_ids.clear()
         self.config_decisions.clear()
         self.stage2_scan_cache = Stage2ScanCache()
@@ -562,6 +586,26 @@ class MergeSelectionSession:
                 if report.target_url.strip().rstrip('/') != self.target_url.strip().rstrip('/'):
                     return False
         return True
+
+    def set_logic_risk_confirmed(self, confirmation_id: str, confirmed: bool) -> bool:
+        """勾选或取消可确认 LOGIC_* 风险：复用当轮快照缓存支持连续多选，变更后置空 stage2_report 强制重核。"""
+        cid = str(confirmation_id or '').strip()
+        if not cid:
+            return False
+        before = cid in self.confirmed_logic_risk_ids
+        if confirmed:
+            binding = self.stage2_logic_risk_snapshots.get(cid)
+            if binding is None:
+                return False
+            self.confirmed_logic_risk_ids.add(cid)
+            self.confirmed_logic_risk_bindings[cid] = binding
+        else:
+            self.confirmed_logic_risk_ids.discard(cid)
+            self.confirmed_logic_risk_bindings.pop(cid, None)
+        changed = (cid in self.confirmed_logic_risk_ids) != before
+        if changed:
+            self.stage2_report = None
+        return changed
 
 
 def _hunk_revision(hunk_id: str) -> int | None:

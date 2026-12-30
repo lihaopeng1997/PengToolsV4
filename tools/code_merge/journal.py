@@ -28,10 +28,13 @@ from datetime import datetime, timezone
 
 from config import CODE_MERGE_TASKS_DIR
 from tools.code_merge.models import (
+    CONFIRMABLE_LOGIC_RISK_CODES,
+    NON_CONFIRMABLE_LOGIC_RISK_CODES,
     Stage1PreflightReport,
     Stage2AnalysisReport,
     SvnStatusEntry,
     SvnWorkingCopySnapshot,
+    compute_logic_risk_confirmation_id,
     compute_preflight_snapshot_fingerprint,
 )
 from tools.code_merge.svn_readonly import (
@@ -46,6 +49,7 @@ from tools.code_merge.svn_readonly import (
     redact_svn_url,
 )
 from tools.code_merge.svn_write_guard import (
+    detect_leftover_conflict_markers,
     get_process_create_time,
     normalize_wc_key,
     resolve_safe_wc_path,
@@ -578,6 +582,8 @@ class BatchJournalRecord:
     unverified_paths: tuple[str, ...] = ()
     unverified_unversioned_paths: tuple[str, ...] = ()
     external_unattributed_paths: tuple[str, ...] = ()
+    manual_resolved_paths: tuple[str, ...] = ()
+    ai_resolved_paths: tuple[str, ...] = ()
     created_unversioned_paths: dict[str, str] = field(default_factory=dict)  # rel_path -> sha256
     error_code: str = ''
     error_summary: str = ''
@@ -605,6 +611,8 @@ class BatchJournalRecord:
             'unverified_paths': list(self.unverified_paths),
             'unverified_unversioned_paths': list(self.unverified_unversioned_paths),
             'external_unattributed_paths': list(self.external_unattributed_paths),
+            'manual_resolved_paths': list(self.manual_resolved_paths),
+            'ai_resolved_paths': list(self.ai_resolved_paths),
             'created_unversioned_paths': dict(sorted(self.created_unversioned_paths.items())),
             'error_code': self.error_code,
             'error_summary': sanitize_journal_summary(self.error_summary),
@@ -647,6 +655,8 @@ class BatchJournalRecord:
             unverified_paths=tuple(_normalize_rel_path(p) for p in (data.get('unverified_paths') or ())),
             unverified_unversioned_paths=tuple(_normalize_rel_path(p) for p in (data.get('unverified_unversioned_paths') or ())),
             external_unattributed_paths=tuple(_normalize_rel_path(p) for p in (data.get('external_unattributed_paths') or ())),
+            manual_resolved_paths=tuple(_normalize_rel_path(p) for p in (data.get('manual_resolved_paths') or ())),
+            ai_resolved_paths=tuple(_normalize_rel_path(p) for p in (data.get('ai_resolved_paths') or ())),
             created_unversioned_paths={
                 _normalize_rel_path(k): str(v) for k, v in raw_created.items()
             } if isinstance(raw_created, dict) else {},
@@ -732,6 +742,7 @@ class MergeTaskJournal:
     skipped_revisions: tuple[tuple[int, str], ...] = ()
     approved_hunk_ids: tuple[str, ...] = ()
     excluded_hunk_ids: tuple[str, ...] = ()
+    confirmed_logic_risk_bindings: tuple[str, ...] = ()
     preflight_snapshot_fingerprint: str = ''
     approval_bound: bool = False
     approval_fingerprint: str = ''
@@ -765,6 +776,7 @@ class MergeTaskJournal:
             'skipped_revisions': [[int(r), str(reason)] for r, reason in self.skipped_revisions],
             'approved_hunk_ids': list(self.approved_hunk_ids),
             'excluded_hunk_ids': list(self.excluded_hunk_ids),
+            'confirmed_logic_risk_bindings': list(self.confirmed_logic_risk_bindings),
             'preflight_snapshot_fingerprint': self.preflight_snapshot_fingerprint,
             'approval_bound': bool(self.approval_bound),
             'approval_fingerprint': self.approval_fingerprint,
@@ -823,6 +835,7 @@ class MergeTaskJournal:
             ),
             approved_hunk_ids=tuple(str(h) for h in (data.get('approved_hunk_ids') or ())),
             excluded_hunk_ids=tuple(str(h) for h in (data.get('excluded_hunk_ids') or ())),
+            confirmed_logic_risk_bindings=tuple(str(k) for k in (data.get('confirmed_logic_risk_bindings') or ())),
             preflight_snapshot_fingerprint=str(data.get('preflight_snapshot_fingerprint') or ''),
             approval_bound=bool(data.get('approval_bound')),
             approval_fingerprint=str(data.get('approval_fingerprint') or ''),
@@ -1087,6 +1100,7 @@ def compute_journal_approval_fingerprint(
     skipped_revisions: tuple[tuple[int, str], ...] = (),
     approved_hunk_ids: tuple[str, ...],
     excluded_hunk_ids: tuple[str, ...],
+    confirmed_logic_risk_bindings: tuple[str, ...] = (),
 ) -> str:
     """基于审批后的完整合并范围与批次约束计算可复算审批指纹（供建账写入与每批登记前重新核验）。"""
     fp_payload = {
@@ -1104,6 +1118,7 @@ def compute_journal_approval_fingerprint(
         'skipped_revisions': [[int(r), str(reason)] for r, reason in skipped_revisions],
         'approved_hunk_ids': sorted(str(h) for h in approved_hunk_ids),
         'excluded_hunk_ids': sorted(str(h) for h in excluded_hunk_ids),
+        'confirmed_logic_risk_bindings': sorted(str(k) for k in confirmed_logic_risk_bindings),
     }
     return compute_bytes_sha256(json.dumps(fp_payload, sort_keys=True, separators=(',', ':')).encode('utf-8'))
 
@@ -1212,6 +1227,7 @@ def _validate_stage1_stage2_binding(
         missing_hunk_set = set(hf.missing_hunk_ids) if hf is not None else set()
         is_partially_in_target = bool(hf is not None and hf.status == 'partially_in_target')
         is_reverted_confirmed = bool(hf is not None and hf.status == 'reverted_confirmed')
+        is_conflict_possible = bool(hf is not None and hf.status == 'not_merged_conflict_possible')
 
         # P1-A1：部分已存在或已确认回退版本若仍带有未核实或无法精确匹配的差异，必须暂停禁止生成写入计划！
         if is_partially_in_target or is_reverted_confirmed:
@@ -1220,6 +1236,27 @@ def _validate_stage1_stage2_binding(
                     f'r{rev_i} 存在未核实或无法精确确认的差异'
                     f'（unverifiable={len(hf.unverifiable_items)}, diverged={len(hf.diverged_hunk_ids)}），'
                     '禁止生成写入执行计划。'
+                )
+
+        # Stage 3B S3B-1：纯净未合入分叉修订严禁混入拆块或配置排除，且每个分叉块须有 NATIVE_MERGE_CONFLICT_POSSIBLE 确认绑定
+        if is_conflict_possible:
+            if (sa is not None and (sa.is_partial or r_exc_hunks)) or has_partial_cfg:
+                raise JournalIntegrityError(
+                    f'r{rev_i} 为上下文分叉待三方合并修订，禁止与拆块/配置排除混用，请取消局部排除或转人工合并。'
+                )
+            confirmed_ncp_hids = {
+                it.risk_hunk_id
+                for it in stage2_report.blocking_issues
+                if (
+                    it.code == 'NATIVE_MERGE_CONFLICT_POSSIBLE'
+                    and it.confirmable
+                    and it.confirmation_id in set(stage2_report.confirmed_logic_risk_ids)
+                )
+            }
+            missing_ncp = sorted(set(hf.diverged_hunk_ids) - confirmed_ncp_hids)
+            if missing_ncp:
+                raise JournalIntegrityError(
+                    f'r{rev_i} 存在未确认的上下文分叉差异块（{missing_ncp[:5]}），禁止生成写入执行计划。'
                 )
 
         # P1-A1：对所有历史状态先按块排除已存在（present）与明确排除（excluded）的差异块；
@@ -1277,7 +1314,19 @@ def _validate_stage1_stage2_binding(
         approved_ids.extend(eff_hunks_tuple)
         excluded_ids.extend(r_exc_hunks)
 
-        if is_partial_r:
+        if is_conflict_possible:
+            # Stage 3B S3B-1：强制拆分为独立单修订 native_merge 批次（严禁合并入区间批次，严禁改走 partial_hunk_apply）
+            per_rev_plan[rev_i] = (
+                'single',
+                ('native_merge',),
+                False,
+                tuple(sorted(r_app_paths)),
+                tuple(sorted(r_exc_paths)),
+                (),
+                eff_hunks_tuple,
+                (),
+            )
+        elif is_partial_r:
             per_rev_plan[rev_i] = (
                 'single',
                 ('partial_hunk_apply',),
@@ -1378,6 +1427,50 @@ def _validate_stage1_stage2_binding(
     planned_specs = tuple(specs)
     planned_batches = tuple(s.revisions for s in planned_specs)
     skipped_tuple = tuple(skipped_revs)
+
+    # Stage 3B：校验所有 LOGIC_* 风险——扫描截断严禁建账；可确认风险必须同时具备完整无明文哈希绑定键
+    binding_map: dict[str, tuple[str, str, str, str]] = {}
+    for b_tup in stage2_report.confirmed_logic_risk_bindings:
+        if len(b_tup) != 4:
+            continue
+        recomputed = compute_logic_risk_confirmation_id(
+            hunk_id=b_tup[0],
+            issue_code=b_tup[1],
+            target_snapshot_sha256=b_tup[2],
+            source_diff_fingerprint=b_tup[3],
+        )
+        binding_map[recomputed] = (str(b_tup[0]), str(b_tup[1]), str(b_tup[2]), str(b_tup[3]))
+    confirmed_logic_set = set(stage2_report.confirmed_logic_risk_ids)
+    logic_risk_keys: list[str] = []
+    for issue in stage2_report.blocking_issues:
+        if issue.code in NON_CONFIRMABLE_LOGIC_RISK_CODES:
+            raise JournalIntegrityError(
+                f'LOGIC_SCOPE_SCAN_INCOMPLETE 禁止人工勾选放行，请转 IDEA 或 TortoiseSVN 人工合并：{issue.message}'
+            )
+        if not (issue.confirmable and issue.code in CONFIRMABLE_LOGIC_RISK_CODES and issue.confirmation_id):
+            raise JournalIntegrityError(f'存在不可勾选的阻塞风险项 `{issue.code}`，禁止建账。')
+        if issue.confirmation_id not in confirmed_logic_set or issue.confirmation_id not in binding_map:
+            raise JournalIntegrityError(
+                f'LOGIC_* 风险 `{issue.code}` 缺少有效的当前快照人工确认绑定键，禁止建账。'
+            )
+        exp_cid = compute_logic_risk_confirmation_id(
+            hunk_id=issue.risk_hunk_id,
+            issue_code=issue.code,
+            target_snapshot_sha256=issue.target_snapshot_sha256,
+            source_diff_fingerprint=issue.source_diff_fingerprint,
+        )
+        if exp_cid != issue.confirmation_id or binding_map[issue.confirmation_id] != (
+            issue.risk_hunk_id,
+            issue.code,
+            issue.target_snapshot_sha256,
+            issue.source_diff_fingerprint,
+        ):
+            raise JournalIntegrityError(
+                f'LOGIC_* 风险 `{issue.code}` 的绑定哈希核验失败（可能已篡改或快照漂移），禁止建账。'
+            )
+        logic_risk_keys.append(f'{issue.code}:{issue.confirmation_id}')
+    confirmed_logic_keys_tuple = tuple(sorted(set(logic_risk_keys)))
+
     fp = compute_journal_approval_fingerprint(
         project_id=preflight_report.project_id,
         direction_id=preflight_report.direction_id,
@@ -1393,8 +1486,9 @@ def _validate_stage1_stage2_binding(
         skipped_revisions=skipped_tuple,
         approved_hunk_ids=tuple(approved_ids),
         excluded_hunk_ids=tuple(excluded_ids),
+        confirmed_logic_risk_bindings=confirmed_logic_keys_tuple,
     )
-    return tuple(approved_ids), tuple(excluded_ids), planned_batches, planned_specs, skipped_tuple, expected_pf_fp, fp
+    return tuple(approved_ids), tuple(excluded_ids), planned_batches, planned_specs, skipped_tuple, expected_pf_fp, fp, confirmed_logic_keys_tuple
 
 
 def create_update_only_task_journal(
@@ -1454,7 +1548,7 @@ def create_task_journal_from_stage2(
         preflight_report.target_wc_path,
         cancel_token=cancel_token,
     )
-    approved_ids, excluded_ids, planned_batches, planned_specs, skipped_revs, pf_snap_fp, approval_fp = _validate_stage1_stage2_binding(
+    approved_ids, excluded_ids, planned_batches, planned_specs, skipped_revs, pf_snap_fp, approval_fp, logic_risk_keys = _validate_stage1_stage2_binding(
         preflight_report=preflight_report,
         stage2_report=stage2_report,
         baseline=baseline,
@@ -1476,6 +1570,7 @@ def create_task_journal_from_stage2(
         skipped_revisions=skipped_revs,
         approved_hunk_ids=approved_ids,
         excluded_hunk_ids=excluded_ids,
+        confirmed_logic_risk_bindings=logic_risk_keys,
         preflight_snapshot_fingerprint=pf_snap_fp,
         approval_bound=True,
         approval_fingerprint=approval_fp,
@@ -1838,6 +1933,7 @@ def record_batch_intent(
         skipped_revisions=journal.skipped_revisions,
         approved_hunk_ids=journal.approved_hunk_ids,
         excluded_hunk_ids=journal.excluded_hunk_ids,
+        confirmed_logic_risk_bindings=journal.confirmed_logic_risk_bindings,
     )
     if journal.approval_fingerprint != expected_fp:
         raise JournalIntegrityError(
@@ -2086,7 +2182,11 @@ def record_batch_result(
     norm_changed = tuple(sorted(set(norm_changed_list)))
     norm_changed_set = set(norm_changed)
 
-    # P1-A：当申报 `status == 'completed'` 时，逐项核对获批路径集合与同文件拆分差异块集合（漏项或越界禁止宣告完成！）
+    wc_snap = get_working_copy_snapshot(journal.target_wc_path, check_remote=False, cancel_token=cancel_token)
+    props_map = capture_wc_all_props_sha256(journal.target_wc_path, cancel_token=cancel_token)
+
+    # P1-A / S3B-R2-3：当申报 `status == 'completed'` 时，逐项核对获批路径集合与同文件拆分差异块集合；
+    # 对于 `native_merge` 模式且本批确实推进了 `svn:mergeinfo` 属性时，允许因多修订净零抵消或三方自然收敛而未变化的目标文件。
     batch_spec = next(
         (s for s in journal.planned_batch_specs if s.revisions == target_batch.source_revisions),
         None,
@@ -2096,9 +2196,19 @@ def record_batch_result(
         required_files = set(batch_spec.approved_paths) if batch_spec is not None else {p for p in target_batch.intended_paths if p}
         missing_req = sorted(required_files - norm_changed_set)
         if missing_req:
-            raise JournalIntegrityError(
-                f'BATCH_RESULT_MISSING_APPROVED_PATHS: 批次 {batch_id} 申报 completed，但缺少已批准目标文件 {missing_req}，禁止误标完成。'
-            )
+            mergeinfo_advanced = False
+            if target_batch.mode == 'native_merge':
+                for mp in norm_changed_set:
+                    pre_ms = target_batch.pre_batch_snapshots.get(mp)
+                    pre_mp = dict(pre_ms.props_sha256) if pre_ms is not None else {}
+                    live_mp = dict(sorted(props_map.get(mp, {}).items()))
+                    if live_mp.get('svn:mergeinfo') != pre_mp.get('svn:mergeinfo'):
+                        mergeinfo_advanced = True
+                        break
+            if not mergeinfo_advanced:
+                raise JournalIntegrityError(
+                    f'BATCH_RESULT_MISSING_APPROVED_PATHS: 批次 {batch_id} 申报 completed，但缺少已批准目标文件 {missing_req}，禁止误标完成。'
+                )
         allowed_ancestors: set[str] = set()
         for rp in required_files:
             parts = rp.split('/')
@@ -2120,9 +2230,6 @@ def record_batch_result(
             raise JournalIntegrityError(
                 f'BATCH_RESULT_HUNK_MISMATCH: 批次 {batch_id} 申报的 applied_hunk_ids 与意图不一致，禁止宣告完成。'
             )
-
-    wc_snap = get_working_copy_snapshot(journal.target_wc_path, check_remote=False, cancel_token=cancel_token)
-    props_map = capture_wc_all_props_sha256(journal.target_wc_path, cancel_token=cancel_token)
 
     post_snaps: dict[str, PathStateSnapshot] = {}
     contaminated: list[str] = []
@@ -2308,6 +2415,328 @@ def record_batch_result(
     )
     return save_task_journal(
         replace(journal, task_state=next_task_state, batches=new_batches),
+        tasks_dir=tasks_dir,
+    )
+
+
+def finalize_conflict_batch_completed(
+    journal: MergeTaskJournal,
+    *,
+    batch_id: str,
+    manual_resolved_paths: tuple[str, ...] = (),
+    ai_resolved_paths: tuple[str, ...] = (),
+    expected_post_sha256: dict[str, str] | None = None,
+    expected_post_props_sha256: dict[str, dict[str, str]] | None = None,
+    applied_hunk_ids: tuple[str, ...] = (),
+    tasks_dir: str | None = None,
+    cancel_token: SvnCancelToken | None = None,
+) -> MergeTaskJournal:
+    """CAS 保护的 `paused_conflict` → `completed` 冲突解决收口函数。
+
+    约束：
+    - 仅允许对 `status == 'paused_conflict'` 且无污染/未验证项的批次晋升完成；
+    - 全工作副本必须零 SVN 冲突且全部已解决文件零行首残留冲突标记（避免误判 `// =======`）；
+    - `manual_resolved_paths`（人工在 IDEA 解决）与 `ai_resolved_paths`（工具原子写入）互斥，均须覆盖全部历史冲突路径；
+    - `ai_resolved_paths` 必须核验独立 64 位写后 SHA-256 与属性指纹；
+    - 人工解决文件在日志中持久记录于 `manual_resolved_paths`，允许续跑后续批次，但回滚预览强制归入 `manual_keep`。
+    """
+    _verify_journal_disk_cas(journal, tasks_dir=tasks_dir)
+    target_batch = next((b for b in journal.batches if b.batch_id == batch_id), None)
+    if target_batch is None:
+        raise JournalIntegrityError(f'未找到批次记录：{batch_id}')
+    if target_batch.status != 'paused_conflict':
+        raise JournalIntegrityError(f'批次 {batch_id} 当前状态为 {target_batch.status}，仅允许从 paused_conflict 收口为 completed。')
+    if (
+        target_batch.contaminated_paths
+        or target_batch.unverified_paths
+        or target_batch.unverified_unversioned_paths
+        or target_batch.external_unattributed_paths
+    ):
+        raise JournalIntegrityError(
+            f'批次 {batch_id} 存在污染、未验证或外部脏路径，禁止直接晋升 completed，请人工核实或回滚。'
+        )
+
+    manual_norm: set[str] = set()
+    for p in manual_resolved_paths:
+        n_rel, _ = resolve_safe_wc_path(journal.target_wc_path, p)
+        if n_rel:
+            manual_norm.add(n_rel)
+    ai_norm: set[str] = set()
+    for p in ai_resolved_paths:
+        n_rel, _ = resolve_safe_wc_path(journal.target_wc_path, p)
+        if n_rel:
+            ai_norm.add(n_rel)
+    overlap = sorted(manual_norm & ai_norm)
+    if overlap:
+        raise JournalIntegrityError(f'冲突解决归属重叠（同时申报人工与 AI）：{overlap}')
+
+    prev_conflicted = {
+        p for p, snap in target_batch.post_batch_snapshots.items()
+        if (
+            snap.wc_item == 'conflicted'
+            or snap.wc_props == 'conflicted'
+            or snap.wc_tree_conflicted
+            or bool(snap.conflict_aux_paths)
+        )
+    }
+    missing_resolution = sorted(prev_conflicted - (manual_norm | ai_norm | set(target_batch.ai_resolved_paths)))
+    if missing_resolution:
+        raise JournalIntegrityError(f'仍有历史冲突路径未明确申报解决方式（manual/ai）：{missing_resolution}')
+
+    persisted_ai = set(target_batch.ai_resolved_paths)
+    # 若调用方未重复传入已即时落账的 AI 路径，自动并入（且绝不能同时申报为 manual）
+    manual_overlap_persisted = sorted(manual_norm & persisted_ai)
+    if manual_overlap_persisted:
+        raise JournalIntegrityError(f'冲突路径已由 AI 即时落账，禁止重复申报为人工解决：{manual_overlap_persisted}')
+    ai_norm.update(persisted_ai)
+
+    allowed_batch_paths = set(target_batch.actual_changed_paths)
+    unknown_declared = sorted((manual_norm | ai_norm) - allowed_batch_paths)
+    if unknown_declared:
+        raise JournalIntegrityError(f'声明的已解决路径不在该冲突批次变更清单内：{unknown_declared}')
+
+    wc_snap = get_working_copy_snapshot(journal.target_wc_path, check_remote=False, cancel_token=cancel_token)
+    if wc_snap.has_conflicts or any(e.has_conflict for e in wc_snap.entries):
+        live_c = sorted({_normalize_rel_path(e.path) or '<root>' for e in wc_snap.entries if e.has_conflict})
+        raise JournalIntegrityError(f'工作副本仍存在未解决的 SVN 冲突（{"、".join(live_c[:5])}），禁止收口批次。')
+
+    # 检查全部已解决文件零行首残留冲突标记
+    for rel_p in sorted(manual_norm | ai_norm):
+        _, abs_p = resolve_safe_wc_path(journal.target_wc_path, rel_p)
+        if os.path.isfile(abs_p):
+            hits = detect_leftover_conflict_markers(abs_p)
+            if hits:
+                raise JournalIntegrityError(
+                    f'文件 `{rel_p}` 仍存在行首残留冲突标记（第 {", ".join(str(x) for x in hits[:6])} 行），禁止收口批次。'
+                )
+
+    props_map = capture_wc_all_props_sha256(journal.target_wc_path, cancel_token=cancel_token)
+    exp_sha_map = {_normalize_rel_path(k): str(v) for k, v in (expected_post_sha256 or {}).items()}
+    exp_props_map = {_normalize_rel_path(k): dict(sorted(v.items())) for k, v in (expected_post_props_sha256 or {}).items()}
+
+    # 校验工作副本不存在本批之外的新外部脏路径
+    prior_expected = _expected_pre_batch_state_map(journal)
+    baseline_unv = set(journal.baseline.unversioned_paths_at_start) if journal.baseline is not None else set()
+    for e in wc_snap.entries:
+        rel_e = _normalize_rel_path(e.path)
+        if rel_e in allowed_batch_paths:
+            continue
+        if e.wc_item == 'unversioned' and rel_e in baseline_unv:
+            continue
+        is_dirty = (
+            e.has_conflict
+            or e.wc_copied
+            or e.wc_switched
+            or e.wc_item in ('modified', 'added', 'deleted', 'replaced', 'missing', 'obstructed', 'unversioned', 'conflicted')
+            or e.wc_props in ('modified', 'conflicted')
+        )
+        if not is_dirty:
+            continue
+        prev_snap = prior_expected.get(rel_e)
+        if prev_snap is not None:
+            cur_snap = capture_path_snapshot(
+                journal.target_wc_path, rel_e, wc_snapshot=wc_snap, all_props_sha256=props_map, cancel_token=cancel_token
+            )
+            if (
+                cur_snap.content_sha256 == prev_snap.content_sha256
+                and cur_snap.props_sha256 == prev_snap.props_sha256
+                and cur_snap.wc_item == prev_snap.wc_item
+                and cur_snap.wc_props == prev_snap.wc_props
+            ):
+                continue
+        raise JournalIntegrityError(f'冲突收口时检测到批次外外部改动 `{rel_e or "<root>"}`，禁止晋升 completed。')
+
+    new_post_snaps = dict(target_batch.post_batch_snapshots)
+    demoted_to_manual: set[str] = set()
+    for rel_p in sorted(manual_norm | ai_norm):
+        snap = capture_path_snapshot(
+            journal.target_wc_path,
+            rel_p,
+            wc_snapshot=wc_snap,
+            all_props_sha256=props_map,
+            cancel_token=cancel_token,
+        )
+        if rel_p in ai_norm:
+            prev_ai_snap = target_batch.post_batch_snapshots.get(rel_p) if rel_p in persisted_ai else None
+            exp_sha = exp_sha_map.get(rel_p) or (prev_ai_snap.content_sha256 if prev_ai_snap is not None else '')
+            if snap.exists and snap.node_kind == 'file':
+                content_drifted = (len(exp_sha) != 64 or snap.content_sha256 != exp_sha)
+            else:
+                # S3B-R3-2：AI 应用后文件被人工删除或改为目录/缺失态，同样视作人工改动降级保护
+                content_drifted = True
+            if prev_ai_snap is not None and (
+                snap.exists != prev_ai_snap.exists
+                or snap.node_kind != prev_ai_snap.node_kind
+                or snap.wc_item != prev_ai_snap.wc_item
+            ):
+                content_drifted = True
+            exp_props = exp_props_map.get(rel_p)
+            if exp_props is None and prev_ai_snap is not None:
+                exp_props = prev_ai_snap.props_sha256
+            props_drifted = (exp_props is None or snap.props_sha256 != exp_props)
+            if content_drifted or props_drifted:
+                # S3B-R2-4 / S3B-R3-2：AI 应用后开发者在 IDEA 微调/删除保存（且当前零冲突/零行首残留标记），平滑降级为 manual_resolved_paths
+                # 既畅通续跑后续批次，又保证回滚预览按 manual_keep 保护开发者的手工修改成果。
+                demoted_to_manual.add(rel_p)
+        new_post_snaps[rel_p] = snap
+
+    if demoted_to_manual:
+        ai_norm -= demoted_to_manual
+        manual_norm |= demoted_to_manual
+
+    # 同时刷新本批其余路径（含根目录 `""` 与祖先目录 `svn:mergeinfo`）的实时写后快照，确保未漂移
+    for rel_p in sorted(allowed_batch_paths - (manual_norm | ai_norm)):
+        prev_s = target_batch.post_batch_snapshots.get(rel_p)
+        cur_s = capture_path_snapshot(
+            journal.target_wc_path,
+            rel_p,
+            wc_snapshot=wc_snap,
+            all_props_sha256=props_map,
+            cancel_token=cancel_token,
+        )
+        if prev_s is not None and (
+            cur_s.content_sha256 != prev_s.content_sha256
+            or cur_s.props_sha256 != prev_s.props_sha256
+            or cur_s.wc_item != prev_s.wc_item
+            or cur_s.wc_props != prev_s.wc_props
+        ):
+            raise JournalIntegrityError(f'冲突收口时检测到同批非冲突路径 `{rel_p or "<root>"}` 发生漂移，禁止晋升 completed。')
+        new_post_snaps[rel_p] = cur_s
+
+    updated_applied = tuple(sorted(set(str(h) for h in applied_hunk_ids if str(h).strip()))) or target_batch.intended_hunk_ids
+    merged_manual = tuple(sorted(set(target_batch.manual_resolved_paths) | manual_norm))
+    merged_ai = tuple(sorted((set(target_batch.ai_resolved_paths) | ai_norm) - demoted_to_manual))
+    updated_batch = replace(
+        target_batch,
+        status='completed',
+        post_batch_snapshots=new_post_snaps,
+        applied_hunk_ids=updated_applied,
+        manual_resolved_paths=merged_manual,
+        ai_resolved_paths=merged_ai,
+        created_unversioned_paths={},
+        error_code='',
+        error_summary='',
+        finished_at=_utc_now_iso(),
+    )
+    new_batches = tuple(updated_batch if b.batch_id == batch_id else b for b in journal.batches)
+    all_done = (
+        bool(journal.planned_batch_specs)
+        and journal.task_state not in _TERMINAL_TASK_STATES
+        and all(
+            any(b.source_revisions == spec.revisions and is_batch_verified_completed(b) for b in new_batches)
+            and all(is_batch_verified_completed(b) for b in new_batches if b.source_revisions == spec.revisions)
+            for spec in journal.planned_batch_specs
+        )
+        and all(is_batch_verified_completed(b) for b in new_batches)
+    )
+    next_task_state = 'completed' if all_done else 'executing'
+    return save_task_journal(
+        replace(journal, task_state=next_task_state, batches=new_batches),
+        tasks_dir=tasks_dir,
+    )
+
+
+def record_ai_conflict_file_resolved(
+    journal: MergeTaskJournal,
+    *,
+    batch_id: str,
+    relative_path: str,
+    expected_post_sha256: str,
+    expected_post_props_sha256: dict[str, str],
+    tasks_dir: str | None = None,
+    cancel_token: SvnCancelToken | None = None,
+) -> MergeTaskJournal:
+    """Stage 3B S3B-2：单文件 AI 确认应用并执行 `svn resolve` 后即时 CAS 更新预写日志。
+
+    确保即使后续立刻点击「中止并精准回滚」、「暂时关闭」或进程崩溃，回滚预览仍能基于最新 `post_batch_snapshots`
+    准确将该工具写入文件识别为 `revertible`，并保留未解决冲突文件的现场保护。
+    """
+    _verify_journal_disk_cas(journal, tasks_dir=tasks_dir)
+    target_batch = next((b for b in journal.batches if b.batch_id == batch_id), None)
+    if target_batch is None:
+        raise JournalIntegrityError(f'未找到批次记录：{batch_id}')
+    if target_batch.status != 'paused_conflict':
+        raise JournalIntegrityError(f'批次 {batch_id} 当前状态为 {target_batch.status}，仅允许在 paused_conflict 下登记 AI 单文件解冲。')
+    norm_rel, abs_p = resolve_safe_wc_path(journal.target_wc_path, relative_path)
+    if not norm_rel or norm_rel not in set(target_batch.actual_changed_paths):
+        raise JournalIntegrityError(f'路径 `{norm_rel}` 不属于冲突批次 {batch_id} 的实际变更清单。')
+    if norm_rel in set(target_batch.manual_resolved_paths):
+        raise JournalIntegrityError(f'路径 `{norm_rel}` 已登记为人工解决，禁止改写为 AI 解决。')
+    exp_sha = str(expected_post_sha256 or '').strip()
+    if len(exp_sha) != 64:
+        raise JournalIntegrityError(f'AI 解冲文件 `{norm_rel}` 缺少合法 64 位写后 SHA-256。')
+
+    entry = get_single_path_status_entry(journal.target_wc_path, norm_rel, cancel_token=cancel_token)
+    if entry is not None and entry.has_conflict:
+        raise JournalIntegrityError(f'AI 解冲文件 `{norm_rel}` 仍存在 SVN 冲突状态，拒绝更新预写日志。')
+    if os.path.isfile(abs_p):
+        hits = detect_leftover_conflict_markers(abs_p)
+        if hits:
+            raise JournalIntegrityError(
+                f'AI 解冲文件 `{norm_rel}` 仍存在行首残留冲突标记（第 {", ".join(str(x) for x in hits[:6])} 行），拒绝更新日志。'
+            )
+
+    wc_snap = get_working_copy_snapshot(journal.target_wc_path, check_remote=False, cancel_token=cancel_token)
+    props_map = capture_wc_all_props_sha256(journal.target_wc_path, cancel_token=cancel_token)
+    live_snap = capture_path_snapshot(
+        journal.target_wc_path,
+        norm_rel,
+        wc_snapshot=wc_snap,
+        all_props_sha256=props_map,
+        cancel_token=cancel_token,
+    )
+    if live_snap.exists and live_snap.node_kind == 'file' and live_snap.content_sha256 != exp_sha:
+        raise JournalIntegrityError(f'AI 解冲文件 `{norm_rel}` 磁盘内容指纹与预期不一致，拒绝更新日志。')
+    exp_props_norm = dict(sorted((expected_post_props_sha256 or {}).items()))
+    if live_snap.props_sha256 != exp_props_norm:
+        raise JournalIntegrityError(f'AI 解冲文件 `{norm_rel}` 磁盘属性指纹与预期不一致，拒绝更新日志。')
+
+    prev_snap = target_batch.post_batch_snapshots.get(norm_rel)
+    cleared_aux = set(prev_snap.conflict_aux_paths) if prev_snap is not None else set()
+    new_created_unv = {
+        k: v for k, v in target_batch.created_unversioned_paths.items()
+        if k not in cleared_aux
+    }
+    new_post_snaps = dict(target_batch.post_batch_snapshots)
+    new_post_snaps[norm_rel] = live_snap
+    new_ai_paths = tuple(sorted(set(target_batch.ai_resolved_paths) | {norm_rel}))
+    updated_batch = replace(
+        target_batch,
+        post_batch_snapshots=new_post_snaps,
+        ai_resolved_paths=new_ai_paths,
+        created_unversioned_paths=new_created_unv,
+    )
+    new_batches = tuple(updated_batch if b.batch_id == batch_id else b for b in journal.batches)
+    return save_task_journal(
+        replace(journal, batches=new_batches),
+        tasks_dir=tasks_dir,
+    )
+
+
+def mark_task_completed(
+    journal: MergeTaskJournal,
+    *,
+    tasks_dir: str | None = None,
+) -> MergeTaskJournal:
+    """Stage 3B S3B-R2-2：全部获批计划批次均通过核验完成后，CAS 将 `task_state` 推进为 `'completed'`。
+
+    注意：`'completed'` 不加入 `_TERMINAL_TASK_STATES`，以保留提交前一键精准回滚能力。
+    """
+    _verify_journal_disk_cas(journal, tasks_dir=tasks_dir)
+    if journal.task_state in _TERMINAL_TASK_STATES:
+        raise JournalIntegrityError(f'任务已处于终态 `{journal.task_state}`，禁止改为 completed。')
+    if not journal.planned_batch_specs:
+        raise JournalIntegrityError('任务缺少 planned_batch_specs，无法核验全部完成。')
+    for spec in journal.planned_batch_specs:
+        matched = [b for b in journal.batches if b.source_revisions == spec.revisions]
+        if not matched or not all(is_batch_verified_completed(b) for b in matched):
+            raise JournalIntegrityError(
+                f'批次 {spec.revisions} 尚未完整核验通过，禁止将任务标记为 completed。'
+            )
+    if any(not is_batch_verified_completed(b) for b in journal.batches):
+        raise JournalIntegrityError('存在尚未完整核验通过的批次记录，禁止将任务标记为 completed。')
+    return save_task_journal(
+        replace(journal, task_state='completed'),
         tasks_dir=tasks_dir,
     )
 

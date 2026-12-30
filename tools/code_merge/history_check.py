@@ -834,6 +834,7 @@ def check_revisions_history_and_reverts(
         missing_list: list[str] = []
         diverged_list: list[str] = []
         hard_unapplicable_ids: set[str] = set()
+        non_text_or_hard_unverifiable: list[str] = list(unverifiable_items)
         _hard_unapplicable_statuses = (
             'target_file_missing',
             'overlapping_hunks',
@@ -841,6 +842,7 @@ def check_revisions_history_and_reverts(
             'binary_or_unreadable',
             'ambiguous_duplicate_context',
         )
+        _native_conflict_ok_statuses = ('context_mismatch', 'ambiguous_duplicate_context')
         for h in active_hunks:
             if virtual_wc is not None and virtual_wc.has_been_simulated(h.relative_path):
                 sim_status, sim_line = virtual_wc.assess_hunk_in_memory(h)
@@ -861,6 +863,8 @@ def check_revisions_history_and_reverts(
                     diverged_list.append(h.hunk_id)
                     if sim_status in _hard_unapplicable_statuses:
                         hard_unapplicable_ids.add(h.hunk_id)
+                    if sim_status not in _native_conflict_ok_statuses:
+                        non_text_or_hard_unverifiable.append(f'无法交由三方合并的差异块（{sim_status}）：{h.hunk_id}')
                     if sim_status == 'target_file_missing':
                         msg_miss = (
                             f'目标文件已缺失（{h.hunk_id} 修改 `{h.relative_path}`，须先人工处理文件缺失或树冲突）'
@@ -874,7 +878,9 @@ def check_revisions_history_and_reverts(
                 if m is None:
                     diverged_list.append(h.hunk_id)
                     hard_unapplicable_ids.add(h.hunk_id)
-                    unverifiable_items.append(f'缺少匹配状态的差异块：{h.hunk_id}')
+                    msg_no_m = f'缺少匹配状态的差异块：{h.hunk_id}'
+                    unverifiable_items.append(msg_no_m)
+                    non_text_or_hard_unverifiable.append(msg_no_m)
                 elif m.status == 'already_present':
                     present_list.append(h.hunk_id)
                 elif m.status == 'exact_match_ready':
@@ -885,6 +891,8 @@ def check_revisions_history_and_reverts(
                     diverged_list.append(h.hunk_id)
                     if m.status in _hard_unapplicable_statuses:
                         hard_unapplicable_ids.add(h.hunk_id)
+                    if m.status not in _native_conflict_ok_statuses:
+                        non_text_or_hard_unverifiable.append(f'无法交由三方合并的差异块（{m.status}）：{h.hunk_id}')
                     if m.status == 'target_file_missing':
                         msg_miss = (
                             f'目标文件已缺失（{h.hunk_id} 修改 `{h.relative_path}`，须先人工处理文件缺失或树冲突）'
@@ -1099,6 +1107,34 @@ def check_revisions_history_and_reverts(
                     '须人工确认后才可按最新目标重新预检并仅恢复缺失改动（严禁反向重放整版回退提交）。'
                 ),
                 evidence=tuple(evidence),
+            ))
+        elif (
+            bool(diverged_ids)
+            and not assessment.is_partial
+            and not excluded_hunks
+            and not effective_mi_covered
+            and not hunk_first_merges
+            and not reverted_hunk_ids
+            and not present_ids
+            and not reintroduced_after_revert_ids
+            and not non_text_or_hard_unverifiable
+        ):
+            # Stage 3B S3B-1：纯净未合入整版修订仅存在纯文本上下文分叉 -> 可确认后以单修订 native_merge --accept postpone 进入冲突暂停处置
+            findings.append(RevisionHistoryFinding(
+                revision=rev,
+                status='not_merged_conflict_possible',
+                in_root_mergeinfo=in_root_mi,
+                in_subtree_mergeinfo_paths=subtree_mi_paths,
+                present_hunk_ids=(),
+                missing_hunk_ids=missing_ids,
+                diverged_hunk_ids=diverged_ids,
+                unverifiable_items=(),
+                effective_mergeinfo_summary=effective_mi_summary,
+                summary=(
+                    f'r{rev} 尚未合入目标分支，但有 {len(diverged_ids)} 个文本差异块所在位置已有目标修改（可能产生冲突）。'
+                    '勾选确认后将独立执行 `svn merge --accept postpone`，遇到实际冲突时暂停交人工或 AI 辅助合并。'
+                ),
+                evidence=tuple(evidence or [f'仅存在纯文本上下文分叉：{", ".join(diverged_ids[:5])}']),
             ))
         elif (
             unverifiable_items

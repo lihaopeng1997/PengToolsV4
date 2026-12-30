@@ -315,6 +315,14 @@ def _collect_recorded_path_attribution(
     )
 
 
+def _collect_manual_resolved_paths(journal: MergeTaskJournal) -> set[str]:
+    """汇总所有曾由人工在 IDEA/外部工具中解决冲突的路径（回滚时强制归入 manual_keep，严禁自动 revert）。"""
+    resolved: set[str] = set()
+    for batch in journal.batches:
+        resolved.update(batch.manual_resolved_paths)
+    return resolved
+
+
 def _matches_baseline_clean(
     rel_path: str,
     live_snap: PathStateSnapshot,
@@ -434,6 +442,7 @@ def build_rollback_preview(
         all_batch_touched,
         already_reverted_paths,
     ) = _collect_recorded_path_attribution(journal)
+    manual_resolved_paths = _collect_manual_resolved_paths(journal)
     unconfirmed_rollback_paths = _collect_unconfirmed_rollback_paths(journal) - already_reverted_paths
 
     status_by_path = {_normalize_rel_path(e.path): e for e in live_wc.entries}
@@ -807,6 +816,27 @@ def build_rollback_preview(
                     live_props_sha256=live_snap.props_sha256,
                     manual_guidance='该文件可能由 IDEA 或人工新建，系统已自动保护。',
                 ))
+            continue
+
+        # Stage 3B：人工在 IDEA/外部工具解决过冲突的文件，即使指纹匹配写后快照也强制保留现场交人工（禁止自动 revert 覆盖！）
+        if rel_p in manual_resolved_paths:
+            rec_pair = latest_recorded_post.get(rel_p)
+            manual_keep.append(RollbackPreviewItem(
+                relative_path=rel_p,
+                category='manual_keep',
+                reason='该文件冲突曾由人工在 IDEA/外部工具中解决，回滚时严格保留人工解冲代码，禁止自动 svn revert 覆盖。',
+                action_plan='keep_for_manual',
+                node_kind=live_snap.node_kind,
+                wc_item=live_snap.wc_item,
+                wc_props=live_snap.wc_props,
+                live_wc_revision=live_snap.wc_revision,
+                live_wc_copied=live_snap.wc_copied,
+                live_content_sha256=live_snap.content_sha256,
+                live_props_sha256=live_snap.props_sha256,
+                recorded_batch_id=rec_pair[0].batch_id if rec_pair else '',
+                recorded_revisions=rec_pair[0].source_revisions if rec_pair else (),
+                manual_guidance='如确实需要撤销人工解冲改动，请在 IDEA 中手工比对并处理。',
+            ))
             continue
 
         # 已跟踪路径：必须有已完成/暂停冲突批次在 `actual_changed_paths` 中明确登记的写后快照
@@ -1281,7 +1311,33 @@ def inspect_task_recovery(
         except CodeMergeSvnError as exc:
             diagnostics.append(f'核查工作副本状态失败：{exc}')
 
-    # 计算三项恢复操作可用性（严格遵循设计定稿第 7 节）
+    # 计算三项恢复操作可用性（严格遵循设计定稿第 7 节与 Stage 3B S3B-2 受控冲突恢复契约）
+    from tools.code_merge.svn_write_guard import is_stage3b_execution_enabled as _is_s3b_enabled
+    s3b_enabled = _is_s3b_enabled()
+    paused_conflict_batches = [
+        b for b in journal.batches
+        if (
+            b.status == 'paused_conflict'
+            and not b.contaminated_paths
+            and not b.unverified_paths
+            and not b.unverified_unversioned_paths
+            and not b.external_unattributed_paths
+        )
+    ]
+    has_non_recoverable_issue = any(
+        b.status == 'failed'
+        or (b.status == 'completed' and not is_batch_verified_completed(b))
+        or (
+            b.status == 'paused_conflict'
+            and (
+                b.contaminated_paths
+                or b.unverified_paths
+                or b.unverified_unversioned_paths
+                or b.external_unattributed_paths
+            )
+        )
+        for b in journal.batches
+    )
     can_resume = False
     resume_reason = ''
     if lock_owner_state == 'alive':
@@ -1298,16 +1354,18 @@ def inspect_task_recovery(
         resume_reason = '任务尚未绑定当前基线下的 Stage 2 审批计划（或更新后尚未重新预检），禁止继续合并。'
     elif has_unrecorded_batch:
         resume_reason = '存在未落账中断批次，禁止盲目重放或跳过，请先精准回滚或人工接管。'
-    elif has_failed_or_conflict:
-        resume_reason = '存在未解决的冲突或失败批次，须先核实处理后才能继续。'
+    elif has_non_recoverable_issue:
+        resume_reason = '存在失败、污染或未核实批次，禁止自动继续合并，请核实回滚或人工接管。'
     elif has_interrupted_rollback:
         resume_reason = '上次精准回滚尚未完成，禁止继续合并。'
     elif has_partial_rollback_mutation:
         resume_reason = '上次部分精准回滚已改变工作副本现场，原有前置合并结果已失效，禁止直接继续合并。'
+    elif not s3b_enabled:
+        resume_reason = 'Stage 3B 实际合并写入门禁当前处于关闭状态（STAGE3B_EXECUTION_ENABLED = False）。'
+    elif paused_conflict_batches:
+        can_resume = True
     elif not remaining_revs:
         resume_reason = '已无剩余待执行修订号（已锁定原选版范围，不会从新日志扩充）。'
-    elif not STAGE3B_EXECUTION_ENABLED:
-        resume_reason = 'Stage 3A 仅开放只读恢复核查与精准回滚保护，SVN 原生合并继续执行待 Stage 3B 放行。'
     else:
         can_resume = True
 

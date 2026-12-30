@@ -16,6 +16,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import socket
 import subprocess
 import tempfile
@@ -28,14 +29,30 @@ from tools.code_merge.models import SvnCommandResult
 from tools.code_merge.svn_readonly import (
     CodeMergeSvnError,
     SvnCancelToken,
+    canonical_svn_url,
+    decode_diagnostic_bytes,
     format_peg_target,
+    get_single_path_status_entry,
     redact_sensitive_text,
     svn_binary,
 )
 
-# Stage 3A 允许通过受限写入通道执行的唯一 SVN 写子命令（严格禁止 merge / commit / resolve / switch / update）
+# Stage 3A 允许通过受限写入通道执行的唯一 SVN 写子命令（保持只读/回滚边界不变）
 ALLOWED_STAGE3A_WRITE_SUBCOMMANDS = frozenset({'revert'})
+# Stage 3B 受控写入白名单（严禁 commit / update / switch / delete / add / propset 等）
+ALLOWED_STAGE3B_WRITE_SUBCOMMANDS = frozenset({'revert', 'merge', 'resolve'})
+_FORBIDDEN_WRITE_SUBCOMMANDS = frozenset({
+    'commit', 'ci', 'update', 'up', 'switch', 'sw', 'delete', 'del', 'rm',
+    'add', 'propset', 'ps', 'propdel', 'pd', 'propedit', 'pe', 'mkdir',
+    'copy', 'cp', 'move', 'mv', 'import', 'lock', 'unlock', 'changelist',
+})
+_FORBIDDEN_MERGE_FLAGS = frozenset({
+    '-R', '--recursive', '--force', '--ignore-ancestry', '--record-only', '--dry-run', '--reintegrate',
+})
 _FORBIDDEN_RECURSIVE_FLAGS = frozenset({'-R', '--recursive'})
+_CONFLICT_MARKER_LINE_RE = re.compile(
+    rb'^(?:<{7}(?:[ \t][^\r\n]*)?|>{7}(?:[ \t][^\r\n]*)?|={7}|\|{7}(?:[ \t][^\r\n]*)?)\r?$'
+)
 
 
 class WorkingCopyLockError(RuntimeError):
@@ -762,8 +779,8 @@ def run_guarded_nonrecursive_revert(
     cmd = [svn_exe, '--non-interactive', *args]
     creationflags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
     env = os.environ.copy()
-    env.setdefault('LC_ALL', 'C')
-    env.setdefault('LANG', 'C')
+    env['LC_ALL'] = 'C'
+    env['LANG'] = 'C'
 
     # P1-04：启动子进程之前先持久化 `launching` 状态；写锁失败则绝不启动子进程
     if task_lock is not None:
@@ -814,7 +831,7 @@ def run_guarded_nonrecursive_revert(
                 ) from exc
 
         if cancel_token is not None:
-            cancel_token.attach(proc)
+            cancel_token.register_process(proc)
         try:
             stdout_bytes, stderr_bytes = proc.communicate(timeout=timeout)
             child_exited_confirmed = (proc.poll() is not None)
@@ -847,7 +864,10 @@ def run_guarded_nonrecursive_revert(
             raise
     finally:
         if cancel_token is not None:
-            cancel_token.detach(proc)
+            try:
+                cancel_token.unregister_process(proc)
+            except Exception:
+                pass
         if task_lock is not None:
             if child_exited_confirmed:
                 task_lock.clear_child_process()
@@ -857,11 +877,15 @@ def run_guarded_nonrecursive_revert(
     if cancel_token is not None and cancel_token.cancelled:
         raise CodeMergeSvnError('回滚操作已取消。')
 
+    raw_stdout = stdout_bytes or b''
+    raw_stderr = stderr_bytes or b''
     res = SvnCommandResult(
         command=tuple(cmd),
         returncode=proc.returncode,
-        stdout_bytes=stdout_bytes or b'',
-        stderr_bytes=stderr_bytes or b'',
+        stdout_bytes=raw_stdout,
+        stderr_bytes=raw_stderr,
+        stdout_text=decode_diagnostic_bytes(raw_stdout),
+        stderr_text=redact_sensitive_text(decode_diagnostic_bytes(raw_stderr).strip()),
     )
     if res.returncode != 0:
         err_msg = redact_sensitive_text(res.stderr_text or res.stdout_text.strip() or f'退出码 {res.returncode}')
@@ -873,3 +897,268 @@ def run_guarded_nonrecursive_revert(
             stdout_text=res.stdout_text,
         )
     return res
+
+
+def is_stage3b_execution_enabled() -> bool:
+    """动态读取 Stage 3B 实际写入门禁开关，确保守卫、执行器与界面统一受控。"""
+    from tools.code_merge import rollback as _rollback_mod
+    return bool(getattr(_rollback_mod, 'STAGE3B_EXECUTION_ENABLED', False))
+
+
+def detect_leftover_conflict_markers(file_path: str) -> tuple[int, ...]:
+    """按行首结构检测残留 SVN 冲突标记（兼容任意编码，绝不误判 `// =======` 注释分隔线）。"""
+    try:
+        raw = open(file_path, 'rb').read()
+    except OSError as exc:
+        raise CodeMergeSvnError(f'无法读取文件以检测冲突标记：{redact_sensitive_text(str(exc))}') from exc
+    hit_lines: list[int] = []
+    for idx, line_bytes in enumerate(raw.split(b'\n'), start=1):
+        if _CONFLICT_MARKER_LINE_RE.match(line_bytes):
+            hit_lines.append(idx)
+    return tuple(hit_lines)
+
+
+def _run_guarded_write_subprocess(
+    *,
+    wc_root: str,
+    args: list[str],
+    allowed_subcommands: frozenset[str],
+    summary_label: str,
+    timeout: int = 120,
+    cancel_token: SvnCancelToken | None = None,
+    task_lock: WorkingCopyTaskLock | None = None,
+) -> SvnCommandResult:
+    """受控 SVN 写子进程执行器（复用独占锁 PID 登记、超时强杀保留锁与输出脱敏）。"""
+    if not args:
+        raise CodeMergeSvnError('SVN 受限写入命令为空。')
+    subcmd = str(args[0]).strip().lower()
+    if subcmd in _FORBIDDEN_WRITE_SUBCOMMANDS or subcmd not in allowed_subcommands:
+        raise CodeMergeSvnError(f'受限写入通道拒绝执行子命令：{subcmd}')
+    if cancel_token is not None and cancel_token.cancelled:
+        raise CodeMergeSvnError('操作已取消。')
+
+    abs_root = os.path.abspath(str(wc_root or '').strip())
+    svn_exe = svn_binary()
+    cmd = [svn_exe, '--non-interactive', *args]
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+    env = os.environ.copy()
+    env['LC_ALL'] = 'C'
+    env['LANG'] = 'C'
+
+    if task_lock is not None:
+        try:
+            task_lock.mark_child_launching(summary_label)
+        except OSError as exc:
+            raise CodeMergeSvnError(
+                f'启动前持久化子进程保护状态失败，已拒绝启动 SVN 命令：{redact_sensitive_text(str(exc))}',
+                command=tuple(cmd),
+            ) from exc
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=abs_root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            creationflags=creationflags,
+        )
+    except OSError as exc:
+        if task_lock is not None:
+            task_lock.clear_child_process()
+        raise CodeMergeSvnError(f'启动受限 SVN 命令失败：{redact_sensitive_text(str(exc))}') from exc
+
+    child_exited_confirmed = False
+    stdout_bytes = b''
+    stderr_bytes = b''
+    try:
+        if task_lock is not None:
+            try:
+                task_lock.register_child_process(proc.pid)
+            except OSError as exc:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.communicate(timeout=3)
+                except Exception:
+                    pass
+                child_exited_confirmed = (proc.poll() is not None)
+                suffix = '子进程已确认终止' if child_exited_confirmed else '子进程退出状态未确认，保护锁已持续保留'
+                raise CodeMergeSvnError(
+                    f'登记 SVN 子进程保护锁失败（{suffix}）：{redact_sensitive_text(str(exc))}',
+                    command=tuple(cmd),
+                ) from exc
+
+        if cancel_token is not None:
+            cancel_token.register_process(proc)
+        try:
+            stdout_bytes, stderr_bytes = proc.communicate(timeout=timeout)
+            child_exited_confirmed = (proc.poll() is not None)
+        except subprocess.TimeoutExpired as exc:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.communicate(timeout=3)
+            except Exception:
+                pass
+            child_exited_confirmed = (proc.poll() is not None)
+            suffix = '超时子进程已终止' if child_exited_confirmed else '超时子进程退出状态未确认，已保留工作副本保护锁禁止并发操作'
+            raise CodeMergeSvnError(
+                f'受限 SVN 写命令超时（>{timeout}s，{suffix}）：{summary_label}',
+                command=tuple(cmd),
+            ) from exc
+        except Exception:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.communicate(timeout=3)
+                except Exception:
+                    pass
+            child_exited_confirmed = (proc.poll() is not None)
+            raise
+    finally:
+        if cancel_token is not None:
+            try:
+                cancel_token.unregister_process(proc)
+            except Exception:
+                pass
+        if task_lock is not None:
+            if child_exited_confirmed:
+                task_lock.clear_child_process()
+            else:
+                task_lock.mark_child_unconfirmed_exit(proc.pid)
+
+    if cancel_token is not None and cancel_token.cancelled:
+        raise CodeMergeSvnError('写入操作已取消。')
+
+    raw_stdout = stdout_bytes or b''
+    raw_stderr = stderr_bytes or b''
+    res = SvnCommandResult(
+        command=tuple(cmd),
+        returncode=proc.returncode,
+        stdout_bytes=raw_stdout,
+        stderr_bytes=raw_stderr,
+        stdout_text=decode_diagnostic_bytes(raw_stdout),
+        stderr_text=redact_sensitive_text(decode_diagnostic_bytes(raw_stderr).strip()),
+    )
+    if res.returncode != 0:
+        err_msg = redact_sensitive_text(res.stderr_text or res.stdout_text.strip() or f'退出码 {res.returncode}')
+        raise CodeMergeSvnError(
+            f'受限 SVN 写命令失败（{summary_label}）：{err_msg}',
+            returncode=res.returncode,
+            command=res.command,
+            stderr_text=err_msg,
+            stdout_text=res.stdout_text,
+        )
+    return res
+
+
+def run_guarded_native_merge(
+    wc_root: str,
+    source_url: str,
+    *,
+    source_peg_rev: int,
+    source_revisions: tuple[int, ...],
+    timeout: int = 180,
+    cancel_token: SvnCancelToken | None = None,
+    task_lock: WorkingCopyTaskLock | None = None,
+) -> SvnCommandResult:
+    """执行 Stage 3B 受控原生合并：`svn --non-interactive merge --accept postpone (-c r | -r prev:end) <url@peg> <wc>`。"""
+    if not is_stage3b_execution_enabled():
+        raise CodeMergeSvnError('Stage 3B 实际合并写入门禁当前处于关闭状态（STAGE3B_EXECUTION_ENABLED = False）。')
+    try:
+        canon_url = canonical_svn_url(source_url)
+    except ValueError as exc:
+        raise CodeMergeSvnError(f'源分支地址不合法：{redact_sensitive_text(str(exc))}') from exc
+    peg = int(source_peg_rev)
+    if peg <= 0:
+        raise CodeMergeSvnError('native_merge 必须指定合法的正整数 source_peg_rev。')
+    revs = tuple(int(r) for r in source_revisions)
+    if not revs or any(r <= 0 for r in revs) or revs != tuple(sorted(set(revs))):
+        raise CodeMergeSvnError(f'native_merge 修订号集合非法：{source_revisions}')
+    if len(revs) == 1:
+        rev_args = ['-c', str(revs[0])]
+        rev_desc = f'-c {revs[0]}'
+    else:
+        for idx in range(1, len(revs)):
+            if revs[idx] != revs[idx - 1] + 1:
+                raise CodeMergeSvnError(f'native_merge 批次必须为连续修订号，拒绝跨未选修订区间：{revs}')
+        rev_args = ['-r', f'{revs[0] - 1}:{revs[-1]}']
+        rev_desc = f'-r {revs[0] - 1}:{revs[-1]}'
+
+    _norm_root, abs_root = resolve_safe_wc_path(wc_root, '')
+    peg_source = f'{canon_url}@{peg}'
+    args = ['merge', '--accept', 'postpone', *rev_args, peg_source, abs_root]
+    if any(tok in _FORBIDDEN_MERGE_FLAGS for tok in args):
+        raise CodeMergeSvnError('native_merge 包含禁止参数。')
+    if args.count('--accept') != 1 or args[args.index('--accept') + 1] != 'postpone':
+        raise CodeMergeSvnError('native_merge 必须且仅能使用 `--accept postpone`。')
+
+    return _run_guarded_write_subprocess(
+        wc_root=abs_root,
+        args=args,
+        allowed_subcommands=ALLOWED_STAGE3B_WRITE_SUBCOMMANDS,
+        summary_label=f'svn merge --accept postpone {rev_desc}',
+        timeout=timeout,
+        cancel_token=cancel_token,
+        task_lock=task_lock,
+    )
+
+
+def run_guarded_text_conflict_resolve(
+    wc_root: str,
+    rel_path: str,
+    *,
+    timeout: int = 60,
+    cancel_token: SvnCancelToken | None = None,
+    task_lock: WorkingCopyTaskLock | None = None,
+) -> SvnCommandResult:
+    """仅对纯文本冲突且无残留行首冲突标记的单文件执行 `svn --non-interactive resolve --accept working --depth empty <file@>`。"""
+    if not is_stage3b_execution_enabled():
+        raise CodeMergeSvnError('Stage 3B 实际合并写入门禁当前处于关闭状态（STAGE3B_EXECUTION_ENABLED = False）。')
+    norm_rel, target_abs = resolve_safe_wc_path(wc_root, rel_path)
+    if not norm_rel:
+        raise CodeMergeSvnError('拒绝在工作副本根目录执行 `svn resolve`。')
+    if not os.path.isfile(target_abs):
+        raise CodeMergeSvnError(f'目标冲突文件不存在或不是普通文件：{norm_rel}')
+
+    entry = get_single_path_status_entry(wc_root, norm_rel, cancel_token=cancel_token)
+    if entry is None:
+        raise CodeMergeSvnError(f'无法核实目标路径 SVN 冲突状态：{norm_rel}')
+    if entry.wc_tree_conflicted:
+        raise CodeMergeSvnError(f'目录树冲突必须转人工处理，禁止自动执行 svn resolve：{norm_rel}')
+    if entry.wc_props == 'conflicted':
+        raise CodeMergeSvnError(f'属性冲突（.prej）必须转人工处理，禁止自动执行 svn resolve：{norm_rel}')
+    if entry.wc_item != 'conflicted':
+        raise CodeMergeSvnError(f'目标文件当前并非纯文本冲突（status={entry.wc_item}），拒绝执行 svn resolve：{norm_rel}')
+
+    marker_lines = detect_leftover_conflict_markers(target_abs)
+    if marker_lines:
+        raise CodeMergeSvnError(
+            f'目标文件仍存在行首残留冲突标记（第 {", ".join(str(x) for x in marker_lines[:6])} 行），禁止标记已解决：{norm_rel}'
+        )
+
+    args = ['resolve', '--accept', 'working', '--depth', 'empty', format_peg_target(target_abs)]
+    if any(tok in _FORBIDDEN_RECURSIVE_FLAGS for tok in args):
+        raise CodeMergeSvnError('严禁在冲突标记解决中使用递归参数。')
+    if args.count('--accept') != 1 or args[args.index('--accept') + 1] != 'working':
+        raise CodeMergeSvnError('单文件纯文本冲突解决必须且仅能使用 `--accept working`。')
+    if args.count('--depth') != 1 or args[args.index('--depth') + 1] != 'empty':
+        raise CodeMergeSvnError('单文件纯文本冲突解决必须显式使用 `--depth empty`。')
+
+    return _run_guarded_write_subprocess(
+        wc_root=wc_root,
+        args=args,
+        allowed_subcommands=ALLOWED_STAGE3B_WRITE_SUBCOMMANDS,
+        summary_label=f'svn resolve --accept working --depth empty {norm_rel}',
+        timeout=timeout,
+        cancel_token=cancel_token,
+        task_lock=task_lock,
+    )

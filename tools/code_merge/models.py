@@ -13,6 +13,37 @@ DEFAULT_DIRECTION_ID = 'dev-to-int'
 DEFAULT_SOURCE_ROLE = 'DEV'
 DEFAULT_TARGET_ROLE = 'INT'
 
+# Stage 3B 允许绑定指纹后人工勾选确认的逻辑风险码（扫描截断保持硬阻断不可勾选）
+CONFIRMABLE_LOGIC_RISK_CODES = frozenset({
+    'LOGIC_GUARD_REMOVED',
+    'LOGIC_CALL_ORDER_CHANGED',
+    'LOGIC_PRESERVATION_REVIEW',
+    'LOGIC_GUARD_WRAPPED',
+    'LOGIC_EARLY_EXIT_BYPASS',
+    'NATIVE_MERGE_CONFLICT_POSSIBLE',
+})
+NON_CONFIRMABLE_LOGIC_RISK_CODES = frozenset({
+    'LOGIC_SCOPE_SCAN_INCOMPLETE',
+})
+
+
+def compute_logic_risk_confirmation_id(
+    *,
+    hunk_id: str,
+    issue_code: str,
+    target_snapshot_sha256: str,
+    source_diff_fingerprint: str,
+) -> str:
+    """基于差异块 ID、风险码、目标文件快照 SHA-256 与源差异指纹计算无明文 64 位绑定确认键。"""
+    payload = {
+        'hunk_id': str(hunk_id or '').strip(),
+        'issue_code': str(issue_code or '').strip(),
+        'target_snapshot_sha256': str(target_snapshot_sha256 or '').strip(),
+        'source_diff_fingerprint': str(source_diff_fingerprint or '').strip(),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(raw).hexdigest()
+
 
 @dataclass(frozen=True)
 class DirectionRule:
@@ -307,6 +338,11 @@ class ValidationIssue:
     severity: str  # 'block' | 'warning' | 'info'
     message: str
     detail: str = ''
+    confirmable: bool = False
+    confirmation_id: str = ''
+    risk_hunk_id: str = ''
+    target_snapshot_sha256: str = ''
+    source_diff_fingerprint: str = ''
 
 
 @dataclass(frozen=True)
@@ -609,6 +645,8 @@ class Stage2AnalysisReport:
     blocking_issues: tuple[ValidationIssue, ...] = ()
     warnings: tuple[ValidationIssue, ...] = ()
     confirmed_suspected_ids: tuple[str, ...] = ()
+    confirmed_logic_risk_ids: tuple[str, ...] = ()
+    confirmed_logic_risk_bindings: tuple[tuple[str, str, str, str], ...] = ()
     config_decisions: tuple[ConfigTriageDecision, ...] = ()
     target_wc_revision: int = 0
     target_repo_uuid: str = ''
@@ -659,19 +697,20 @@ class Stage2AnalysisReport:
     def evaluate_verdict(
         self,
         confirmed_suspected_ids: set[str] | frozenset[str] | tuple[str, ...] | None = None,
+        confirmed_logic_risk_ids: set[str] | frozenset[str] | tuple[str, ...] | None = None,
     ) -> tuple[str, str]:
         """严格四态核查结论：
-        - 'blocked'：明确缺失必要依赖或其他硬阻塞（强制拦截）
+        - 'blocked'：明确缺失必要依赖、扫描截断或其他不可勾选硬阻塞（强制拦截）
         - 'incomplete'：存在影响判断的覆盖缺口（暂停）
-        - 'awaiting_confirmation'：存在待人工确认的疑似依赖（暂停）
+        - 'awaiting_confirmation'：存在待人工确认的疑似依赖或可勾选 LOGIC_* 风险（暂停）
         - 'passed'：核查通过（允许进入执行计划阶段）
         """
         if self.definite_missing_dependencies:
             first_dep = self.definite_missing_dependencies[0]
             return 'blocked', first_dep.message
-        if self.blocking_issues:
-            first_block = self.blocking_issues[0]
-            return 'blocked', first_block.message
+        hard_blocks = self.hard_blocking_issues()
+        if hard_blocks:
+            return 'blocked', hard_blocks[0].message
         if self.has_coverage_gaps:
             gap_msg = (
                 self.coverage.coverage_gaps[0]
@@ -686,6 +725,12 @@ class Stage2AnalysisReport:
                 )
             )
             return 'incomplete', f'核查不完整（存在覆盖缺口，已暂停）：{gap_msg}'
+        pending_logic = self.unconfirmed_logic_risks(confirmed_logic_risk_ids)
+        if pending_logic:
+            return (
+                'awaiting_confirmation',
+                f'存在 {len(pending_logic)} 项原有业务逻辑风险等待人工核实勾选（已暂停）：{pending_logic[0].message}',
+            )
         pending_suspected = self.unconfirmed_suspected_dependencies(confirmed_suspected_ids)
         if pending_suspected:
             return (
@@ -694,13 +739,47 @@ class Stage2AnalysisReport:
             )
         return (
             'passed',
-            f'Stage 2 深度核查通过（已核清 {len(self.selected_revisions)} 个版本；Stage 3 写入模块尚未启用）',
+            f'Stage 2 深度核查通过（已核清 {len(self.selected_revisions)} 个版本）',
         )
 
     @property
     def verdict_status(self) -> str:
         status, _reason = self.evaluate_verdict()
         return status
+
+    def hard_blocking_issues(self) -> tuple[ValidationIssue, ...]:
+        """返回不可人工勾选确认的硬阻塞项（含 LOGIC_SCOPE_SCAN_INCOMPLETE）。"""
+        return tuple(
+            issue for issue in self.blocking_issues
+            if not (
+                issue.confirmable
+                and issue.code in CONFIRMABLE_LOGIC_RISK_CODES
+                and bool(issue.confirmation_id)
+            )
+        )
+
+    def confirmable_logic_risks(self) -> tuple[ValidationIssue, ...]:
+        """返回允许绑定指纹后人工勾选确认的 LOGIC_* 风险项。"""
+        return tuple(
+            issue for issue in self.blocking_issues
+            if issue.confirmable
+            and issue.code in CONFIRMABLE_LOGIC_RISK_CODES
+            and bool(issue.confirmation_id)
+        )
+
+    def unconfirmed_logic_risks(
+        self,
+        confirmed_logic_risk_ids: set[str] | frozenset[str] | tuple[str, ...] | None = None,
+    ) -> tuple[ValidationIssue, ...]:
+        active_confirmed = (
+            set(self.confirmed_logic_risk_ids)
+            if confirmed_logic_risk_ids is None
+            else set(confirmed_logic_risk_ids)
+        )
+        return tuple(
+            issue for issue in self.confirmable_logic_risks()
+            if issue.confirmation_id not in active_confirmed
+        )
 
 
 def compute_preflight_snapshot_fingerprint(preflight_report: Stage1PreflightReport) -> str:

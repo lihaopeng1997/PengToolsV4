@@ -133,6 +133,36 @@ def _split_lines_exact(text: str) -> list[str]:
     return text.splitlines()
 
 
+def _decode_unified_diff_lines(diff_bytes: bytes) -> list[str]:
+    """按 SVN 文件区块（Index:/Property changes on:）分别探测编码，防止同次提交混有 UTF-8 BOM 与 GB18030 时串码。"""
+    raw_lines = diff_bytes.splitlines()
+    blocks: list[list[bytes]] = []
+    cur: list[bytes] = []
+    n = len(raw_lines)
+    for i, bl in enumerate(raw_lines):
+        is_new_index = (
+            bl.startswith(b'Index: ')
+            and i + 1 < n
+            and raw_lines[i + 1].startswith(b'==========')
+        )
+        is_prop_hdr = (
+            bl.startswith(b'Property changes on: ')
+            and i + 1 < n
+            and raw_lines[i + 1].startswith(b'__________')
+        )
+        if (is_new_index or is_prop_hdr) and cur:
+            blocks.append(cur)
+            cur = []
+        cur.append(bl)
+    if cur:
+        blocks.append(cur)
+    out: list[str] = []
+    for blk in blocks:
+        blk_text, _enc = decode_preview_bytes(b'\n'.join(blk))
+        out.extend(blk_text.splitlines())
+    return out
+
+
 def parse_unified_diff_bytes(
     diff_bytes: bytes,
     *,
@@ -143,8 +173,7 @@ def parse_unified_diff_bytes(
     """解析 `svn diff -c <rev>` 原始字节流为结构化文件差异与原始差异块。"""
     if not diff_bytes:
         return ()
-    text, _enc = decode_preview_bytes(diff_bytes)
-    lines = text.splitlines()
+    lines = _decode_unified_diff_lines(diff_bytes)
     raw_sha = hashlib.sha256(diff_bytes).hexdigest()[:24]
 
     # 按 Index: 或 Property changes on: 切分文件区块
@@ -461,11 +490,17 @@ def assess_hunk_against_lines(
     *,
     exists: bool,
     simulated: bool = False,
+    strip_bom_on_line1: bool = False,
 ) -> HunkTargetMatch:
     """只读对照目标行序列（本地磁盘或按序内存模拟态）对单条原始差异块做严格精确匹配核验。"""
     rel = hunk.relative_path.replace('\\', '/').lstrip('/')
     pre = hunk_pre_lines(hunk)
     post = hunk_post_lines(hunk)
+    if strip_bom_on_line1:
+        if hunk.old_start == 1 and pre and pre[0].startswith('\ufeff'):
+            pre = (pre[0][1:], *pre[1:])
+        if hunk.new_start == 1 and post and post[0].startswith('\ufeff'):
+            post = (post[0][1:], *post[1:])
     is_new_file_hunk = (hunk.old_start == 0 and hunk.old_count == 0)
     is_delete_file_hunk = (hunk.new_start == 0 and hunk.new_count == 0)
     sim_tag = '（按前序批准版本内存模拟后）' if simulated else ''
@@ -707,7 +742,13 @@ def assess_hunk_against_target(
     target_text = decoded['text']
     target_lines = _split_lines_exact(target_text)
     target_has_trailing_nl = bool(target_text) and target_text.endswith(('\n', '\r'))
-    return assess_hunk_against_lines(hunk, target_lines, target_has_trailing_nl, exists=True)
+    return assess_hunk_against_lines(
+        hunk,
+        target_lines,
+        target_has_trailing_nl,
+        exists=True,
+        strip_bom_on_line1=(decoded.get('encoding') == 'utf-8-sig'),
+    )
 
 
 class ReadOnlyVirtualTargetFiles:
@@ -728,6 +769,7 @@ class ReadOnlyVirtualTargetFiles:
         #   ('too_large', err_msg, False)
         #   ('unreadable', err_msg, False)
         self._state: dict[str, tuple[str, object, bool]] = {}
+        self._encodings: dict[str, str] = {}
         self._modified_files: set[str] = set()
 
     def _load(self, rel_path: str) -> tuple[str, object, bool]:
@@ -774,6 +816,7 @@ class ReadOnlyVirtualTargetFiles:
             self._state[rel] = st
             return st
         txt = decoded['text']
+        self._encodings[rel] = str(decoded.get('encoding') or '')
         st = ('ok', _split_lines_exact(txt), bool(txt) and txt.endswith(('\n', '\r')))
         self._state[rel] = st
         return st
@@ -812,6 +855,7 @@ class ReadOnlyVirtualTargetFiles:
             has_nl,
             exists=True,
             simulated=simulated,
+            strip_bom_on_line1=(self._encodings.get(rel) == 'utf-8-sig'),
         )
 
     def assess_hunk_in_memory(self, hunk: RawDiffHunk) -> tuple[str, int | None]:
@@ -862,10 +906,19 @@ class ReadOnlyVirtualTargetFiles:
                 if m.status == 'exact_match_ready' and m.match_lines:
                     start0 = m.match_lines[0] - 1
                     pre_len = len(hunk_pre_lines(hunk))
+                    post_seq = hunk_post_lines(hunk)
+                    if (
+                        self._encodings.get(rel) == 'utf-8-sig'
+                        and start0 == 0
+                        and hunk.new_start == 1
+                        and post_seq
+                        and post_seq[0].startswith('\ufeff')
+                    ):
+                        post_seq = (post_seq[0][1:], *post_seq[1:])
                     planned.append((
                         start0,
                         start0 + pre_len,
-                        hunk_post_lines(hunk),
+                        post_seq,
                         hunk.new_no_newline,
                         (start0 + pre_len) == len(lines),
                         hunk.hunk_id,

@@ -51,9 +51,14 @@ except ImportError:
         _sip_isdeleted = None
 
 from tools.code_merge import (
+    AiConflictProposal,
+    CONFIRMABLE_LOGIC_RISK_CODES,
     CodeMergeSvnError,
     ConfigTriageItem,
+    ConflictResolutionItem,
+    MergeExecutionError,
     MergeSelectionSession,
+    NON_CONFIRMABLE_LOGIC_RISK_CODES,
     STAGE3B_EXECUTION_ENABLED,
     Stage1PreflightReport,
     Stage2AnalysisReport,
@@ -62,20 +67,27 @@ from tools.code_merge import (
     SvnLogEntry,
     TaskRecoveryReport,
     activate_manual_takeover,
+    apply_ai_conflict_proposal,
     canonical_svn_url,
+    create_task_journal_from_stage2,
     decode_preview_bytes,
     execute_precise_rollback,
+    finalize_batch_after_conflicts,
+    generate_ai_conflict_proposal,
     get_client_info,
     get_log,
     get_revision_diff_bytes,
     get_working_copy_snapshot,
     inspect_task_recovery,
+    is_stage3b_execution_enabled,
+    list_unresolved_conflicts_for_batch,
     normalize_svn_url,
     parse_revision_text,
     redact_config_diff_lines,
     redact_model_text,
     redact_sensitive_text,
     resolve_auto_merge_model,
+    run_merge_task_batches,
     run_stage2_readonly_analysis,
     run_zero_config_preflight,
 )
@@ -294,10 +306,12 @@ class CodeMergePanel(QWidget):
         self._populating_table = False
         self._populating_preview = False
         self._preview_running = False
+        self._merge_running = False
         self._target_req_id = 0
         self._log_req_id = 0
         self._diff_req_id = 0
         self._preview_req_id = 0
+        self._merge_req_id = 0
         self._preview_revision: int | None = None
         self._preview_source_url: str = ''
         self._detected_target_url: str = ''
@@ -317,6 +331,7 @@ class CodeMergePanel(QWidget):
             'log': None,
             'diff': None,
             'preview': None,
+            'merge': None,
         }
 
         _ensure_quit_hook()
@@ -648,6 +663,7 @@ class CodeMergePanel(QWidget):
         self.risk_tree.header().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.risk_tree.header().setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
         self.risk_tree.setColumnWidth(3, 240)
+        self.risk_tree.itemChanged.connect(self._on_risk_item_changed)
         rk_layout.addWidget(self.risk_tree, 1)
         self.detail_tabs.addTab(risk_tab, '风险与校验')
 
@@ -682,8 +698,9 @@ class CodeMergePanel(QWidget):
         self.btn_start_merge = QPushButton('开始合并', self)
         apply_button(self.btn_start_merge, 'secondary')
         self.btn_start_merge.setEnabled(False)
+        self.btn_start_merge.clicked.connect(self._on_start_merge_clicked)
         self.btn_start_merge.setToolTip(
-            'Stage 3B 实际合并写入与冲突 AI 确认应用需待独立安全复核通过后启用。'
+            'Stage 3B 实际合并写入与冲突 AI 确认应用统一受 STAGE3B_EXECUTION_ENABLED 开关门控。'
         )
         bottom_layout.addWidget(self.btn_start_merge)
 
@@ -844,7 +861,7 @@ class CodeMergePanel(QWidget):
         if report is None or not report.has_task:
             self.recovery_banner.setVisible(False)
             return
-        needs_attention = (
+        has_issue = (
             report.journal_corrupted
             or report.index_corrupted
             or report.has_unrecorded_batch
@@ -853,7 +870,16 @@ class CodeMergePanel(QWidget):
             or report.lock_owner_state in ('alive', 'unknown', 'corrupted')
             or report.task_state in ('executing', 'paused', 'rollback_in_progress', 'updating', 'recheck_required')
         )
-        if not needs_attention:
+        if report.task_state == 'completed' and not has_issue:
+            if report.can_rollback:
+                self.label_recovery_hint.setText(
+                    f'当前目录有已完成待提交的合并结果（{report.task_id}），请在 IDEA 验证后手动提交；如需撤销可点击右侧精准回滚。'
+                )
+                self.recovery_banner.setVisible(True)
+            else:
+                self.recovery_banner.setVisible(False)
+            return
+        if not has_issue:
             self.recovery_banner.setVisible(False)
             return
         msg = f'检测到该目录存在未完成的合并任务（{report.task_id or "异常现场"}，状态：{report.task_state or "待核查"}）'
@@ -1053,8 +1079,8 @@ class CodeMergePanel(QWidget):
                 self.label_log_stats.setText('未加载开发分支日志（新任务默认零勾选）')
             else:
                 self.label_log_stats.setText(f'显示 {len(visible)} / 已加载 {total} 条（筛选不会改变已选版本号）')
-            self.btn_load_more.setEnabled(self._session.has_more_logs)
-            self.btn_clear_selection.setEnabled(bool(self._session.selected_revisions))
+            self.btn_load_more.setEnabled((not self._merge_running) and self._session.has_more_logs)
+            self.btn_clear_selection.setEnabled((not self._merge_running) and bool(self._session.selected_revisions))
         finally:
             if sel_blocker is not None:
                 del sel_blocker
@@ -1210,6 +1236,8 @@ class CodeMergePanel(QWidget):
         excluded_hunks = frozenset(self._session.excluded_hunk_ids)
         confirmed_reverts = frozenset(self._session.confirmed_revert_revs)
         confirmed_revert_bindings = dict(self._session.confirmed_revert_bindings)
+        confirmed_logic_ids = frozenset(self._session.confirmed_logic_risk_ids)
+        confirmed_logic_bindings = dict(self._session.confirmed_logic_risk_bindings)
         confirmed_suspected = frozenset(self._session.confirmed_suspected_ids)
         config_decisions = dict(self._session.config_decisions)
         if not continue_scan:
@@ -1250,6 +1278,8 @@ class CodeMergePanel(QWidget):
                 excluded_hunk_ids=excluded_hunks,
                 confirmed_revert_revs=confirmed_reverts,
                 confirmed_revert_bindings=confirmed_revert_bindings,
+                confirmed_logic_risk_ids=confirmed_logic_ids,
+                confirmed_logic_risk_bindings=confirmed_logic_bindings,
                 confirmed_suspected_ids=confirmed_suspected,
                 config_decisions=config_decisions,
                 model_profile=None,
@@ -1382,6 +1412,8 @@ class CodeMergePanel(QWidget):
                     'LOGIC_PRESERVATION_REVIEW',
                     'LOGIC_GUARD_WRAPPED',
                     'LOGIC_EARLY_EXIT_BYPASS',
+                    'NATIVE_MERGE_CONFLICT_POSSIBLE',
+                    'LOGIC_SCOPE_SCAN_INCOMPLETE',
                 )
                 logic_cnt = sum(
                     1 for it in (*s2.blocking_issues, *s2.warnings)
@@ -1392,7 +1424,10 @@ class CodeMergePanel(QWidget):
                     f'曾回退待确认 {pending_revert_cnt}（已确认 {confirmed_revert_cnt}） | '
                     f'配置项 {len(s2.config_items)} | 原有逻辑核查 {logic_cnt}'
                 )
-                verdict, reason = s2.evaluate_verdict(self._session.confirmed_suspected_ids)
+                verdict, reason = s2.evaluate_verdict(
+                    self._session.confirmed_suspected_ids,
+                    self._session.confirmed_logic_risk_ids,
+                )
                 summary_lines.append(f'预览结论：{reason}')
                 if s2.coverage.can_continue_scan:
                     self.btn_continue_scan.setVisible(True)
@@ -1408,13 +1443,36 @@ class CodeMergePanel(QWidget):
             self.preview_summary_view.setPlainText('\n'.join(summary_lines))
 
             for issue in all_issues:
+                sev_label = sev_labels.get(issue.severity, issue.severity)
+                is_confirmable_logic = (
+                    issue.confirmable
+                    and issue.code in CONFIRMABLE_LOGIC_RISK_CODES
+                    and bool(issue.confirmation_id)
+                )
+                if is_confirmable_logic:
+                    sev_label = '待确认' if issue.confirmation_id not in self._session.confirmed_logic_risk_ids else '已确认'
+                elif issue.code in NON_CONFIRMABLE_LOGIC_RISK_CODES:
+                    sev_label = '硬阻断'
                 node = QTreeWidgetItem([
-                    sev_labels.get(issue.severity, issue.severity),
+                    sev_label,
                     issue.code,
                     issue.message,
                     issue.detail,
                 ])
-                node.setForeground(0, QColor(sev_colors.get(issue.severity, '#262438')))
+                if is_confirmable_logic:
+                    node.setFlags(node.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    node.setCheckState(
+                        0,
+                        Qt.CheckState.Checked
+                        if issue.confirmation_id in self._session.confirmed_logic_risk_ids
+                        else Qt.CheckState.Unchecked,
+                    )
+                    color_key = 'SUCCESS' if issue.confirmation_id in self._session.confirmed_logic_risk_ids else 'WARNING'
+                    node.setForeground(0, QColor(pal.get(color_key, '#C77818')))
+                    node.setData(0, Qt.ItemDataRole.UserRole, ('logic_risk', issue.confirmation_id))
+                else:
+                    node.setFlags(node.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
+                    node.setForeground(0, QColor(sev_colors.get(issue.severity, '#262438')))
                 self.risk_tree.addTopLevelItem(node)
         finally:
             self._populating_preview = False
@@ -1454,6 +1512,7 @@ class CodeMergePanel(QWidget):
             'already_in_target': '已合入（自动跳过）',
             'partially_in_target': '部分已合入',
             'reverted_confirmed': '确认曾回退（需确认）',
+            'not_merged_conflict_possible': '待合入（可能冲突，需确认）',
             'needs_verification': '待核实（暂停）',
             'history_incomplete': '历史未扫完（暂停）',
         }
@@ -1630,6 +1689,13 @@ class CodeMergePanel(QWidget):
             self.label_direction_summary.setText('请填写本地目标目录、开发分支地址与提交版本号（初始不选任何版本）')
 
         pal = ThemeManager.instance().palette()
+        if self._merge_running:
+            self.label_gate_reason.setText('正在后台执行受控合并批次（遇到冲突将立即暂停，切页不会中止写入）…')
+            self.label_gate_reason.setStyleSheet(f'color: {pal.get("TEXT_MUTED", "#615D73")}; font-weight: 500;')
+            self.btn_preview_merge.setEnabled(False)
+            self.btn_start_merge.setEnabled(False)
+            self.btn_continue_scan.setEnabled(False)
+            return
         if self._invalid_rev_tokens:
             self.label_gate_reason.setText(
                 f'无法识别版本号：{", ".join(self._invalid_rev_tokens[:6])}（请用逗号分隔具体提交号，如 103,105,108）'
@@ -1642,6 +1708,8 @@ class CodeMergePanel(QWidget):
         self.btn_preview_merge.setEnabled(not self._preview_running)
         pf = self._session.preflight_report
         s2 = self._session.stage2_report
+        stage3b_open = is_stage3b_execution_enabled()
+        can_start = False
         if pf is None:
             if not self.input_target_wc.text().strip() or not self.input_source_url.text().strip() or not revs:
                 self.label_gate_reason.setText('填完以上三项后点击「预览合并」，系统将自动完成检查。')
@@ -1654,10 +1722,17 @@ class CodeMergePanel(QWidget):
             self.label_gate_reason.setText(first_msg)
             self.label_gate_reason.setStyleSheet(f'color: {pal.get("DANGER", "#C14653")}; font-weight: 500;')
         elif s2 is not None:
-            verdict, reason = s2.evaluate_verdict(self._session.confirmed_suspected_ids)
+            verdict, reason = s2.evaluate_verdict(
+                self._session.confirmed_suspected_ids,
+                self._session.confirmed_logic_risk_ids,
+            )
             if verdict == 'passed':
                 color = pal.get('SUCCESS', '#19875A')
-                self.label_gate_reason.setText('预览通过（Stage 3B 实际合并写入仍保持禁用，待独立安全复核后开放）。')
+                if stage3b_open:
+                    self.label_gate_reason.setText('预览通过：可点击「开始合并」（仅写入本地未提交工作副本）。')
+                    can_start = not self._preview_running
+                else:
+                    self.label_gate_reason.setText('预览通过（Stage 3B 实际合并写入仍保持禁用，待独立安全复核后开放）。')
             elif verdict in ('awaiting_confirmation', 'incomplete'):
                 color = pal.get('WARNING', '#C77818')
                 self.label_gate_reason.setText(reason)
@@ -1669,8 +1744,8 @@ class CodeMergePanel(QWidget):
             self.label_gate_reason.setText('选择或人工取舍已变更，请点击「预览合并」重新核验。')
             self.label_gate_reason.setStyleSheet(f'color: {pal.get("WARNING", "#C77818")}; font-weight: 500;')
 
-        # Stage 3B 独立复核通过前强制保持禁用
-        self.btn_start_merge.setEnabled(False)
+        # 统一受 STAGE3B_EXECUTION_ENABLED 门控（默认 False 强制禁用）
+        self.btn_start_merge.setEnabled(stage3b_open and can_start)
 
     def _on_open_recovery_rollback(self) -> None:
         wc_path = self.input_target_wc.text().strip()
@@ -1683,17 +1758,20 @@ class CodeMergePanel(QWidget):
             parent=self,
         )
         dlg.exec()
-        if wc_path and os.path.isdir(wc_path):
-            try:
-                self._update_recovery_banner(
-                    inspect_task_recovery(
-                        wc_path,
-                        tasks_dir=self._tasks_dir,
-                        process_liveness_checker=self._liveness_checker,
+        if not self._merge_running:
+            self._session.set_preflight_report(None, preserve_exclusions=True)
+            if wc_path and os.path.isdir(wc_path):
+                try:
+                    self._update_recovery_banner(
+                        inspect_task_recovery(
+                            wc_path,
+                            tasks_dir=self._tasks_dir,
+                            process_liveness_checker=self._liveness_checker,
+                        )
                     )
-                )
-            except Exception:
-                pass
+                except Exception:
+                    pass
+        self._refresh_action_bar()
 
     def set_language(self, language: str) -> None:
         self.language = language
@@ -1707,18 +1785,22 @@ class CodeMergePanel(QWidget):
         self._diff_req_id += 1
         self._preview_req_id += 1
         self._preview_running = False
-        for slot in list(self._slot_workers.keys()):
+        # S3B-R2-2：切页仅取消只读槽位，绝不强杀正在写入工作副本的 'merge' 写线程
+        for slot in ('target', 'log', 'diff', 'preview'):
             self._cancel_slot_worker(slot)
-        self.btn_load_logs.setEnabled(True)
-        self.btn_load_more.setEnabled(self._session.has_more_logs)
-        self.btn_preview_merge.setEnabled(not self._invalid_rev_tokens)
+        if not self._merge_running:
+            self.btn_load_logs.setEnabled(True)
+            self.btn_load_more.setEnabled(self._session.has_more_logs)
+            self.btn_preview_merge.setEnabled(not self._invalid_rev_tokens)
 
     def agent_shutdown_cleanup(self) -> None:
         self._target_req_id += 1
         self._log_req_id += 1
         self._diff_req_id += 1
         self._preview_req_id += 1
+        self._merge_req_id += 1
         self._preview_running = False
+        self._merge_running = False
         for slot in list(self._slot_workers.keys()):
             self._cancel_slot_worker(slot)
         for worker in list(self._active_workers):
@@ -1745,6 +1827,8 @@ class CodeMergePanel(QWidget):
             frozenset(self._session.excluded_hunk_ids),
             frozenset(self._session.confirmed_revert_revs),
             tuple(sorted((int(k), v) for k, v in self._session.confirmed_revert_bindings.items())),
+            frozenset(self._session.confirmed_logic_risk_ids),
+            tuple(sorted(self._session.confirmed_logic_risk_bindings.items())),
             frozenset(self._session.confirmed_suspected_ids),
             tuple(sorted(self._session.config_decisions.items())),
         )
@@ -1784,6 +1868,154 @@ class CodeMergePanel(QWidget):
                 node.setCheckState(0, Qt.CheckState.Unchecked if hid in excluded else Qt.CheckState.Checked)
         finally:
             self._populating_preview = False
+
+    def _on_risk_item_changed(self, item: QTreeWidgetItem, col: int) -> None:
+        if self._populating_preview or col != 0:
+            return
+        data = item.data(0, Qt.ItemDataRole.UserRole)
+        if not data or data[0] != 'logic_risk':
+            return
+        cid = str(data[1])
+        checked = item.checkState(0) == Qt.CheckState.Checked
+        if self._session.set_logic_risk_confirmed(cid, checked):
+            self._cancel_inflight_preview('已调整原有业务逻辑风险确认，旧预览结果已作废，请点击「预览合并」重新复核。')
+            self._refresh_action_bar()
+
+    def _on_start_merge_clicked(self) -> None:
+        if self._merge_running:
+            return
+        if not is_stage3b_execution_enabled():
+            show_warning(self, '功能尚未开放', 'Stage 3B 实际合并写入门禁当前处于关闭状态（STAGE3B_EXECUTION_ENABLED = False）。')
+            return
+        pf = self._session.preflight_report
+        s2 = self._session.stage2_report
+        if pf is None or not pf.passed or s2 is None:
+            show_warning(self, '无法开始合并', '请先完成「预览合并」并确保全部核查与确认均已通过。')
+            return
+        verdict, reason = s2.evaluate_verdict(
+            self._session.confirmed_suspected_ids,
+            self._session.confirmed_logic_risk_ids,
+        )
+        if verdict != 'passed':
+            show_warning(self, '尚未满足执行条件', reason)
+            return
+        wc_path = self.input_target_wc.text().strip()
+        try:
+            journal = create_task_journal_from_stage2(
+                preflight_report=pf,
+                stage2_report=s2,
+                tasks_dir=self._tasks_dir,
+            )
+        except Exception as exc:
+            show_error(self, '建立预写日志失败', redact_sensitive_text(str(exc)))
+            return
+        self._run_merge_batches_async(journal, split_assessments=s2.split_assessments, wc_path=wc_path)
+
+    def _run_merge_batches_async(self, journal, *, split_assessments, wc_path: str) -> None:
+        # S3B-R3-3：启动后台写任务前先取消在途只读槽位并递增对应 req_id，避免并发读锁与过期回调
+        self._target_req_id += 1
+        self._log_req_id += 1
+        self._diff_req_id += 1
+        self._preview_req_id += 1
+        self._preview_running = False
+        for slot in ('target', 'log', 'diff', 'preview'):
+            self._cancel_slot_worker(slot)
+        self._merge_running = True
+        self._set_merge_busy_state(True)
+        self._refresh_action_bar()
+        self._merge_req_id += 1
+        req_id = self._merge_req_id
+
+        def _work(cancel_token: SvnCancelToken):
+            return run_merge_task_batches(
+                journal,
+                split_assessments=split_assessments,
+                tasks_dir=self._tasks_dir,
+                cancel_token=cancel_token,
+            )
+
+        def _finish_merge_run() -> None:
+            self._merge_running = False
+            self._set_merge_busy_state(False)
+            self._session.set_preflight_report(None, preserve_exclusions=True)
+            if wc_path and os.path.isdir(wc_path):
+                try:
+                    self._update_recovery_banner(
+                        inspect_task_recovery(
+                            wc_path,
+                            tasks_dir=self._tasks_dir,
+                            process_liveness_checker=self._liveness_checker,
+                        )
+                    )
+                except Exception:
+                    pass
+            self._refresh_action_bar()
+
+        def _ok(done_id: int, payload: object) -> None:
+            if done_id != self._merge_req_id:
+                return
+            outcome = payload
+            cur_journal = getattr(outcome, 'journal', None) or journal
+            status = getattr(outcome, 'status', '')
+            if status == 'completed':
+                _finish_merge_run()
+                show_warning(self, '合并已完成（未提交）', getattr(outcome, 'message', ''))
+                return
+            if status == 'paused_conflict':
+                dlg = ConflictResolutionDialog(
+                    journal=cur_journal,
+                    batch_id=getattr(outcome, 'current_batch_id', ''),
+                    conflicts=getattr(outcome, 'conflicts', ()),
+                    tasks_dir=self._tasks_dir,
+                    model_catalog_loader=self._model_catalog_loader,
+                    model_resolver=self._model_resolver,
+                    process_liveness_checker=self._liveness_checker,
+                    parent=self,
+                )
+                dlg.exec()
+                if dlg.result_action == 'resumed' and dlg.updated_journal is not None:
+                    self._run_merge_batches_async(
+                        dlg.updated_journal,
+                        split_assessments=split_assessments,
+                        wc_path=wc_path,
+                    )
+                    return
+                _finish_merge_run()
+                if dlg.result_action == 'rollback':
+                    self._on_open_recovery_rollback()
+                return
+            _finish_merge_run()
+            show_warning(self, '合并已暂停', getattr(outcome, 'message', '合并已暂停，请核实现场。'))
+
+        def _err(done_id: int, err_msg: str) -> None:
+            if done_id != self._merge_req_id:
+                return
+            _finish_merge_run()
+            show_error(self, '执行合并异常', redact_sensitive_text(err_msg))
+
+        self._start_worker('merge', req_id, _work, _ok, _err)
+
+    def _set_merge_busy_state(self, busy: bool) -> None:
+        enabled = not busy
+        for widget in (
+            self.input_target_wc,
+            self.btn_browse_target_wc,
+            self.input_source_url,
+            self.input_revisions,
+            self.btn_load_logs,
+            self.btn_recovery_rollback,
+            self.chk_confirm_direction,
+            self.log_table,
+            self.stage2_hunks_tree,
+            self.stage2_history_tree,
+            self.stage2_dep_tree,
+            self.risk_tree,
+        ):
+            widget.setEnabled(enabled)
+        self.btn_load_more.setEnabled(enabled and self._session.has_more_logs)
+        self.btn_clear_selection.setEnabled(enabled and bool(self._session.selected_revisions))
+        if busy:
+            self.btn_continue_scan.setEnabled(False)
 
 
 class TaskRecoveryRollbackDialog(QDialog):
@@ -1853,6 +2085,7 @@ class TaskRecoveryRollbackDialog(QDialog):
         self.btn_resume = QPushButton('继续合并（Stage 3B）', self)
         apply_button(self.btn_resume, 'secondary')
         self.btn_resume.setEnabled(False)
+        self.btn_resume.clicked.connect(self._on_resume_task)
         btn_row.addWidget(self.btn_resume)
 
         self.btn_rollback = QPushButton('确认执行精准回滚', self)
@@ -1999,3 +2232,410 @@ class TaskRecoveryRollbackDialog(QDialog):
             if res.dirty_paths:
                 extra = '\n当前工作副本脏路径：\n- ' + '\n- '.join(res.dirty_paths[:10])
             show_warning(self, '已转交人工接管', res.message + extra)
+
+    def _on_resume_task(self) -> None:
+        report = self._report
+        if report is None or not report.can_resume or report.journal is None:
+            return
+        if not is_stage3b_execution_enabled():
+            show_warning(self, '功能尚未开放', 'Stage 3B 实际合并写入门禁当前处于关闭状态（STAGE3B_EXECUTION_ENABLED = False）。')
+            return
+        journal = report.journal
+        parent_panel = self.parent()
+        model_loader = getattr(parent_panel, '_model_catalog_loader', None)
+        model_resolver = getattr(parent_panel, '_model_resolver', None)
+
+        paused = [b for b in journal.batches if b.status == 'paused_conflict']
+        while True:
+            if paused:
+                pb = paused[0]
+                try:
+                    live_conflicts = list(list_unresolved_conflicts_for_batch(journal.target_wc_path))
+                except Exception as exc:
+                    show_warning(self, '读取冲突现场失败', redact_sensitive_text(str(exc)))
+                    return
+                by_rel = {c.relative_path: c for c in live_conflicts}
+                persisted_ai = set(pb.ai_resolved_paths)
+                for p, snap in sorted(pb.post_batch_snapshots.items()):
+                    if p in by_rel:
+                        continue
+                    was_conflicted = (
+                        snap.wc_item == 'conflicted'
+                        or snap.wc_props == 'conflicted'
+                        or snap.wc_tree_conflicted
+                        or bool(snap.conflict_aux_paths)
+                        or p in persisted_ai
+                    )
+                    if was_conflicted:
+                        by_rel[p] = ConflictResolutionItem(
+                            relative_path=p,
+                            conflict_kind='text',
+                            can_ai_assist=False,
+                            can_auto_resolve=False,
+                            guidance='该文件冲突已清除（AI 已落账或人工已解决），点击「已处理，复核继续」完成收口。',
+                        )
+                dlg = ConflictResolutionDialog(
+                    journal=journal,
+                    batch_id=pb.batch_id,
+                    conflicts=tuple(by_rel.values()),
+                    tasks_dir=self._tasks_dir,
+                    model_catalog_loader=model_loader,
+                    model_resolver=model_resolver,
+                    process_liveness_checker=self._liveness_checker,
+                    parent=self,
+                )
+                dlg.exec()
+                if dlg.result_action == 'resumed' and dlg.updated_journal is not None:
+                    journal = dlg.updated_journal
+                    paused = [b for b in journal.batches if b.status == 'paused_conflict']
+                elif dlg.result_action == 'rollback':
+                    self.refresh_inspection()
+                    return
+                else:
+                    self.refresh_inspection()
+                    return
+
+            if parent_panel is not None and hasattr(parent_panel, '_run_merge_batches_async'):
+                self.accept()
+                parent_panel._run_merge_batches_async(
+                    journal,
+                    split_assessments=(),
+                    wc_path=self._wc_path,
+                )
+                return
+
+            # 独立实例化（无主面板）时同样在后台线程执行，避免阻塞弹窗事件循环
+            self.btn_resume.setEnabled(False)
+            self.btn_rollback.setEnabled(False)
+            self.btn_takeover.setEnabled(False)
+            self.btn_refresh.setEnabled(False)
+            worker = _ReadOnlyTaskWorker(
+                1,
+                lambda ct: run_merge_task_batches(
+                    journal,
+                    split_assessments=(),
+                    tasks_dir=self._tasks_dir,
+                    cancel_token=ct,
+                ),
+                parent=None,
+            )
+            _ACTIVE_MERGE_WORKERS.add(worker)
+            self_ref = weakref.ref(self)
+
+            def _on_resume_ok(_done_id: int, outcome: object) -> None:
+                dlg_r = self_ref()
+                if dlg_r is None or not _is_alive(dlg_r):
+                    return
+                dlg_r.btn_refresh.setEnabled(True)
+                dlg_r.refresh_inspection()
+                if getattr(outcome, 'status', '') == 'completed':
+                    show_warning(dlg_r, '合并已完成（未提交）', getattr(outcome, 'message', ''))
+                elif getattr(outcome, 'status', '') == 'paused_conflict':
+                    show_warning(dlg_r, '再次遇到冲突已暂停', getattr(outcome, 'message', '请重新点击继续合并处理当前冲突。'))
+                else:
+                    show_warning(dlg_r, '合并已暂停', getattr(outcome, 'message', ''))
+
+            def _on_resume_err(_done_id: int, err_msg: str) -> None:
+                dlg_r = self_ref()
+                if dlg_r is None or not _is_alive(dlg_r):
+                    return
+                dlg_r.btn_refresh.setEnabled(True)
+                dlg_r.refresh_inspection()
+                show_error(dlg_r, '恢复续跑异常', redact_sensitive_text(err_msg))
+
+            def _on_resume_done() -> None:
+                _ACTIVE_MERGE_WORKERS.discard(worker)
+                worker.deleteLater()
+
+            worker.succeeded.connect(_on_resume_ok)
+            worker.failed.connect(_on_resume_err)
+            worker.finished.connect(_on_resume_done)
+            worker.start()
+            return
+
+
+class ConflictResolutionDialog(QDialog):
+    """Stage 3B 遇冲突暂停处置弹窗：人工解决续跑 / AI 辅助建议确认应用 / 中止精准回滚。"""
+
+    def __init__(
+        self,
+        *,
+        journal,
+        batch_id: str,
+        conflicts: tuple[ConflictResolutionItem, ...],
+        tasks_dir: str | None = None,
+        model_catalog_loader: Callable[[], dict] | None = None,
+        model_resolver: Callable | None = None,
+        process_liveness_checker=None,
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle('合并冲突暂停处置（仅处理当前冲突项）')
+        self.resize(920, 620)
+        self._journal = journal
+        self._batch_id = batch_id
+        self._conflicts = conflicts
+        self._tasks_dir = tasks_dir
+        self._model_catalog_loader = model_catalog_loader
+        self._model_resolver = model_resolver
+        self._liveness_checker = process_liveness_checker
+        self._proposals: dict[str, AiConflictProposal] = {}
+        self._ai_resolved_sha: dict[str, str] = {}
+        self._ai_resolved_props: dict[str, dict[str, str]] = {}
+        self._manual_resolved: set[str] = set()
+        self._ai_worker: _ReadOnlyTaskWorker | None = None
+        self._ai_req_id: int = 0
+        self.result_action: str = 'paused'  # 'resumed' | 'rollback' | 'paused'
+        self.updated_journal = None
+
+        # S3B-2：从已落盘日志预载本批已由 AI 即时确认落账的文件指纹，支持关闭弹窗后无缝重入
+        cur_batch = next((b for b in journal.batches if b.batch_id == batch_id), None)
+        if cur_batch is not None:
+            for p_ai in cur_batch.ai_resolved_paths:
+                snap_ai = cur_batch.post_batch_snapshots.get(p_ai)
+                if snap_ai is not None:
+                    self._ai_resolved_sha[p_ai] = snap_ai.content_sha256
+                    self._ai_resolved_props[p_ai] = dict(snap_ai.props_sha256)
+
+        root = QVBoxLayout(self)
+        tip = QLabel(
+            '当前批次已暂停在以下冲突项（优先保留目标测试分支原有业务逻辑）。'
+            '纯文本冲突可生成 AI 建议并在人工核实后确认应用；属性（.prej）或目录树冲突请在 IDEA 中人工处理。',
+            self,
+        )
+        tip.setWordWrap(True)
+        root.addWidget(tip)
+
+        self.conflict_tree = QTreeWidget(self)
+        self.conflict_tree.setHeaderLabels(['路径', '冲突类型', '处置方式', '说明'])
+        self.conflict_tree.setRootIsDecorated(False)
+        self.conflict_tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for item in conflicts:
+            status_lbl = 'AI 已确认应用（已落账）' if item.relative_path in self._ai_resolved_sha else '待处理'
+            node = QTreeWidgetItem([item.relative_path, item.conflict_kind, status_lbl, item.guidance])
+            node.setData(0, Qt.ItemDataRole.UserRole, item)
+            self.conflict_tree.addTopLevelItem(node)
+        self.conflict_tree.currentItemChanged.connect(self._on_conflict_selected)
+        root.addWidget(self.conflict_tree, 1)
+
+        self.diff_view = QPlainTextEdit(self)
+        self.diff_view.setReadOnly(True)
+        self.diff_view.setFont(mono_font())
+        self.diff_view.setPlaceholderText('点击「AI 辅助生成合并建议」后，此处将展示差异对比；确认勾选后才会写入目标文件。')
+        root.addWidget(self.diff_view, 2)
+
+        ai_row = QHBoxLayout()
+        self.btn_ai_suggest = QPushButton('AI 辅助生成合并建议', self)
+        apply_button(self.btn_ai_suggest, 'secondary')
+        self.btn_ai_suggest.clicked.connect(self._on_generate_ai_proposal)
+        ai_row.addWidget(self.btn_ai_suggest)
+
+        self.chk_confirm_ai = QCheckBox('我已核实合并建议保留目标分支原有业务逻辑', self)
+        self.chk_confirm_ai.setEnabled(False)
+        self.chk_confirm_ai.toggled.connect(self._refresh_ai_buttons)
+        ai_row.addWidget(self.chk_confirm_ai, 1)
+
+        self.btn_apply_ai = QPushButton('确认应用到当前文件', self)
+        apply_button(self.btn_apply_ai, 'primary')
+        self.btn_apply_ai.setEnabled(False)
+        self.btn_apply_ai.clicked.connect(self._on_apply_ai_proposal)
+        ai_row.addWidget(self.btn_apply_ai)
+        root.addLayout(ai_row)
+
+        btn_row = QHBoxLayout()
+        self.btn_resume = QPushButton('已处理，复核继续', self)
+        apply_button(self.btn_resume, 'primary')
+        self.btn_resume.clicked.connect(self._on_resume_after_resolve)
+        btn_row.addWidget(self.btn_resume)
+
+        self.btn_rollback = QPushButton('中止并精准回滚', self)
+        apply_button(self.btn_rollback, 'danger')
+        self.btn_rollback.clicked.connect(self._on_abort_rollback)
+        btn_row.addWidget(self.btn_rollback)
+
+        btn_row.addStretch(1)
+        btn_close = QPushButton('暂时关闭（保留现场）', self)
+        btn_close.clicked.connect(self.reject)
+        btn_row.addWidget(btn_close)
+        root.addLayout(btn_row)
+
+        if self.conflict_tree.topLevelItemCount() > 0:
+            self.conflict_tree.setCurrentItem(self.conflict_tree.topLevelItem(0))
+
+    def _current_conflict(self) -> ConflictResolutionItem | None:
+        node = self.conflict_tree.currentItem()
+        if node is None:
+            return None
+        return node.data(0, Qt.ItemDataRole.UserRole)
+
+    def _on_conflict_selected(self) -> None:
+        item = self._current_conflict()
+        self.chk_confirm_ai.setChecked(False)
+        if item is None:
+            self.diff_view.clear()
+            self.btn_ai_suggest.setEnabled(False)
+            self.chk_confirm_ai.setEnabled(False)
+            self.btn_apply_ai.setEnabled(False)
+            return
+        prop = self._proposals.get(item.relative_path)
+        self.diff_view.setPlainText(prop.unified_diff if prop is not None else item.guidance)
+        already_ai = item.relative_path in self._ai_resolved_sha
+        self.btn_ai_suggest.setEnabled(item.can_ai_assist and not already_ai)
+        self.chk_confirm_ai.setEnabled(prop is not None and not already_ai)
+        self._refresh_ai_buttons()
+
+    def _refresh_ai_buttons(self) -> None:
+        item = self._current_conflict()
+        has_prop = item is not None and item.relative_path in self._proposals
+        already_ai = item is not None and item.relative_path in self._ai_resolved_sha
+        self.btn_apply_ai.setEnabled(bool(has_prop and not already_ai and self.chk_confirm_ai.isChecked()))
+
+    def _on_generate_ai_proposal(self) -> None:
+        item = self._current_conflict()
+        if item is None or not item.can_ai_assist or self._ai_worker is not None:
+            return
+        target_rel = item.relative_path
+        wc_root = self._journal.target_wc_path
+        model_loader = self._model_catalog_loader
+        model_resolver = self._model_resolver
+        self._ai_req_id += 1
+        req_id = self._ai_req_id
+        self.btn_ai_suggest.setEnabled(False)
+        self.btn_apply_ai.setEnabled(False)
+        self.chk_confirm_ai.setEnabled(False)
+        self.btn_resume.setEnabled(False)
+        self.btn_rollback.setEnabled(False)
+        self.diff_view.setPlainText(f'正在通过严格内网/本机通道为 `{target_rel}` 生成合并建议（不阻塞界面）…')
+
+        def _work(cancel_token: SvnCancelToken):
+            return generate_ai_conflict_proposal(
+                wc_root,
+                target_rel,
+                catalog_loader=model_loader,
+                model_resolver=model_resolver,
+                cancel_token=cancel_token,
+            )
+
+        worker = _ReadOnlyTaskWorker(req_id, _work, parent=None)
+        self._ai_worker = worker
+        _ACTIVE_MERGE_WORKERS.add(worker)
+        self_ref = weakref.ref(self)
+
+        def _restore_btns() -> None:
+            dlg = self_ref()
+            if dlg is None or not _is_alive(dlg):
+                return
+            dlg.btn_resume.setEnabled(True)
+            dlg.btn_rollback.setEnabled(True)
+            cur = dlg._current_conflict()
+            if cur is not None:
+                already_ai = cur.relative_path in dlg._ai_resolved_sha
+                dlg.btn_ai_suggest.setEnabled(cur.can_ai_assist and not already_ai)
+                dlg.chk_confirm_ai.setEnabled(cur.relative_path in dlg._proposals and not already_ai)
+                dlg._refresh_ai_buttons()
+
+        def _ok(done_id: int, prop_obj: object) -> None:
+            dlg = self_ref()
+            if dlg is None or not _is_alive(dlg) or done_id != dlg._ai_req_id:
+                return
+            prop = prop_obj
+            dlg._proposals[target_rel] = prop  # type: ignore[assignment]
+            cur = dlg._current_conflict()
+            if cur is not None and cur.relative_path == target_rel:
+                dlg.diff_view.setPlainText(
+                    f'# 模型：{prop.model_name} | 摘要：{prop.summary}\n\n{prop.unified_diff}'  # type: ignore[attr-defined]
+                )
+                dlg.chk_confirm_ai.setChecked(False)
+            _restore_btns()
+
+        def _err(done_id: int, err_msg: str) -> None:
+            dlg = self_ref()
+            if dlg is None or not _is_alive(dlg) or done_id != dlg._ai_req_id:
+                return
+            dlg.diff_view.setPlainText(f'未能生成 AI 建议，请转人工处理：{redact_sensitive_text(err_msg)}')
+            show_warning(dlg, '无法生成 AI 建议（转人工处理）', redact_sensitive_text(err_msg))
+            _restore_btns()
+
+        def _cleanup() -> None:
+            _ACTIVE_MERGE_WORKERS.discard(worker)
+            dlg = self_ref()
+            if dlg is not None and _is_alive(dlg) and dlg._ai_worker is worker:
+                dlg._ai_worker = None
+            worker.deleteLater()
+
+        worker.succeeded.connect(_ok)
+        worker.failed.connect(_err)
+        worker.finished.connect(_cleanup)
+        worker.start()
+
+    def _on_apply_ai_proposal(self) -> None:
+        item = self._current_conflict()
+        if item is None:
+            return
+        prop = self._proposals.get(item.relative_path)
+        if prop is None or not self.chk_confirm_ai.isChecked():
+            return
+        try:
+            post_sha, post_props, updated_journal = apply_ai_conflict_proposal(
+                self._journal,
+                proposal=prop,
+                user_confirmed=True,
+                batch_id=self._batch_id,
+                tasks_dir=self._tasks_dir,
+            )
+        except Exception as exc:
+            show_warning(self, '应用 AI 建议失败', redact_sensitive_text(str(exc)))
+            return
+        self._journal = updated_journal
+        self._ai_resolved_sha[item.relative_path] = post_sha
+        self._ai_resolved_props[item.relative_path] = post_props
+        node = self.conflict_tree.currentItem()
+        if node is not None:
+            node.setText(2, 'AI 已确认应用（已落账）')
+        self.chk_confirm_ai.setEnabled(False)
+        self.btn_ai_suggest.setEnabled(False)
+        self.btn_apply_ai.setEnabled(False)
+
+    def _on_resume_after_resolve(self) -> None:
+        manual_paths = tuple(
+            sorted(c.relative_path for c in self._conflicts if c.relative_path not in self._ai_resolved_sha)
+        )
+        ai_paths = tuple(sorted(self._ai_resolved_sha.keys()))
+        try:
+            updated = finalize_batch_after_conflicts(
+                self._journal,
+                batch_id=self._batch_id,
+                manual_resolved_paths=manual_paths,
+                ai_resolved_paths=ai_paths,
+                ai_expected_post_sha256=dict(self._ai_resolved_sha),
+                ai_expected_post_props_sha256=dict(self._ai_resolved_props),
+                tasks_dir=self._tasks_dir,
+            )
+        except Exception as exc:
+            show_warning(self, '尚不能继续后续批次', redact_sensitive_text(str(exc)))
+            return
+        self.updated_journal = updated
+        self.result_action = 'resumed'
+        self.accept()
+
+    def _on_abort_rollback(self) -> None:
+        self._cancel_ai_worker()
+        self.result_action = 'rollback'
+        self.reject()
+
+    def _cancel_ai_worker(self) -> None:
+        self._ai_req_id += 1
+        worker = self._ai_worker
+        if worker is not None:
+            worker.cancel()
+            if worker.isRunning():
+                worker.wait(1500)
+            self._ai_worker = None
+
+    def reject(self) -> None:
+        self._cancel_ai_worker()
+        super().reject()
+
+    def closeEvent(self, event) -> None:
+        self._cancel_ai_worker()
+        super().closeEvent(event)
