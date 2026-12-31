@@ -20,6 +20,21 @@ def empty_context(snapshot=None) -> dict:
     }
 
 
+def context_scope(context: dict) -> tuple[str, str]:
+    """上下文的 token 作用域：(snapshot_id, connection_fingerprint)。"""
+    ctx = context if isinstance(context, dict) else {}
+    return (str(ctx.get('snapshot_id') or ''), str(ctx.get('connection_fingerprint') or ''))
+
+
+def bind_context_to_snapshot(context: dict, snapshot: dict | None) -> bool:
+    """连接指纹或快照 ID 变化时清空旧的表、字段选择，同一作用域保留。"""
+    fresh = empty_context(snapshot)
+    if context_scope(context) == context_scope(fresh):
+        return False
+    context.update(fresh)
+    return True
+
+
 def qualified_name(obj: dict) -> str:
     owner = str((obj or {}).get('owner') or '').strip()
     name = str((obj or {}).get('name') or '').strip()

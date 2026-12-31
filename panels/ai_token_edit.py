@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import (
     QListWidgetItem, QMenu, QPushButton, QTextEdit, QVBoxLayout, QWidget,
 )
 
-from tools.ai_object_context import empty_context, keep_tokens, remove_token
+from tools.ai_object_context import bind_context_to_snapshot, empty_context, keep_tokens, remove_token
 from tools.schema_snapshot import format_field_label, format_object_label, search_fields, search_objects
 from ui.design_system import apply_button
 from ui.dialog_buttons import clamp_dialog_geometry
@@ -48,15 +48,21 @@ class AiPromptEdit(QTextEdit):
         self.setObjectName('ai-prompt-edit')
         self.setAcceptRichText(True)
         self.context = empty_context()
+        self._has_token_history = False
         self._menu_pos = 0
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._show_menu)
         self.textChanged.connect(self._sync_tokens_from_document)
 
     def bind_snapshot(self, snapshot: dict | None):
-        snap = snapshot if isinstance(snapshot, dict) else {}
-        self.context['snapshot_id'] = str(snap.get('snapshot_id') or '')
-        self.context['connection_fingerprint'] = str(snap.get('fingerprint') or '')
+        """绑定快照作用域：连接/快照切换时作废旧 token，禁止串用。"""
+        if bind_context_to_snapshot(self.context, snapshot):
+            if self._has_token_history:
+                self._remove_token_spans()
+                # 撤销/重做也可能恢复已删除的旧表名；纯文本编辑不受影响。
+                self.document().clearUndoRedoStacks()
+                self._has_token_history = False
+            self.tokens_changed.emit()
 
     def plain_question(self) -> str:
         return self.toPlainText().strip()
@@ -64,6 +70,7 @@ class AiPromptEdit(QTextEdit):
     def insert_token(self, kind: str, token: dict, position: int | None = None):
         if not token:
             return
+        self._has_token_history = True
         label = f"表：{token.get('name')}" if kind == 'object' else f"字段：{token.get('qualified_name') or token.get('name')}"
         cursor = self.textCursor()
         if position is not None:
@@ -92,13 +99,13 @@ class AiPromptEdit(QTextEdit):
                     spans.append((frag.position(), frag.length()))
                 it += 1
             block = block.next()
-        self.blockSignals(True)
+        previous = self.blockSignals(True)
         for pos, length in reversed(spans):
             cur = QTextCursor(self.document())
             cur.setPosition(pos)
             cur.setPosition(pos + length, QTextCursor.MoveMode.KeepAnchor)
             cur.removeSelectedText()
-        self.blockSignals(False)
+        self.blockSignals(previous)
 
     def token_ids_in_document(self) -> list[str]:
         ids = []

@@ -365,9 +365,8 @@ class _FixedSqlWorkbench:
         ), None)
         self._bound_conn_item = dict(profile) if profile is not None else None
         self._snapshot = module.load_snapshot(wanted) if profile is not None else None
-        if profile is not None:
-            self.nl_input.bind_snapshot(self._snapshot)
-            self._bind_editors_schema()
+        self.nl_input.bind_snapshot(self._snapshot)
+        self._bind_editors_schema()
         return True
 
 

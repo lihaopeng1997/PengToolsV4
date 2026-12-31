@@ -343,14 +343,26 @@ def list_tasks(*, scope: str | None = None, strict: bool = False) -> list[dict]:
     return result
 
 
-def resolve_task_file(task: str, *, scope: str = 'quick_task') -> str | None:
-    """返回指定入口下已启用任务的技能文件名。"""
+def find_task(task: str, *, scope: str = 'quick_task') -> dict | None:
+    """只在当前入口的合并清单中查找，保留停用状态。"""
     wanted = str(task or '').strip()
     for item in list_tasks(scope=scope):
-        if item.get('task') == wanted and item['enabled']:
-            file = str(item.get('file') or '').strip()
-            return file or None
+        if item.get('task') == wanted:
+            return item
     return None
+
+
+def is_task_enabled(task: str, *, scope: str = 'quick_task') -> bool:
+    entry = find_task(task, scope=scope)
+    return bool(entry and entry['enabled'])
+
+
+def resolve_task_file(task: str, *, scope: str = 'quick_task') -> str | None:
+    """返回指定入口下已启用任务的技能文件名。"""
+    entry = find_task(task, scope=scope)
+    if not entry or not entry['enabled']:
+        return None
+    return str(entry.get('file') or '').strip() or None
 
 
 def _write_skills_manifest(tasks: list[dict]) -> None:

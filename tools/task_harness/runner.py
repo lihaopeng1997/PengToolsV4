@@ -1029,13 +1029,16 @@ def run_quick_task(
     """Execute one PengTools quick task with domain-specific guard routing."""
     from tools.harness_project import (
         active_project_id,
+        find_task,
         load_project,
         project_context,
-        resolve_task_file,
     )
 
     name = str(task or '').strip()
-    if resolve_task_file(name, scope='quick_task') is None:
+    entry = find_task(name, scope='quick_task')
+    if entry and not entry['enabled']:
+        raise IntranetLlmError(f'任务已停用：{task}')
+    if not entry or not str(entry.get('file') or '').strip():
         raise IntranetLlmError(f'未知任务：{task}')
     prompt = str(user_text or '').strip()
     extra = str(context or '').strip()
