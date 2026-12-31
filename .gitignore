@@ -116,4 +116,3 @@ Thumbs.db
 /scripts/build_private_release.ps1
 /scripts/build_workbook_seed.py
 /scripts/gen_user_guide_docx.py
-/scripts/run_test_suite.py

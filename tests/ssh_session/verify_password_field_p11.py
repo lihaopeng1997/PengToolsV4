@@ -191,7 +191,11 @@ def verify_ai_intent():
     change(field, REPLACEMENT)
     assert action(panel) == 'replace'
     change(field, '')
+    assert action(panel) == 'preserve' and not field.clear_btn.isHidden()
+    field.clear_btn.click()
     assert action(panel) == 'clear'
+    field.clear_btn.click()
+    assert action(panel) == 'preserve'
     field.load(STORED)
     field.eye.click()
     field.load(INVALID)

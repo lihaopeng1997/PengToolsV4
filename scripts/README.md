@@ -8,6 +8,7 @@
 | `build_release.ps1` | PyInstaller 发布构建，执行发布资源扫描并生成安装包 |
 | `pack.ps1` | 根目录 `pack.cmd` 的入口，调用发布构建并检查本次产物 |
 | `scan_release_secrets.py` | 发布资源敏感信息扫描，构建时自动调用 |
+| `run_test_suite.py` | 逐个进程运行离线自检，汇总失败和超时 |
 | `maintenance/build_workbook_seed.py` | 按显式输入生成学习种子，输出须遵守资源分发规则 |
 | `maintenance/gen_user_guide_docx.py` | 生成 `docs/guides/` 中的使用手册 |
 
@@ -29,4 +30,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup_build_env.ps1 
 .\.venv-dev\Scripts\python.exe -m pip_audit -r requirements.txt
 ```
 
-历史兼容构建入口、测试运行器和诊断脚本仅保留本地。当前克隆使用以上命令，不依赖旧入口或本机测试目录。
+## 离线自检
+
+```powershell
+.\.venv-dev\Scripts\python.exe -B -X utf8 scripts\run_test_suite.py
+```
+
+递归运行 `tests/` 中的 `verify_*.py` 和 `test_*.py`，包括本机额外保留的脚本。前者须输出通过的 `RESULT` 汇总，后者须直接运行 unittest 并通过。每项独立离屏执行，默认限时 90 秒，可用 `--timeout 120` 调整。即使输出成功，进程异常退出也计为失败。未找到脚本或存在失败时返回非零退出码。按输出的相对路径单独重跑可查看详情。
+
+历史兼容构建入口和本机诊断材料继续只留本地。

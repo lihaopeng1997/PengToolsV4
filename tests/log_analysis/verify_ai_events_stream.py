@@ -251,7 +251,8 @@ else:
     check('纯思考使用无正文错误', False)
 fallback_session = chat_store.create_session(model='fake')
 fallback_session = chat_store.append_message(fallback_session['id'], 'assistant', '', status='pending')
-fallback_host = SimpleNamespace(_stop_requested=False, _session=fallback_session,
+fallback_host = SimpleNamespace(_stop_requested=False, _session=fallback_session, _worker=None,
+                                _refresh_context_meter=lambda: None,
                                 _pending_id=fallback_session['messages'][-1]['id'])
 ModelChatPanel._on_chat_ok(fallback_host, non_sse)
 saved_message = chat_store.load_session(fallback_session['id'])['messages'][-1]
@@ -383,6 +384,7 @@ print('--- 会话与日志不含思考 ---')
 from ui.quick_panel import _QuickChatWorker
 from unittest.mock import patch
 
+log_path = setup_logging()
 raw_chat = [{'role': 'assistant', 'content': 'password=TEST_ONLY_MARKER'},
             {'role': 'user', 'content': [{'type': 'text', 'text': '普通文字\ntoken=TEST_ONLY_MARKER'},
                                          {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AA=='}}]}]
@@ -393,34 +395,35 @@ for worker_type in (_QuickChatWorker, _ChatWorker):
         check(worker_type.__name__ + ' 清洗请求副本而非原历史', 'TEST_ONLY_MARKER' not in str(sent)
               and 'TEST_ONLY_MARKER' in raw_chat[0]['content'] and '普通文字' in str(sent)
               and sent[1]['content'][1] == raw_chat[1]['content'][1])
-import tools.intranet_llm as llm_mod
 
 
-def _fake_chat(messages, cfg=None, model_config_id=None, on_delta=None):
+def _fake_chat(messages, cfg=None, model_config_id=None, on_delta=None, *, cancellation):
+    assert cancellation is worker.cancellation
     if on_delta:
         on_delta('reasoning', THINK)
         on_delta('text', ANSWER_TAIL)
     return ANSWER_TAIL
 
 
-llm_mod.chat_completions = _fake_chat
 session = chat_store.create_session(model='fake')
 session = chat_store.append_message(session['id'], 'assistant', '', status='pending')
+worker = _ChatWorker([{'role': 'user', 'content': 'hi'}], _cfg())
 host = SimpleNamespace(
+    _worker=worker,
     _stop_requested=False,
     _session=session,
     _pending_id=session['messages'][-1]['id'],
     _live_answer='',
     _pending_body=None,
-    _render_messages=lambda: None,
+    _refresh_context_meter=lambda: None,
 )
-worker = _ChatWorker([{'role': 'user', 'content': 'hi'}], _cfg())
 worker.ai_event.connect(lambda event: ModelChatPanel._on_ai_event(host, event))
 worker.completed.connect(lambda text: ModelChatPanel._on_chat_ok(host, text))
-worker.run()
+with patch.object(llm, 'chat_completions', _fake_chat):
+    worker.run()
+check('流式事件只保留可见正文', host._live_answer == ANSWER_TAIL)
 saved = json.dumps(chat_store.load_session(session['id']), ensure_ascii=False)
 check('保存的会话没有思考文本', THINK not in saved and ANSWER_TAIL in saved, saved)
-log_path = setup_logging()
 get_logger('pengtools.ai_events_test').info('marker-only')
 log_file = Path(current_log_dir() or os.path.dirname(log_path)) / 'app.log'
 log_text = log_file.read_text(encoding='utf-8') if log_file.is_file() else ''

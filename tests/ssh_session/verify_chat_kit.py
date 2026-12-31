@@ -162,8 +162,8 @@ for state in ('model_turn_reset', 'tool_call_started', 'xyz_unknown_state'):
 
 known = ToolStepLine('search_objects', 'users', 'ok', 2, call_id='call_SHOULD_NOT_SHOW')
 unknown = ToolStepLine('drop_database', 'secret_table', 'failed', 1, call_id='call_HIDDEN')
-check('已知工具映射且不显示 call_id', known.mark.text() == '✓' and known.text().startswith('搜索对象 users') and 'call_SHOULD_NOT_SHOW' not in known.text() and 'search_objects' not in known.text(), known.text())
-check('未知工具是执行工具', unknown.mark.text() == '!' and unknown.text().startswith('执行工具') and 'drop_database' not in unknown.text() and 'call_HIDDEN' not in unknown.text(), unknown.text())
+check('已知工具映射且不显示 call_id', known.mark.text() == '✓' and known.text() == '工具调用完成：搜索对象 users', known.text())
+check('未知工具是执行工具且不显示 call_id', unknown.mark.text() == '!' and unknown.text() == '工具调用失败：执行工具 secret_table', unknown.text())
 running = ToolStepLine('read_file', 'main.py', 'running', 0, call_id='cid')
 check('运行中工具不显示内部名', running.mark.text() == '…' and running.text().startswith('读取文件') and 'cid' not in running.text())
 
@@ -236,6 +236,7 @@ check('点击跳转后回到底部并清除红点',
       and not dot.isVisible())
 
 print('--- 对话页不落思考 ---')
+log_path = setup_logging()
 panel = ModelChatPanel()
 renders = {'n': 0}
 
@@ -249,8 +250,9 @@ answer = '可见回答甲乙丙'
 calls = {'n': 0}
 
 
-def _fake(messages, cfg=None, model_config_id=None, on_delta=None):
+def _fake(messages, cfg=None, model_config_id=None, on_delta=None, *, cancellation=None, usage_out=None):
     calls['n'] += 1
+    check('传递当前请求的取消令牌', cancellation is worker.cancellation)
     if on_delta:
         on_delta('reasoning', MARKER)
         on_delta('text', answer)
@@ -269,6 +271,7 @@ try:
     panel._bind_bubble(live)
     panel.controller.attach(live)
     worker = _ChatWorker([{'role': 'user', 'content': 'hi'}], {'enabled': True, 'model': 'fake'})
+    panel._worker = worker
     worker.ai_event.connect(panel._on_ai_event)
     worker.completed.connect(panel._on_chat_ok)
     worker.run()
@@ -282,7 +285,6 @@ session_dir = Path(chat_store.MODEL_CHAT_DIR)
 for path in session_dir.rglob('*'):
     if path.is_file():
         saved_text += path.read_text(encoding='utf-8', errors='replace')
-log_path = setup_logging()
 get_logger('pengtools.chat_kit').info('marker-only')
 log_file = Path(current_log_dir() or os.path.dirname(log_path)) / 'app.log'
 log_text = log_file.read_text(encoding='utf-8', errors='replace') if log_file.is_file() else ''

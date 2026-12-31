@@ -8,7 +8,7 @@ os.environ['QT_QPA_PLATFORM'] = 'offscreen'
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import _isolation  # noqa: E402,F401  (redirect HOME/config before imports)
 
-from PyQt6.QtWidgets import QApplication, QLabel, QPushButton
+from PyQt6.QtWidgets import QApplication, QLabel, QPushButton, QWidget
 
 app = QApplication([])
 
@@ -111,11 +111,9 @@ print('--- 真实 QThread 走 _run_bg ---')
 import threading
 import time
 
-from PyQt6.QtCore import QObject
 
-
-class QPanel(QObject):
-    """QObject so _Worker(fn, self) gets a valid parent."""
+class QPanel(QWidget):
+    """Parent for the real worker and its loading indicator."""
 
     def __init__(self, sessions):
         super().__init__()
@@ -129,6 +127,8 @@ class QPanel(QObject):
         self.term_tabs = FakeTabs(len(sessions), 0)
         self._worker = None
         self._worker_purpose = ''
+        self._closing = False
+        self._ops_loading = None
 
     def _current_session(self):
         index = self.term_tabs.currentIndex()
@@ -142,7 +142,8 @@ class QPanel(QObject):
 
 
 real = QPanel([sess('A', connected=True)])
-for name in ('_refresh_header_session_status', '_on_worker_finished', '_run_bg', '_session_hint'):
+for name in ('_refresh_header_session_status', '_on_worker_finished', '_run_bg', '_session_hint',
+             '_ensure_ops_loading', '_start_bg_loading', '_finish_bg_loading'):
     setattr(real, name, (lambda n: lambda *a, **k: getattr(OpsLogPanel, n)(real, *a, **k))(name))
 
 entered = threading.Event()
@@ -155,7 +156,9 @@ def blocking_job():
     return 'listed'
 
 
-real._run_bg(blocking_job, on_ok=lambda _r: None, busy_text='正在读取远端目录…')
+results = []
+real._run_bg(blocking_job, on_ok=results.append, busy_text='正在读取远端目录…')
+loading_token = real._ops_loading.current_token
 check('_run_bg 立刻返回且 worker 在跑', real._worker is not None and real._worker.isRunning())
 check('工作线程已进入 fn', entered.wait(2.0))
 
@@ -174,6 +177,7 @@ for _ in range(20):          # let the queued finished signal land
     time.sleep(0.02)
 
 check('worker 结束后槽位已清空', real._worker is None)
+check('任务回调已送达且加载提示结束', results == ['listed'] and real._ops_loading.current_token != loading_token)
 check('结束后断开恢复（终端已连接）', real.disconnect_btn.isEnabled())
 check('结束后连接仍置灰（终端已连接）', not real.connect_btn.isEnabled())
 check('结束后文案回到已连接', '已连接' in real.header_status.text(), real.header_status.text())

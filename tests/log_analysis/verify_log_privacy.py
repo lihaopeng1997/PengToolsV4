@@ -1,4 +1,4 @@
-"""Isolated log privacy checks that never import/boot PengTools."""
+"""Isolated log privacy checks without starting the app or contacting a model."""
 import ast
 import hashlib
 import json
@@ -7,7 +7,7 @@ import sys
 import time
 import uuid
 from collections import deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,6 +15,7 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / 'tests' / 'ssh_session')]
 import _isolation
+from tools.log_analysis.runtime import TextCalls
 PASS, FAIL = [], []
 
 
@@ -45,7 +46,6 @@ def definition(module, name):
 
 logging_tree = tree('tools/app_logging.py')
 events_tree = tree('tools/log_analysis/events.py')
-runtime_tree = tree('tools/log_analysis/runtime.py')
 service_tree = tree('tools/log_analysis/service.py')
 workspace_tree = tree('ui/log_analysis/workspace.py')
 panel_tree = tree('panels/interface_debug_panel.py')
@@ -88,14 +88,6 @@ check('任务授权允许原文显示', display(ws, raw) == raw)
 consent_src = ast.unparse(method(workspace_tree, 'LogAnalysisWorkspace', 'send'))
 check('日志模型确认仍在排队之前', consent_src.index('model_consent.isChecked()') < consent_src.index('self.service.enqueue('))
 
-runtime_names = {'_IPV4_STREAM_TAIL', '_TOOL_MARK'}
-runtime_constants = [node for node in runtime_tree.body if isinstance(node, ast.Assign)
-                     and ast.unparse(node.targets[0]) in runtime_names]
-runtime = load_nodes(*runtime_constants,
-                     *(definition(runtime_tree, name) for name in (
-                         '_clean_model_value', '_split_tool_hold', '_is_tool_envelope', 'TextCalls')),
-                     json=json, re=re, replace=replace, Redactor=redactor, mask_private_ipv4=mask)
-
 
 @dataclass(frozen=True)
 class Request:
@@ -126,7 +118,7 @@ def complete(outbound, *, cancellation, on_delta):
     return SimpleNamespace(tool_calls=(), text='完成')
 
 
-runtime['TextCalls'](SimpleNamespace(complete_turn=complete), delta_sink=lambda *value: displayed.append(value)).complete_turn(
+TextCalls(SimpleNamespace(complete_turn=complete), delta_sink=lambda *value: displayed.append(value)).complete_turn(
     request, cancellation=None, on_delta=lambda delta: None)
 sent = transmitted[0]
 tool = json.loads(sent.messages[2]['content'])

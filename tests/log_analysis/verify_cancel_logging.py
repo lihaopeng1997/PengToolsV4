@@ -29,6 +29,9 @@ def install_isolation(scratch):
     config.AGENT_DIR = str(scratch / 'agent')
     config.AGENT_WORKSPACES_DIR = str(scratch / 'workspaces')
     config.AGENT_INDEX_FILE = str(scratch / 'agent-index.json')
+    config.HARNESS_PROJECTS_DIR = str(scratch / 'harness' / 'projects')
+    config.HARNESS_SKILLS_DIR = str(scratch / 'harness' / 'skills')
+    config.HARNESS_SKILLS_FILE = str(scratch / 'harness' / 'skills.json')
     config.ensure_config_dir = lambda: None
     sys.modules['config'] = config
     ssh = ModuleType('tools.ops_ssh')
@@ -167,7 +170,7 @@ def check_agent(runtime, token_type, turn_type, workspace, *, cancel, break_call
             raise RuntimeError('synthetic callback failure')
 
     token = token_type()
-    with patch.object(runtime, 'log_failure') as failure:
+    with patch('tools.workbench.runtime.log_failure') as failure:
         runtime.run_agent_loop('合成问题', str(workspace), {}, [], [],
                                model_adapter=Model(), cancellation=token,
                                event_cb=event_cb, progress_cb=progress_cb)

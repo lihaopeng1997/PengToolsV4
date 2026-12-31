@@ -80,7 +80,6 @@ string_args = json.dumps(
     ensure_ascii=False,
 )
 both_formats = (
-    "先查对象。\n"
     f"<tool_call>\n```json\n{string_args}\n```\n</tool_call>\n"
     '<tool_call>{"name":"describe_object","arguments":{"name":"PRPCMAIN"}}</tool_call>'
 )
@@ -89,6 +88,8 @@ parameter_form = (
 )
 
 print('--- 解析并执行 ---')
+check('说明文字中的多工具示例不执行也不触发格式修复',
+      prepare_text_tool_calls("先查对象。\n" + both_formats, ALLOWED) == (None, None))
 result, model, registry = run([
     both_formats,
     '<function=query_readonly>{"sql":"select 1 from dual"}</function>',
@@ -98,7 +99,7 @@ check('两种标签都执行了', [name for name, _args in registry.calls] == [
     "search_objects", "describe_object", "query_readonly",
 ], str(registry.calls))
 check('字符串 arguments 解成对象', registry.calls and registry.calls[0][1].get("keyword") == "prpcmain", str(registry.calls[:1]))
-check('围栏和前后文字不影响第二个调用', len(registry.calls) > 1 and registry.calls[1][1].get("name") == "PRPCMAIN")
+check('首个调用内的 JSON 围栏不影响第二个调用', len(registry.calls) > 1 and registry.calls[1][1].get("name") == "PRPCMAIN")
 check('function 标签的 JSON 是参数', len(registry.calls) > 2 and registry.calls[2][1].get("sql") == "select 1 from dual")
 check('执行后给出最终回答', result.final_text == "商业险出险次数是 3 次。" and not result.failure_reason)
 
@@ -131,7 +132,7 @@ result, model, registry = run(
 )
 check('不允许的别名重试两次', len(model.seen) == 3, str(len(model.seen)))
 check('不允许的别名没有执行', registry.calls == [], str(registry.calls))
-check('不允许的别名得到 tool_rejected', result.failure_reason == "tool_rejected" and result.status is AgentStatus.COMPLETED)
+check('不允许的别名以 tool_rejected 失败', result.failure_reason == "tool_rejected" and result.status is AgentStatus.FAILED)
 check('拒绝原因是中文且非空', result.final_text == "模型调用了不允许的工具" and "tool_rejected" not in result.final_text)
 
 print('--- 坏 JSON ---')
@@ -140,7 +141,7 @@ result, model, registry = run(
 )
 check('坏 JSON 重试两次', len(model.seen) == 3, str(len(model.seen)))
 check('坏 JSON 没有执行工具', registry.calls == [])
-check('坏 JSON 得到 parse_failed', result.failure_reason == "parse_failed")
+check('坏 JSON 以 parse_failed 失败', result.failure_reason == "parse_failed" and result.status is AgentStatus.FAILED)
 check('parse_failed 的回答非空且不显示代号',
       result.final_text == "模型工具调用格式无法识别" and "parse_failed" not in (result.final_text or ""))
 check('修复提示进了下一轮', any("无法识别" in text for text in user_text(model.seen[1])))
@@ -179,9 +180,13 @@ check('宣告句最多续跑两次', len(model.seen) == 3, str(len(model.seen)))
 check('续跑两次后停在宣告句上', result.status is AgentStatus.COMPLETED and result.final_text == ANNOUNCE)
 check('续跑不会死循环', len(model.seen) < 6)
 
-same_line = ANNOUNCE + '<tool_call>{"name":"search_objects","arguments":{"keyword":"prpcmain"}}</tool_call>'
-result, model, registry = run([same_line, "查完了。"])
-check('同一轮有工具调用时不把宣告句当结束', registry.calls[:1] == [("search_objects", {"keyword": "prpcmain"})], str(registry.calls[:1]))
+search_call = '<tool_call>{"name":"search_objects","arguments":{"keyword":"prpcmain"}}</tool_call>'
+result, model, registry = run([ANNOUNCE + search_call])
+check('宣告句同一行的内嵌示例不执行', registry.calls == [] and len(model.seen) == 1
+      and result.status is AgentStatus.COMPLETED)
+result, model, registry = run([f"<think>{ANNOUNCE}</think>{search_call}", "查完了。"])
+check('思考块后的独立调用只执行一次', registry.calls == [("search_objects", {"keyword": "prpcmain"})]
+      and len(model.seen) == 2 and result.final_text == "查完了。")
 
 print('--- 普通回答 ---')
 plain = "商业险出险次数是 3 次。"
@@ -192,9 +197,9 @@ check('无标签回答不追加续跑', all(CONTINUE not in text for text in use
 check('无标签回答没有 failure_reason', not result.failure_reason)
 
 print('--- 代码 Agent 与数据中心适配器 ---')
-recovered = recover_text_tool_calls(
-    '先看文件\n<tool_call>{"name":"read_file","arguments":{"path":"README.md"}}</tool_call>'
-)
+read_call = '<tool_call>{"name":"read_file","arguments":{"path":"README.md"}}</tool_call>'
+check('代码 Agent 不执行说明文字中的示例', recover_text_tool_calls('先看文件\n' + read_call) == [])
+recovered = recover_text_tool_calls(read_call)
 check('代码 Agent 能执行 JSON tool_call', recovered == [{"tool": "read_file", "args": {"path": "README.md"}}], str(recovered))
 function_recovered = recover_text_tool_calls('<function=read_file>{"path":"src/a.py"}</function>')
 check('代码 Agent 能执行 function 标签', function_recovered == [{"tool": "read_file", "args": {"path": "src/a.py"}}], str(function_recovered))
