@@ -7,6 +7,7 @@ import re
 import uuid
 
 from tools.agent_core.contracts import RunContext, ToolCall, ToolResult
+from tools.agent_core.hooks import LegacyCallbackHookAdapter
 from tools.agent_core.model_adapter import MalformedToolCallError
 from tools.agent_core.runner import AgentRunner
 from tools.agent_core.budget import BudgetLimits
@@ -238,11 +239,34 @@ def _split_tool_hold(text):
     return text, ''
 
 
+def _answer_envelope(text):
+    if text.startswith('{') and text.endswith('}'):
+        try:
+            obj = json.loads(text)
+        except ValueError:
+            return None
+        if isinstance(obj, dict) and set(obj) <= {'tool_calls', 'final_answer'}:
+            return obj
+    return None
+
+
+class _LogAnswerHooks(LegacyCallbackHookAdapter):
+    def on_no_tool_turn(self, turn, state):
+        # Keep the wire deltas for accounting. Only unwrap after tool dispatch
+        # so an example inside final_answer can never become a second request.
+        obj = _answer_envelope(state.complete_text.strip())
+        if obj and not obj.get('tool_calls') and isinstance(obj.get('final_answer'), str):
+            answer = obj['final_answer']
+            state = replace(state, visible_text=answer, complete_text=answer)
+        return super().on_no_tool_turn(turn, state)
+
+
 class TextCalls:
     """Use existing Qwen parser only for complete, explicit tool envelopes."""
-    def __init__(self, adapter, delta_sink=None):
+    def __init__(self, adapter, delta_sink=None, *, defer_final_answer=False):
         self.adapter = adapter
         self.delta_sink = delta_sink
+        self.defer_final_answer = defer_final_answer
         self._answer_buf = ''
         self._answer_open = False
         self._answer_block = False
@@ -336,28 +360,27 @@ class TextCalls:
             return turn
         text = turn.text.strip()
         calls, failure = prepare_text_tool_calls(text, _LOG_TOOL_NAMES)
-        if calls is None and not failure and text.startswith('{') and text.endswith('}'):
-            try:
-                obj = json.loads(text)
-                if isinstance(obj, dict) and set(obj) <= {'tool_calls', 'final_answer'}:
-                    if obj.get('final_answer') and not obj.get('tool_calls'):
-                        return replace(turn, text=str(obj['final_answer']))
-                    raw_calls = obj.get('tool_calls')
-                    if isinstance(raw_calls, list) and raw_calls:
-                        resolved = []
-                        for item in raw_calls:
-                            if not isinstance(item, dict):
-                                failure = 'parse_failed'
-                                break
-                            name = resolve_tool_alias(str(item.get('name') or ''), _LOG_TOOL_NAMES)
-                            if not name:
-                                failure = 'tool_rejected'
-                                break
-                            resolved.append({'name': name, 'arguments': item.get('arguments') or {}})
-                        if not failure:
-                            calls = resolved
-            except (ValueError, TypeError):
-                pass
+        obj = _answer_envelope(text) if calls is None and not failure else None
+        if obj:
+            raw_calls = obj.get('tool_calls')
+            if not raw_calls:
+                if self.defer_final_answer and isinstance(obj.get('final_answer'), str):
+                    return turn
+                if obj.get('final_answer'):
+                    return replace(turn, text=str(obj['final_answer']))
+            elif isinstance(raw_calls, list):
+                resolved = []
+                for item in raw_calls:
+                    if not isinstance(item, dict):
+                        failure = 'parse_failed'
+                        break
+                    name = resolve_tool_alias(str(item.get('name') or ''), _LOG_TOOL_NAMES)
+                    if not name:
+                        failure = 'tool_rejected'
+                        break
+                    resolved.append({'name': name, 'arguments': item.get('arguments') or {}})
+                if not failure:
+                    calls = resolved
         if calls and not failure and len(calls) <= 8:
             error = text_tool_argument_error(calls, self.adapter)
             if error is not None:
@@ -408,11 +431,10 @@ def analyze(snapshot, question, model_id, cancellation, *, history=(), progress=
         if progress:
             progress(kind, text)
 
-    from tools.agent_core.hooks import LegacyCallbackHookAdapter
-
-    runner = AgentRunner(TextCalls(adapter, delta_sink=delta_sink), tools, system_prompt=prompt, cancellation=cancellation,
+    runner = AgentRunner(TextCalls(adapter, delta_sink=delta_sink, defer_final_answer=True),
+                         tools, system_prompt=prompt, cancellation=cancellation,
                          context_planner=planner, on_event=event_sink,
-                         hooks=LegacyCallbackHookAdapter(answer_validator=log_answer_gap),
+                         hooks=_LogAnswerHooks(answer_validator=log_answer_gap),
                          budget_limits=BudgetLimits(max_model_turns=12, max_tool_calls=32,
                             max_duration_s=600, max_input_chars=2 * 1024 * 1024, max_output_tokens=32768))
     # Always obtain evidence first, even when the model chooses a plain-text answer.

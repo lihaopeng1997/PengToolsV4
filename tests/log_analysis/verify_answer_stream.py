@@ -1,4 +1,5 @@
 """Final answers stream as display-only bubbles, then yield to final_text."""
+import json
 import os
 import sys
 import time
@@ -14,8 +15,9 @@ from PyQt6.QtWidgets import QApplication
 
 app = QApplication([])
 
+from tools.agent_core.contracts import AgentTurn, CancellationToken, ModelDelta as Delta
 from tools.agent_core.model_adapter import ModelAdapter
-from tools.log_analysis.runtime import TextCalls
+from tools.log_analysis.runtime import TextCalls, analyze
 from tools.log_analysis.service import LogService
 from ui.log_analysis.workspace import LogAnalysisWorkspace
 
@@ -27,22 +29,15 @@ def check(name, cond, detail=''):
     print(f'{("PASS" if cond else "FAIL")}  {name}' + (f'  [{detail}]' if detail and not cond else ''))
 
 
-class Delta:
-    def __init__(self, kind, text=''):
-        self.kind = kind
-        self.text = text
-
-
 class ScriptAdapter:
     def __init__(self, deltas, text='最终答案'):
-        self.deltas = deltas
-        self.text = text
-        self.tool_calls = ()
+        self.turns = [(deltas, text)]
 
     def complete_turn(self, request, *, cancellation, on_delta):
-        for delta in self.deltas:
+        deltas, text = self.turns.pop(0)
+        for delta in deltas:
             on_delta(delta)
-        return SimpleNamespace(tool_calls=(), text=self.text, finish_reason='stop')
+        return AgentTurn(text=text, response_complete=True)
 
 
 def streamed(deltas):
@@ -157,7 +152,7 @@ class _Task:
     thread = None
 
     def snapshot(self, blocking=True):
-        return {'id': 't', 'events': []}
+        return {'id': 't', 'path': 'offline.log', 'events': []}
 
     def stop(self):
         return None
@@ -178,19 +173,19 @@ def _analyzer(snapshot, question, model_id, token, **kwargs):
     return SimpleNamespace(final_text='质检后的最终回答', error='', status=SimpleNamespace(value='ok'))
 
 
+def run_service(service):
+    service.tasks['t'] = _Task()
+    service.enqueue('t', '问题', 'model', kind='chat')
+    deadline = time.monotonic() + 5
+    while service.analysis_activity('t')['busy'] and time.monotonic() < deadline:
+        time.sleep(0.02)
+    service.close()
+    service.join(1)
+    return service.drain_events()
+
+
 service = LogService(store=None, analyzer=_analyzer)
-service.tasks['t'] = _Task()
-service.enqueue('t', '问题', 'model', kind='chat')
-deadline = time.time() + 5
-while time.time() < deadline:
-    with service.lock:
-        ready = service.active is None and not service.queue and any(row[1] == 'result' for row in service._ordered)
-    if ready:
-        break
-    time.sleep(0.02)
-service.close()
-service.join(1)
-events = service.drain_events()
+events = run_service(service)
 check('未知状态只显示通用标签', visible_states == ['正在处理'], str(visible_states))
 check('流重置排在临时正文之后、最终结果之前',
       [(bucket, payload[1]) for bucket, payload in events][-3:]
@@ -202,6 +197,53 @@ check('history 只有 final_text、没有思考',
       and '思考不该进历史' not in str(history)
       and '工具轮临时正文' not in str(history)
       and 'internal_phase_marker' not in str(history), str(history))
+
+
+answer = '可能原因是连接池耗尽，当前事件缺失线程栈证据。\n下一步检查连接池等待队列与连接释放时间。'
+envelope = json.dumps({'tool_calls': [], 'final_answer': answer}, ensure_ascii=False)
+standalone = TextCalls(ScriptAdapter([], envelope)).complete_turn(None, cancellation=None, on_delta=lambda delta: None)
+check('独立诊断调用仍直接拿到正文', standalone.text == answer and not standalone.tool_calls)
+adapter = ScriptAdapter([Delta('reasoning_delta', '仅供预览'), Delta('text_delta', envelope[:3]),
+                         Delta('text_delta', envelope[3:]), Delta('usage', usage={'completion_tokens': 37})], envelope)
+turns = []
+
+
+def _analyze_stream(*args, **kwargs):
+    result = analyze(*args, adapter=adapter, **kwargs)
+    turns.append(result)
+    return result
+
+
+service = LogService(store=None, analyzer=_analyze_stream)
+events = run_service(service)
+check('日志 Agent 流式 JSON 最终仅保留正文', len(turns) == 1 and turns[0].final_text == answer
+      and turns[0].budget['model_turns'] == 1 and not turns[0].tool_results and turns[0].messages[-1]['content'] == answer,
+      f'原始 JSON 成为最终回答={bool(turns and turns[0].final_text == envelope)}')
+check('日志流式用量只计一次', turns and turns[0].budget['output_tokens'] == 37)
+check('日志结果与历史不含协议外壳和思考', [item[1] for kind, item in events if kind == 'result'] == [answer]
+      and service.history.get('t', [None])[-1] == {'role': 'assistant', 'content': answer})
+check('日志思考仅供预览，JSON 不进入临时气泡',
+      ('delta', ('t', 'model_reasoning_delta', '仅供预览')) in events
+      and not any(kind == 'delta' and item[1] == 'model_text_delta' for kind, item in events))
+
+for label, raw, pieces in (
+    ('普通分片不重复', answer, [answer[:5], answer[5:]]),
+    ('非流式 JSON', envelope, []),
+):
+    result = analyze(_Task().snapshot(), '问题', 'model', CancellationToken(),
+                     adapter=ScriptAdapter([Delta('text_delta', part) for part in pieces], raw))
+    check('日志 ' + label, result.final_text == answer and result.budget['model_turns'] == 1)
+
+example = '<tool_call>{"name":"list_events","arguments":{}}</tool_call>'
+for label, first, count in (
+    ('final_answer 内的工具示例绝不执行', json.dumps({'final_answer': example}), 0),
+    ('独立工具调用只执行一次', example, 1),
+):
+    adapter = ScriptAdapter([Delta('text_delta', first)], first)
+    adapter.turns.append(([Delta('text_delta', answer)], answer))
+    result = analyze(_Task().snapshot(), '问题', 'model', CancellationToken(), adapter=adapter)
+    check('日志 ' + label, result.budget['tool_calls'] == count and len(result.tool_results) == count
+          and result.final_text == answer)
 
 
 class _DeepSeek:
