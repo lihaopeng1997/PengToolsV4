@@ -1383,7 +1383,7 @@ class KnowledgeTab(QWidget):
         header_idx = workbook_header_row_index(entry)
         header_row = rows[header_idx] if (header_idx is not None and header_idx < len(rows)) else []
         query = self.search_edit.text().strip() if hasattr(self, 'search_edit') else ''
-        visible = workbook_visible_row_indexes(entry, query, display_rows=rows)
+        visible = workbook_visible_row_indexes(entry, query)
         visible_set = None if visible is None else set(visible)
         manually_hidden = self._hidden_rows.get(entry.get('id'), set())
 
