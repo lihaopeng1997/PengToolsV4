@@ -1,11 +1,10 @@
 # -*- coding: utf-8 -*-
 """全窗口启动虚化遮罩（StartupVeil）——趣味“棱镜打工崽”矢量动效版。
 
-在主窗口展示到 WebEngine 首页就绪并完成全部 14 个本地面板预热期间，
+在主窗口展示到首页与导航就绪期间，
 以全窗口半透明毛玻璃虚化层覆盖主窗口，居中展示趣味矢量动画角色
 （喝冰美式起床 → 狂敲键盘冒代码火花 → 冲刺拧螺丝 → 开心收工 ^ ^）
-搭配开发/运维向趣味文案、真实预热进度与平滑进度条；全部加载完成后柔和淡出，
-一次性完整呈现工作台。
+搭配开发/运维向趣味文案与平滑进度条。淡出后由主窗口继续预热其余面板。
 
 设计约束：
 - 无边框 Tool 叠加窗口，避免 Windows 下 QWebEngineView 原生句柄穿透，不抢占其他应用置顶；
@@ -20,7 +19,7 @@ import math
 import time
 from typing import Optional
 
-from PyQt6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, Qt, QTimer
+from PyQt6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QBrush,
     QColor,
@@ -61,7 +60,7 @@ _FUNNY_QUIPS_ZH = {
         '领带已系好，准备闪亮登场…',
     ),
     'done': (
-        '全部就绪！今天也要优雅下班',
+        '首页就绪！今天也要优雅下班',
     ),
 }
 
@@ -116,6 +115,8 @@ def _pixmap_is_usable(pix: QPixmap) -> bool:
 
 class StartupVeil(QWidget):
     """覆盖主窗口全屏区域的虚化启动遮罩 + 居中趣味棱镜打工崽加载卡片。"""
+
+    dismissed = pyqtSignal()
 
     def __init__(
         self,
@@ -273,7 +274,7 @@ class StartupVeil(QWidget):
             self.update()
 
     def complete_and_reveal(self, message: str = '') -> None:
-        """全部模块加载完成后置 100% 展示笑脸，短暂驻留后平滑淡出。"""
+        """首屏就绪后置 100% 展示笑脸，短暂驻留后平滑淡出。"""
         if self._dismissed or self._revealing:
             return
         self._revealing = True
@@ -282,9 +283,9 @@ class StartupVeil(QWidget):
         if message:
             self._subtitle = message
         elif self._language == 'zh':
-            self._subtitle = '全部 14 个模块已就绪'
+            self._subtitle = '正在打开首页…'
         else:
-            self._subtitle = 'All modules ready'
+            self._subtitle = 'Opening dashboard…'
         self._failsafe_timer.stop()
 
         if not self.isVisible() or not self._motion_enabled():
@@ -336,6 +337,7 @@ class StartupVeil(QWidget):
         self._blurred_backdrop = None
         self.hide()
         self.close()
+        self.dismissed.emit()
         self.deleteLater()
 
     def _on_tick(self) -> None:

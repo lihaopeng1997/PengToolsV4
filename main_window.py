@@ -89,6 +89,8 @@ class MainWindow(QMainWindow):
         self._workbench_shutdown_error = ''
         self._agent_shutdown_pending = False
         self._agent_cleanup_done = False
+        self._checking_agent_exit = False
+        self._approved_agent_discards = frozenset()
         self._agent_shutdown_timer_scheduled = False
         self._shutdown_finalized = False
         self._agent_shutdown_error = ''
@@ -98,7 +100,7 @@ class MainWindow(QMainWindow):
         self._startup_started_at = time.perf_counter()
         self._startup_interactive_at = None
         self._startup_warmup_started_at = None
-        self._startup_warmup_started = False
+        self._startup_paused_for_exit = False
         self._startup_warmup_done = 0
         self._startup_warmup_total = 0
         self._startup_failures = 0
@@ -1004,11 +1006,6 @@ class MainWindow(QMainWindow):
             and not bool(getattr(self, '_web_shell_ready_announced', False))
         )
 
-    def _capture_startup_veil_backdrop(self) -> None:
-        veil = getattr(self, '_startup_veil', None)
-        if veil is not None and veil.is_active:
-            veil.capture_blurred_backdrop()
-
     def _dismiss_startup_veil_now(self) -> None:
         veil = getattr(self, '_startup_veil', None)
         if veil is not None:
@@ -1019,29 +1016,13 @@ class MainWindow(QMainWindow):
             self._startup_veil = None
 
     def _resume_startup_warmup_after_web_shell(self) -> None:
-        if self._shutting_down:
-            return
-        veil = getattr(self, '_startup_veil', None)
-        if veil is not None and veil.is_active:
-            veil.set_progress(
-                24.0,
-                '界面已就绪，正在预热常用模块…' if self.language == 'zh' else 'UI ready, warming up modules…',
-            )
-            QTimer.singleShot(60, self._capture_startup_veil_backdrop)
         if not getattr(self, '_startup_waiting_web_shell', False):
             return
         self._startup_waiting_web_shell = False
         QTimer.singleShot(80, self._startup_tick)
 
     def _update_startup_progress(self, label: str) -> None:
-        if self._startup_warmup_total <= 0:
-            return
-        veil = getattr(self, '_startup_veil', None)
-        if veil is not None and veil.is_active:
-            pct = 24.0 + (self._startup_warmup_done / self._startup_warmup_total) * 74.0
-            veil.set_progress(pct, label)
-            return
-        if self._user_navigated:
+        if self._startup_warmup_total <= 0 or self._user_navigated:
             return
         progress = round(self._startup_warmup_done / self._startup_warmup_total * 100)
         loading = getattr(self, '_startup_loading', None)
@@ -1054,10 +1035,6 @@ class MainWindow(QMainWindow):
         if self._startup_ready:
             return
         self._startup_ready = True
-        self._startup_interactive_at = time.perf_counter()
-        self._startup_metrics['interactive_ms'] = round(
-            (self._startup_interactive_at - self._startup_started_at) * 1000
-        )
         if self._user_navigated or not self._web_shell_pending():
             self._hide_startup_loading()
         if self.quick_panel is not None:
@@ -1081,8 +1058,9 @@ class MainWindow(QMainWindow):
         )
 
     def _startup_tick(self):
-        """全窗口虚化遮罩下完成 WebEngine 首屏与全部 14 个本地面板预热，就绪后一次性展示。"""
+        """先等首页和导航就绪，遮罩退出后再分批预热其余面板。"""
         if self._shutting_down:
+            self._startup_paused_for_exit = True
             return
         veil = getattr(self, '_startup_veil', None)
         veil_active = veil is not None and veil.is_active
@@ -1090,7 +1068,7 @@ class MainWindow(QMainWindow):
         if self._boot_step < len(interactive):
             message, action = interactive[self._boot_step]
             if veil_active:
-                veil.set_progress(10.0 + self._boot_step * 5.0, message)
+                veil.set_progress(15.0 + self._boot_step * 30.0, message)
             elif not self._user_navigated:
                 self._show_startup_loading(message)
             try:
@@ -1107,33 +1085,37 @@ class MainWindow(QMainWindow):
             self._startup_waiting_web_shell = True
             if veil_active:
                 veil.set_progress(
-                    20.0,
+                    75.0,
                     '正在加载首页与导航界面…' if self.language == 'zh' else 'Loading dashboard & chrome…',
                 )
             return
+        if veil_active:
+            # Let the fade finish without a heavy panel constructor blocking the GUI thread.
+            veil.dismissed.connect(self._startup_tick)
+            veil.capture_blurred_backdrop()
+            veil.complete_and_reveal('首页已就绪' if self.language == 'zh' else 'Dashboard ready')
+            return
         warmup = self._warmup_boot_steps()
         imports = self._startup_import_steps()
-        if not self._startup_warmup_started:
-            self._startup_warmup_started = True
-            self._startup_warmup_started_at = time.perf_counter()
+        if self._startup_interactive_at is None:
+            self._startup_veil = None
+            self._startup_interactive_at = time.perf_counter()
             self._startup_warmup_total = len(warmup) + len(imports)
-            if veil_active:
-                veil.set_progress(
-                    24.0,
-                    '正在预热工作台模块…' if self.language == 'zh' else 'Warming up modules…',
-                )
-            elif not self._user_navigated:
+            if not self._user_navigated:
                 self._show_startup_loading(
                     '正在后台预热模块…' if self.language == 'zh' else 'Warming up modules…'
                 )
+            QTimer.singleShot(60, self._startup_tick)
+            return
+        if self._startup_warmup_started_at is None:
+            self._startup_warmup_started_at = time.perf_counter()
 
         warmup_index = self._boot_step - len(interactive)
         if warmup_index < len(warmup):
             label, action = warmup[warmup_index]
-            if self.language == 'zh':
-                self.status_bar.showMessage(f'后台预热{label}…', 1500)
-            else:
-                self.status_bar.showMessage(f'Warming up {label}…', 1500)
+            if not self._user_navigated:
+                self.status_bar.showMessage(
+                    f'后台预热{label}…' if self.language == 'zh' else f'Warming up {label}…', 1500)
             t0 = time.perf_counter()
             try:
                 action()
@@ -1193,19 +1175,16 @@ class MainWindow(QMainWindow):
     def _finish_startup(self):
         self._startup_all_done = True
         self._become_interactive()
-        self._apply_language_to_created_panels()
+        if not self._user_navigated:
+            self._apply_language_to_created_panels()
         self._hide_startup_loading()
-        veil = getattr(self, '_startup_veil', None)
-        if veil is not None and veil.is_active:
-            veil.capture_blurred_backdrop()
-            veil.complete_and_reveal(
-                '全部模块已就绪' if self.language == 'zh' else 'All modules ready'
-            )
-            self._startup_veil = None
         if not getattr(self, '_announcement_checked', False):
             self._announcement_checked = True
             QTimer.singleShot(450, self._maybe_show_release_announcement)
         finished_at = time.perf_counter()
+        self._startup_metrics['interactive_ms'] = round(
+            ((self._startup_interactive_at or finished_at) - self._startup_started_at) * 1000
+        )
         self._startup_metrics['ready_ms'] = round(
             (finished_at - self._startup_started_at) * 1000
         )
@@ -3411,9 +3390,29 @@ class MainWindow(QMainWindow):
         self._force_exit = True
         self.close()
 
+    def _confirm_agent_exit(self):
+        panel = self.agent_workbench_panel
+        if panel is None:
+            return True
+        self._checking_agent_exit = True
+        try:
+            approved = panel.confirm_pending_exit(self._approved_agent_discards)
+        finally:
+            self._checking_agent_exit = False
+        if approved is not None:
+            self._approved_agent_discards = approved
+            return True
+        self._reset_manual_shutdown_attempt()
+        self.restore_and_activate()
+        self.navigate_to(AI_WORKBENCH_NAV)
+        return False
+
     def _shutdown(self, event):
         if self._shutdown_finalized:
             event.accept()
+            return
+        if self._checking_agent_exit or (not self._shutting_down and not self._confirm_agent_exit()):
+            event.ignore()
             return
         self._shutting_down = True
         self._dismiss_startup_veil_now()
@@ -3426,6 +3425,14 @@ class MainWindow(QMainWindow):
                     self._schedule_manual_shutdown_poll()
                 return
             self._manual_shutdown_done = True
+        if not self._workbench_shutdown_done and not self._workbench_shutdown_pending:
+            # Manual transaction prompts can deliver new Agent results. Recheck before
+            # irreversible DB cleanup, then prevent new submissions while it drains.
+            if not self._confirm_agent_exit():
+                event.ignore()
+                return
+            if self.agent_workbench_panel is not None:
+                self._request_agent_panel_cleanup(workbench_only=True)
         if not self._workbench_shutdown_done and not self._request_workbench_panel_cleanup():
             self._workbench_shutdown_pending = True
             event.ignore()
@@ -3840,7 +3847,11 @@ class MainWindow(QMainWindow):
         self._manual_shutdown_action = ''
         self._manual_shutdown_baseline = None
         self._shutting_down = False
+        if getattr(self, '_startup_paused_for_exit', False):
+            self._startup_paused_for_exit = False
+            QTimer.singleShot(0, self._startup_tick)
         self._force_exit = False
+        self._approved_agent_discards = frozenset()
         self._agent_shutdown_pending = False
         self._agent_cleanup_done = False
         self._workbench_shutdown_pending = False
@@ -4062,12 +4073,14 @@ class MainWindow(QMainWindow):
             self._show_manual_shutdown_wait_status()
             self._schedule_manual_shutdown_poll()
 
-    def _request_agent_panel_cleanup(self) -> bool:
+    def _request_agent_panel_cleanup(self, *, workbench_only=False) -> bool:
         """Cancel agents on already-created panels and report whether every thread ended."""
         complete = True
         first_error = ''
-        for attr in ('agent_workbench_panel', 'model_chat_panel', 'interface_debug_panel',
-                     'ops_log_panel', _DATA_CENTER_ATTR) + DB_ATTRS:
+        attrs = ('agent_workbench_panel',)
+        if not workbench_only:
+            attrs += ('model_chat_panel', 'interface_debug_panel', 'ops_log_panel', _DATA_CENTER_ATTR) + DB_ATTRS
+        for attr in attrs:
             panel = getattr(self, attr, None)
             if panel is None:
                 continue

@@ -4074,6 +4074,25 @@ class AgentWorkbenchPanel(QWidget):
             self._set_transient_status('正在停止…' if self.language == 'zh' else 'Stopping…')
         self._sync_running_state()
 
+    def confirm_pending_exit(self, approved: frozenset[str] = frozenset()) -> frozenset[str] | None:
+        """Only approve the runs shown in this exit attempt. Keep them until exit succeeds."""
+        pending = frozenset(self._pending_saves)
+        if pending <= approved:
+            return pending
+        spaces = {item['session_id'] for item, _ in self._pending_saves.values()}
+        zh = self.language == 'zh'
+        discard = confirm_action(
+            self.window(), 'Agent 结果尚未保存' if zh else 'Unsaved Agent results',
+            (f'{len(spaces)} 个工作区共有 {len(pending)} 条结果仅暂存在内存中。'
+             '退出将丢失这些回答和工具记录。取消退出可返回工作台点击“重试保存”。'
+             if zh else
+             f'{len(pending)} results across {len(spaces)} workspaces are only in memory. '
+             'Exiting will lose these answers and tool records. Cancel to return to the workbench and retry saving.'),
+            confirm_text='全部放弃并退出' if zh else 'Discard all and exit', danger=True,
+        )
+        # A worker may finish while the modal dialog processes queued signals.
+        return pending if discard and pending == self._pending_saves.keys() else None
+
     def _retry_unsaved_result(self):
         if not self._pending_saves or self._agent_worker is not None or self._closing:
             return
@@ -4766,6 +4785,9 @@ class AgentWorkbenchPanel(QWidget):
         return self.agent_shutdown_cleanup()
 
     def closeEvent(self, event):
+        if not self._closing and self.confirm_pending_exit() is None:
+            event.ignore()
+            return
         self._close_pending = True
         if self.agent_shutdown_cleanup():
             event.accept()
