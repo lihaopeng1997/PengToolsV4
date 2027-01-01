@@ -180,10 +180,10 @@ class AboutDialog(QDialog):
         self.language = language
         self._on_open_guide = on_open_guide
         zh = language == 'zh'
-        self.setObjectName('confirm-dialog')
+        self.setObjectName('about-dialog')
         self.setWindowTitle(f'关于 {app_name}' if zh else f'About {app_name}')
         self.setModal(True)
-        clamp_dialog_geometry(self, 512, 392, min_width=470, min_height=348)
+        clamp_dialog_geometry(self, 520, 408, min_width=470, min_height=360)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 18, 20, 16)
@@ -239,7 +239,7 @@ class AboutDialog(QDialog):
         # 作者辛苦血泪账单条
         stats_card = QFrame(self)
         stats_card.setStyleSheet(
-            'QFrame { background-color: #FDFBFF; border: 1px solid #E4DFF5; border-radius: 10px; }'
+            'QFrame { background-color: #FFFFFF; border: 1px solid #E4DFF5; border-radius: 12px; }'
         )
         sl = QHBoxLayout(stats_card)
         sl.setContentsMargins(12, 8, 12, 8)
@@ -277,7 +277,7 @@ class AboutDialog(QDialog):
         # 作者碎碎念 / 搞笑语录卡（点「换一句吐槽」循环切换）
         quip_card = QFrame(self)
         quip_card.setStyleSheet(
-            'QFrame { background-color: #F7F5FD; border: 1px solid #DFD9F0; border-radius: 12px; }'
+            'QFrame { background-color: #F2EEFB; border: 1px solid #DDD5F4; border-radius: 12px; }'
         )
         ql = QVBoxLayout(quip_card)
         ql.setContentsMargins(14, 12, 14, 10)
@@ -291,12 +291,12 @@ class AboutDialog(QDialog):
         ql.addWidget(self.quip_label)
         quip_foot = QHBoxLayout()
         quip_foot.setContentsMargins(0, 0, 0, 0)
-        tag = QLabel('☕ 作者 Lihp 深夜碎碎念' if zh else '☕ Late-night dev confession', quip_card)
+        tag = QLabel('● 作者 Lihp 深夜碎碎念' if zh else '● Late-night dev confession', quip_card)
         tag.setStyleSheet('color: #6C58D9; font-size: 11px; font-weight: 600; border: none; background: transparent;')
         quip_foot.addWidget(tag)
         quip_foot.addStretch(1)
         self.next_quip_btn = QPushButton('换一句吐槽' if zh else 'Another joke', quip_card)
-        apply_button(self.next_quip_btn, 'ghost', compact=True)
+        apply_button(self.next_quip_btn, 'secondary', compact=True)
         self.next_quip_btn.clicked.connect(self._next_quip)
         quip_foot.addWidget(self.next_quip_btn)
         ql.addLayout(quip_foot)

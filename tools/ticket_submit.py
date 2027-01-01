@@ -11,7 +11,7 @@ import shutil
 import tempfile
 
 from config import TICKET_SUBMIT_FILE, ensure_config_dir
-from tools.requirements import requirement_systems
+from tools.requirements import requirement_codes_display, requirement_systems
 
 
 TICKET_ENVS = ('SIT', 'INT', 'UAT')
@@ -347,6 +347,8 @@ def _get_xlwt_cell_xf(ws, row_idx, col_idx):
 
 
 def _write_xlwt_preserving_style(ws, row_idx, col_idx, value, fallback_xf=None, *, force_xf=None):
+    if value is None:
+        value = ''
     xf_idx = force_xf if force_xf is not None else _get_xlwt_cell_xf(ws, row_idx, col_idx)
     if xf_idx is None:
         xf_idx = fallback_xf
@@ -544,6 +546,7 @@ def fill_ticket_xls(source_xls, target_xls, values):
     from xlutils.copy import copy as copy_xls
 
     book = xlrd.open_workbook(source_xls, formatting_info=True)
+    _sanitize_xlrd_book_for_xlwt(book)
     sheet, header_row, mapping = locate_ticket_sheet(book)
     data_row = first_data_row(sheet, header_row, mapping)
     note_row = _first_note_row(sheet, data_row, mapping)
@@ -618,8 +621,8 @@ def build_ticket_rows(requirements, *, owner, host='', program_list='', remark='
     sql_text = yes_no(has_sql)
     rows = []
     for index, item in enumerate(items, 1):
-        code = _clean_text(item.get('code') or item.get('title'))
-        title = _clean_text(item.get('title') or item.get('code'))
+        code = _clean_text(requirement_codes_display(item, sep=' / ') or item.get('title'))
+        title = _clean_text(item.get('title') or requirement_codes_display(item, sep=' / '))
         rows.append({
             '序号': index,
             '标签名称': '',
@@ -639,8 +642,8 @@ def build_ticket_rows(requirements, *, owner, host='', program_list='', remark='
 
 def build_ticket_payload(requirements, *, owner, host='', program_list='', remark='', has_jar=False, has_sql=None):
     items = list(requirements or [])
-    codes = [item.get('code') or item.get('title') or '' for item in items]
-    titles = [item.get('title') or item.get('code') or '' for item in items]
+    codes = [requirement_codes_display(item, sep=' / ') or item.get('title') or '' for item in items]
+    titles = [item.get('title') or requirement_codes_display(item, sep=' / ') or '' for item in items]
     if has_sql is None:
         has_sql = False
     return {
@@ -773,3 +776,28 @@ def _template_layout(template_xls, latest_folder_name):
     if parent in ('升级路径', '升级清单'):
         return parent, name
     return '', name
+
+
+def _sanitize_xlrd_book_for_xlwt(book):
+    """修复 xlrd 读取中文内置格式（CJK 日期格式等）时 format_str=None，导致 xlwt 保存报 bytes.decode(None) 的兼容性问题。"""
+    import xlrd
+    fdt = getattr(xlrd.formatting, 'FDT', 1)
+    ftx = getattr(xlrd.formatting, 'FTX', 4)
+    for fmt in (getattr(book, 'format_map', None) or {}).values():
+        raw_fmt = getattr(fmt, 'format_str', None)
+        if raw_fmt is None:
+            ty = getattr(fmt, 'type', 0)
+            if ty == fdt:
+                fmt.format_str = 'yyyy-mm-dd'
+            elif ty == ftx:
+                fmt.format_str = '@'
+            else:
+                fmt.format_str = 'General'
+        elif isinstance(raw_fmt, bytes):
+            fmt.format_str = raw_fmt.decode('utf-8', errors='replace')
+    for font in (getattr(book, 'font_list', None) or ()):
+        raw_name = getattr(font, 'name', None)
+        if raw_name is None:
+            font.name = 'Arial'
+        elif isinstance(raw_name, bytes):
+            font.name = raw_name.decode('utf-8', errors='replace')

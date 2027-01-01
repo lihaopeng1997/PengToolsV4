@@ -15,7 +15,7 @@ from PyQt6.QtWidgets import (
 from ui.file_dialog import get_open_file_name
 
 from config import load_systems
-from tools.requirements import requirement_identity
+from tools.requirements import requirement_codes, requirement_codes_display, requirement_identity
 from tools.ticket_submit import (
     TICKET_ENVS, default_slot, load_last_submit, load_ticket_profiles,
     next_ticket_folder, normalize_ticket_profile, requirement_candidates_for_profile,
@@ -512,7 +512,7 @@ class TicketSubmitDialog(QDialog):
         from tools.pinyin_search import build_search_blob
         sys_parts = req.get('systems') if isinstance(req.get('systems'), list) else []
         return build_search_blob(
-            req.get('code'),
+            *requirement_codes(req),
             req.get('title'),
             req.get('system'),
             *sys_parts,
@@ -564,7 +564,8 @@ class TicketSubmitDialog(QDialog):
         first_checked = None
         for req in items:
             rid = requirement_identity(req)
-            base_label = ' '.join(part for part in (req.get('code'), req.get('title')) if part) or '未命名'
+            code_text = requirement_codes_display(req, sep=' / ')
+            base_label = ' '.join(part for part in (code_text, req.get('title')) if part) or '未命名'
             sys_names = [
                 str(s).strip()
                 for s in (req.get('systems') if isinstance(req.get('systems'), list) else ([req.get('system')] if req.get('system') else []))

@@ -117,6 +117,7 @@ class _GlassPrismDialog(QDialog):
         super().__init__(parent)
         self._drag_origin = None
         self.setObjectName('confirm-dialog')
+        self.setProperty('glassDialog', True)
         self.setWindowFlags(
             Qt.WindowType.Dialog
             | Qt.WindowType.FramelessWindowHint

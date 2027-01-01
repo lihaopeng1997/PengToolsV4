@@ -10,6 +10,8 @@ from urllib.parse import unquote, urlsplit
 from openpyxl import load_workbook
 from openpyxl.cell.cell import MergedCell
 
+from tools.requirements import requirement_codes_display
+
 
 RELEASE_SVN_URL = 'svn://10.128.23.145:13690/YDPIC_SharingCenter/17.集成测试/02-生产环境发版任务清单'
 RELEASE_WORKBOOK_NAME = '英大财险-共享中心-生产任务发版清单.xlsx'
@@ -61,7 +63,7 @@ def release_row_from_requirement(requirement, upgrade_date, values=None):
     if isinstance(target_date, str):
         target_date = datetime.datetime.strptime(target_date.replace('-', ''), '%Y%m%d').date()
     branch = values.get('分支名称') or branch_name_from_svn(requirement.get('svn_url'))
-    task_code = values.get('任务编号') or requirement.get('code') or requirement.get('title', '')
+    task_code = values.get('任务编号') or requirement_codes_display(requirement, sep=' / ') or requirement.get('title', '')
     content = values.get('任务内容') or requirement.get('description') or requirement.get('title', '')
     announcement = values.get('升级公告') or requirement.get('title') or content
     result = {

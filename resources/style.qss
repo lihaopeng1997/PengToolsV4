@@ -1916,9 +1916,27 @@ QComboBox#table-combo:hover, QComboBox#release-extra-system:hover {
     border-color: __PRIMARY__;
     background: __SURFACE__;
 }
-QDialog#confirm-dialog {
+QDialog#confirm-dialog[glassDialog="true"] {
     background: transparent;
     border: none;
+}
+QDialog#release-notes-dialog,
+QDialog#about-dialog {
+    background: __SIDEBAR_BG__;
+    color: __TEXT_STRONG__;
+    border: none;
+}
+QDialog#release-notes-dialog QPushButton[actionRole="secondary"],
+QDialog#about-dialog QPushButton[actionRole="secondary"] {
+    background: __SURFACE__;
+    color: __TEXT_STRONG__;
+    border: 1px solid __BORDER__;
+}
+QDialog#release-notes-dialog QPushButton[actionRole="secondary"]:hover,
+QDialog#about-dialog QPushButton[actionRole="secondary"]:hover {
+    background: __PRIMARY_SOFT__;
+    border-color: __PRIMARY__;
+    color: __PRIMARY_ACTIVE__;
 }
 QFrame#glass-dialog-shell {
     background: rgba(255, 255, 255, 246);

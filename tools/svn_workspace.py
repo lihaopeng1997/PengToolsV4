@@ -365,6 +365,18 @@ def folder_file_snapshot(path, ignored=None):
     return file_count, modified_at
 
 
+def _top_level_doc_names(path):
+    names = []
+    try:
+        with os.scandir(path) as it:
+            for entry in it:
+                if entry.is_file() and not entry.name.startswith('~$'):
+                    names.append(entry.name)
+    except OSError:
+        pass
+    return sorted(names)
+
+
 def scan_working_copies(root):
     base = os.path.abspath(root)
     if not os.path.isdir(base):
@@ -403,6 +415,7 @@ def scan_working_copies(root):
                     'workspace_kind': 'svn',
                     'file_count': file_count,
                     'source_modified_at': modified_at,
+                    'doc_names': _top_level_doc_names(current),
                 })
                 copies.append(info)
             except SvnError as exc:
@@ -419,6 +432,7 @@ def scan_working_copies(root):
                     'workspace_kind': 'svn',
                     'file_count': file_count,
                     'source_modified_at': modified_at,
+                    'doc_names': _top_level_doc_names(current),
                 })
             continue
         directories[:] = [name for name in directories if name not in ignored]
@@ -509,6 +523,7 @@ def scan_working_copies(root):
             'workspace_kind': 'folder',
             'file_count': file_count,
             'source_modified_at': modified_at,
+            'doc_names': _top_level_doc_names(candidate_path),
         })
 
     return sorted(
@@ -798,6 +813,8 @@ def workspace_files(root, limit=None):
             path = os.path.join(current, name)
             result.append(_workspace_entry(path, base, True))
         for name in sorted(files):
+            if name.startswith('~$'):
+                continue
             path = os.path.join(current, name)
             result.append(_workspace_entry(path, base, False))
         if limit and len(result) >= limit:

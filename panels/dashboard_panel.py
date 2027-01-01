@@ -1062,7 +1062,8 @@ class DashboardPanel(QWidget):
         zh = self.language == 'zh'
         title = item.get('title') or ('未命名' if zh else 'Untitled')
         title = decorate_title(title or item.get('code') or ('未命名' if zh else 'Untitled'), is_pinned(item))
-        identifier = str(item.get('code') or '').strip() or str(
+        from tools.requirements import requirement_code_badge
+        identifier = requirement_code_badge(item, empty='') or str(
             item.get('record_kind') or ('需求' if zh else 'Requirement')
         )
         display = release_display_state(item)

@@ -28,7 +28,7 @@ from tools.release_prep import (
 from tools.requirements import (
     apply_release_system_writeback, explode_requirement_for_release,
     has_unassigned_sql_when_multi_system, load_requirements,
-    merged_sql_for_system, requirement_identity, save_requirements,
+    merged_sql_for_system, requirement_codes_display, requirement_identity, save_requirements,
 )
 from ui.aurora_progress import AuroraProgress
 from ui.confirm_dialog import confirm_action, offer_next_steps, show_error, show_info, show_success, show_warning
@@ -480,7 +480,7 @@ class SqlToolPanel(QWidget):
             kind_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.release_table.setItem(row, 1, kind_item)
 
-            code_item = QTableWidgetItem(str(requirement.get('code', '') or ''))
+            code_item = QTableWidgetItem(requirement_codes_display(requirement, sep=' / '))
             code_item.setFlags(code_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             code_item.setToolTip(code_item.text())
             self.release_table.setItem(row, 2, code_item)

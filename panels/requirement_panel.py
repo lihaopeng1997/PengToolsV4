@@ -192,11 +192,13 @@ from tools.personal_knowledge import (
 )
 from tools.requirements import (
     CATEGORIES, FLAG_DEFS, FLAG_CHIP_LABELS, PRIORITIES, STATUSES, active_flags, apply_auto_inference,
-    batch_update_release_schedule, binding_for, classify_requirement, clear_workspace_binding, flag_chip_text, flag_is_active, flag_status_text,
-    load_requirements, merge_working_copies, merged_sql, normalize_flag_done,
-    normalize_requirement, normalize_test_points, requirement_from_text, requirement_from_working_copy,
+    batch_update_release_schedule, binding_for, classify_requirement, clear_requirement_search_cache,
+    clear_workspace_binding, extract_folder_doc_codes, extract_requirement_codes, flag_chip_text, flag_is_active, flag_status_text,
+    load_requirements, merge_working_copies, merged_sql, normalize_flag_done, normalize_related_codes,
+    normalize_requirement, normalize_test_points, parse_code_input, requirement_code_badge, requirement_codes,
+    requirement_codes_display, requirement_from_text, requirement_from_working_copy,
     requirement_matches_query, requirement_matches_system, requirement_systems,
-    save_requirements, sync_system_fields, systems_display_text,
+    save_requirements, sync_system_fields, systems_display_text, valid_iso_date, valid_year_month,
 )
 from panels.test_points_editor import TestPointsEditor
 from tools.svn_workspace import (
@@ -388,7 +390,7 @@ class _RequirementTreeDelegate(QStyledItemDelegate):
             tw = fm.horizontalAdvance(text)
             pill_w = min(float(opt.rect.width() - 4), float(tw + 14))
             pill_h = min(float(opt.rect.height() - 8), 20.0)
-            px = opt.rect.left() + 2.0
+            px = opt.rect.left() + max(2.0, (opt.rect.width() - pill_w) / 2.0)
             py = opt.rect.top() + (opt.rect.height() - pill_h) / 2.0
             pill_rect = QRectF(px, py, max(24.0, pill_w), max(16.0, pill_h))
             painter.setPen(QColor(bd_hex))
@@ -397,7 +399,69 @@ class _RequirementTreeDelegate(QStyledItemDelegate):
             painter.setFont(pill_font)
             painter.setPen(QColor(fg_hex))
             painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, text)
+            # 管理平台待推进轻提示：在状态胶囊右上角绘制克制橙色圆点，不占额外列宽
+            req = index.data(Qt.ItemDataRole.UserRole)
+            if isinstance(req, dict) and req.get('platform_pending'):
+                dot_r = 3.2
+                cx = min(float(opt.rect.right()) - dot_r - 1.0, pill_rect.right() - 1.0)
+                cy = max(float(opt.rect.top()) + dot_r + 1.0, pill_rect.top() + 1.0)
+                painter.setPen(QColor('#FFFFFF'))
+                painter.setBrush(QColor('#EA580C'))
+                painter.drawEllipse(QRectF(cx - dot_r, cy - dot_r, dot_r * 2, dot_r * 2))
         elif col == 3 and text:
+            # 升级日期列：带圆角语义标签（按距今天数与完成态轻量着色；待定/仅月份用虚线幽灵标签）
+            from PyQt6.QtGui import QPen
+            req = index.data(Qt.ItemDataRole.UserRole)
+            grp = status_group(req.get('status', '')) if isinstance(req, dict) else ''
+            date_font = QFont(opt.font)
+            base_pt = date_font.pointSizeF() if date_font.pointSizeF() > 0 else 9.0
+            date_font.setPointSizeF(max(7.5, base_pt * 0.86))
+            is_exact_date = bool(re.fullmatch(r'20\d{2}-\d{2}-\d{2}', text))
+            if text == '—':
+                painter.setFont(date_font)
+                painter.setPen(QColor('#B5B0C6'))
+                painter.drawText(opt.rect.adjusted(2, 0, -2, 0), Qt.AlignmentFlag.AlignCenter, text)
+            else:
+                border_style = Qt.PenStyle.SolidLine
+                if is_exact_date:
+                    qdate = QDate.fromString(text, 'yyyy-MM-dd')
+                    days = QDate.currentDate().daysTo(qdate) if qdate.isValid() else None
+                    if grp in ('online', 'paused') or days is None:
+                        bg_hex, fg_hex, bd_hex = '#F8F7FC', '#8B86A0', '#DFDBE9'
+                    elif days == 0:
+                        bg_hex, fg_hex, bd_hex = '#FFF1F2', '#BE123C', '#FDA4AF'
+                        date_font.setBold(True)
+                    elif days < 0:
+                        bg_hex, fg_hex, bd_hex = '#FEF2F2', '#B91C1C', '#FCA5A5'
+                        date_font.setBold(True)
+                    elif days <= 7:
+                        bg_hex, fg_hex, bd_hex = '#FFFBEB', '#B45309', '#FCD34D'
+                        date_font.setBold(True)
+                    elif days <= 30:
+                        bg_hex, fg_hex, bd_hex = '#F5F3FF', '#5B46C8', '#C9BDF5'
+                        date_font.setWeight(QFont.Weight.Medium)
+                    else:
+                        bg_hex, fg_hex, bd_hex = '#F8FAFC', '#475569', '#CBD5E1'
+                        date_font.setWeight(QFont.Weight.Medium)
+                else:
+                    # 仅定了月份（YYYY-MM）或「待定」：虚线浅色标签保持节奏一致
+                    bg_hex, fg_hex, bd_hex = '#FAF9FD', '#8E89A3', '#D6D0E6'
+                    border_style = Qt.PenStyle.DashLine
+                fm = QFontMetrics(date_font)
+                tw = fm.horizontalAdvance(text)
+                tag_w = min(float(opt.rect.width() - 4), float(tw + 14))
+                tag_h = min(float(opt.rect.height() - 9), 19.0)
+                tx = opt.rect.left() + max(2.0, (opt.rect.width() - tag_w) / 2.0)
+                ty = opt.rect.top() + (opt.rect.height() - tag_h) / 2.0
+                tag_rect = QRectF(tx, ty, max(32.0, tag_w), max(15.0, tag_h))
+                pen = QPen(QColor(bd_hex), 1.0, border_style)
+                painter.setPen(pen)
+                painter.setBrush(QColor(bg_hex))
+                painter.drawRoundedRect(tag_rect, 5.5, 5.5)
+                painter.setFont(date_font)
+                painter.setPen(QColor(fg_hex))
+                painter.drawText(tag_rect, Qt.AlignmentFlag.AlignCenter, text)
+        elif col == 4 and text:
             # 测试点进度：全部完成用翠绿，其余柔和灰
             parts = text.split('/')
             all_done = len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit() and int(parts[1]) > 0 and int(parts[0]) == int(parts[1])
@@ -900,8 +964,8 @@ class BatchReleaseDateDialog(_GlassPrismDialog):
 
         # 选中项摘要预览
         names = [
-            (f"{item.get('code')} · {item.get('title')}" if item.get('code') and item.get('title')
-             else (item.get('title') or item.get('code') or '未命名需求'))
+            (f"{requirement_codes_display(item, sep=' / ')} · {item.get('title')}" if requirement_codes(item) and item.get('title')
+             else (item.get('title') or requirement_codes_display(item, sep=' / ') or '未命名需求'))
             for item in self._requirements[:4]
         ]
         if count > 4:
@@ -1116,7 +1180,23 @@ class RequirementDialog(QDialog):
         form = QGridLayout()
         self.code_edit = QLineEdit(base.get('code', ''))
         self.code_edit.setProperty('editableField', True)
+        self.code_edit.setPlaceholderText('主编号；支持直接粘贴 A&B 或含多个编号的文档名自动拆分')
         size_line(self.code_edit, 'std')
+        self._initial_related_codes = list(base.get('related_codes') or [])
+        self._initial_related_manual = bool(base.get('related_codes_manual'))
+        self.related_codes_edit = QLineEdit(' / '.join(self._initial_related_codes))
+        self.related_codes_edit.setProperty('editableField', True)
+        self.related_codes_edit.setPlaceholderText('合单需求的其余编号（支持 & / 、 逗号分隔，搜索与发版自动联动）')
+        size_line(self.related_codes_edit, 'std')
+        detect_codes_btn = QPushButton('自动识别')
+        size_compact_button(detect_codes_btn)
+        detect_codes_btn.setToolTip('从标题、绑定目录名与顶层文档名中自动提取多个需求编号')
+        detect_codes_btn.clicked.connect(self._auto_detect_codes)
+        related_codes_row = QHBoxLayout()
+        related_codes_row.setContentsMargins(0, 0, 0, 0)
+        related_codes_row.setSpacing(6)
+        related_codes_row.addWidget(self.related_codes_edit, 1)
+        related_codes_row.addWidget(detect_codes_btn)
         self.title_edit = QLineEdit(base.get('title', ''))
         self.title_edit.setProperty('editableField', True)
         size_line(self.title_edit, 'std')
@@ -1238,18 +1318,19 @@ class RequirementDialog(QDialog):
             combo.setCurrentIndex(max(0, combo.findText(value)))
         form.addWidget(QLabel('需求编号'), 0, 0); form.addWidget(self.code_edit, 0, 1)
         form.addWidget(QLabel('需求标题'), 0, 2); form.addWidget(self.title_edit, 0, 3)
-        form.addWidget(QLabel('类型'), 1, 0); form.addWidget(self.kind_combo, 1, 1)
-        form.addWidget(QLabel('自动分类'), 1, 2); form.addWidget(self.category_combo, 1, 3)
-        form.addWidget(QLabel('当前状态'), 2, 0); form.addWidget(self.status_combo, 2, 1)
-        form.addWidget(QLabel('优先级'), 2, 2); form.addWidget(self.priority_combo, 2, 3)
-        form.addWidget(QLabel('负责人'), 3, 0); form.addWidget(self.owner_edit, 3, 1, 1, 3)
-        form.addWidget(QLabel('所属系统'), 4, 0); form.addWidget(self.system_pick, 4, 1, 1, 3)
-        form.addWidget(self.system_bindings_host, 5, 0, 1, 4)
-        form.addWidget(QLabel('绑定本地目录'), 6, 0); form.addLayout(local_path_row, 6, 1, 1, 3)
-        form.addWidget(QLabel('实际上线'), 7, 0); form.addWidget(self.actual_date, 7, 1)
+        form.addWidget(QLabel('关联编号'), 1, 0); form.addLayout(related_codes_row, 1, 1, 1, 3)
+        form.addWidget(QLabel('类型'), 2, 0); form.addWidget(self.kind_combo, 2, 1)
+        form.addWidget(QLabel('自动分类'), 2, 2); form.addWidget(self.category_combo, 2, 3)
+        form.addWidget(QLabel('当前状态'), 3, 0); form.addWidget(self.status_combo, 3, 1)
+        form.addWidget(QLabel('优先级'), 3, 2); form.addWidget(self.priority_combo, 3, 3)
+        form.addWidget(QLabel('负责人'), 4, 0); form.addWidget(self.owner_edit, 4, 1, 1, 3)
+        form.addWidget(QLabel('所属系统'), 5, 0); form.addWidget(self.system_pick, 5, 1, 1, 3)
+        form.addWidget(self.system_bindings_host, 6, 0, 1, 4)
+        form.addWidget(QLabel('绑定本地目录'), 7, 0); form.addLayout(local_path_row, 7, 1, 1, 3)
+        form.addWidget(QLabel('实际上线'), 8, 0); form.addWidget(self.actual_date, 8, 1)
         self.actual_date.setMaximumWidth(300)
         self.actual_date.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-        form.addWidget(QLabel('上线月份'), 7, 2); form.addWidget(self.online_month_input, 7, 3)
+        form.addWidget(QLabel('上线月份'), 8, 2); form.addWidget(self.online_month_input, 8, 3)
         self.online_month_input.setMaximumWidth(240)
         self.online_month_input.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self._rebuild_system_bindings()
@@ -1587,6 +1668,7 @@ class RequirementDialog(QDialog):
             return
         remember_dialog_path('requirement_svn_wc', path, is_directory=True)
         self.local_path_edit.setText(path)
+        self._merge_discovered_codes(extract_folder_doc_codes(path))
         if os.path.isdir(os.path.join(path, '.svn')):
             try:
                 info = working_copy_info(path)
@@ -1618,6 +1700,7 @@ class RequirementDialog(QDialog):
                     self.description_edit.setPlainText(content)
             except (OSError, ValueError) as exc:
                 show_warning(self, '需求文档', f'{os.path.basename(path)} 读取失败：{exc}')
+        self._merge_discovered_codes(extract_requirement_codes(*(os.path.basename(p) for p in paths)))
         self._refresh_lists()
         self._classify()
 
@@ -1895,8 +1978,19 @@ class RequirementDialog(QDialog):
         else:
             svn_url = self.svn_url_edit.text().strip()
             dev_local_path = self.dev_local_path_edit.text().strip()
+        primary_code, extra_from_code = parse_code_input(self.code_edit.text())
+        related_codes = normalize_related_codes(
+            primary_code,
+            extra_from_code + normalize_related_codes('', self.related_codes_edit.text()),
+        )
+        related_changed = (
+            [c.casefold() for c in related_codes]
+            != [c.casefold() for c in self._initial_related_codes]
+        )
         payload = {
-            'code': self.code_edit.text().strip(), 'title': self.title_edit.text().strip(),
+            'code': primary_code, 'related_codes': related_codes,
+            'related_codes_manual': bool(self._initial_related_manual or related_changed),
+            'title': self.title_edit.text().strip(),
             'record_kind': self.kind_combo.currentText(),
             'description': self.description_edit.toPlainText().strip(),
             'test_points': self.test_points_editor.points() if hasattr(self, 'test_points_editor') else [],
@@ -1926,6 +2020,42 @@ class RequirementDialog(QDialog):
         if not local_path:
             clear_workspace_binding(payload)
         return sync_system_fields(payload)
+
+    def _merge_discovered_codes(self, discovered: list[str]) -> int:
+        if not discovered:
+            return 0
+        primary, extra = parse_code_input(self.code_edit.text())
+        existing_related = normalize_related_codes(
+            primary,
+            extra + normalize_related_codes('', self.related_codes_edit.text()),
+        )
+        before_all = ([primary] if primary else []) + existing_related
+        if not primary:
+            primary = discovered[0]
+            self.code_edit.setText(primary)
+        merged_related = normalize_related_codes(primary, existing_related + list(discovered))
+        after_all = ([primary] if primary else []) + merged_related
+        if [c.casefold() for c in after_all] != [c.casefold() for c in before_all]:
+            self.related_codes_edit.setText(' / '.join(merged_related))
+            return max(0, len(after_all) - len(before_all))
+        return 0
+
+    def _auto_detect_codes(self):
+        sources = [self.code_edit.text(), self.title_edit.text()]
+        for part in self._source_files:
+            if isinstance(part, dict) and part.get('name'):
+                sources.append(str(part.get('name')))
+        desc_lines = self.description_edit.toPlainText().splitlines()[:5]
+        sources.extend(desc_lines)
+        discovered = extract_folder_doc_codes(
+            self.local_path_edit.text().strip(),
+            extra_texts=sources,
+        )
+        added = self._merge_discovered_codes(discovered)
+        if not discovered:
+            show_info(self, '识别编号', '未从目录名、顶层文档名或标题中识别到 REQ/DEF/BUG 编号。')
+        elif added == 0:
+            show_info(self, '识别编号', f'已包含全部识别到的 {len(discovered)} 个编号：{" / ".join(discovered)}')
 
 
 class RequirementPanel(QWidget):
@@ -2140,6 +2270,12 @@ class RequirementPanel(QWidget):
         self.batch_release_date_btn.setToolTip('批量修改选中需求/BUG 的上线日期或上线月份')
         self.batch_release_date_btn.clicked.connect(lambda: self._batch_edit_release_date())
         selection_layout.addWidget(self.batch_release_date_btn)
+        self.batch_platform_done_btn = QPushButton('平台已推进')
+        apply_button(self.batch_platform_done_btn, 'secondary', compact=True)
+        self.batch_platform_done_btn.setEnabled(False)
+        self.batch_platform_done_btn.setToolTip('批量将选中需求/BUG 标记为「管理平台已推进」')
+        self.batch_platform_done_btn.clicked.connect(lambda: self._set_platform_pending(self._selected_requirements(), False))
+        selection_layout.addWidget(self.batch_platform_done_btn)
         self.batch_delete_btn = QPushButton('删除')
         apply_button(self.batch_delete_btn, 'danger', compact=True)
         self.batch_delete_btn.setEnabled(False)
@@ -2159,7 +2295,7 @@ class RequirementPanel(QWidget):
         self.requirement_list.setHeaderHidden(True)
         self._tree_expand_state = {}
         self._search_expand_snapshot = None
-        self.requirement_list.setColumnCount(4)
+        self.requirement_list.setColumnCount(5)
         self.requirement_list.setRootIsDecorated(True)
         self.requirement_list.setItemsExpandable(True)
         self.requirement_list.setExpandsOnDoubleClick(True)
@@ -2171,11 +2307,15 @@ class RequirementPanel(QWidget):
         self.requirement_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         tree_header = self.requirement_list.header()
         tree_header.setStretchLastSection(False)
-        tree_header.setMinimumSectionSize(24)
+        tree_header.setMinimumSectionSize(12)
         tree_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
         tree_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        tree_header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        tree_header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        tree_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        tree_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        tree_header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.requirement_list.setColumnWidth(2, 70)
+        self.requirement_list.setColumnWidth(3, 92)
+        self.requirement_list.setColumnWidth(4, 34)
         self.requirement_list.setDragEnabled(True); self.requirement_list.setAcceptDrops(True)
         self.requirement_list.setDropIndicatorShown(True); self.requirement_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.requirement_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -2348,6 +2488,41 @@ class RequirementPanel(QWidget):
         flag_section_layout.addWidget(self.flag_chips, 1)
         self.flag_section.hide()
         card.addWidget(self.flag_section, 0)
+
+        # 管理平台任务推进提醒条：独立于本地状态，支持随时记一句平台卡点、一键复制编号与一键销项
+        self.platform_bar = QFrame()
+        self.platform_bar.setObjectName('req-platform-bar')
+        self.platform_bar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        platform_layout = QHBoxLayout(self.platform_bar)
+        platform_layout.setContentsMargins(10, 5, 8, 5)
+        platform_layout.setSpacing(8)
+        self.platform_status_label = QLabel('✓ 平台已跟进')
+        self.platform_status_label.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        platform_layout.addWidget(self.platform_status_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.platform_note_edit = QLineEdit()
+        self.platform_note_edit.setPlaceholderText('记录管理平台当前进度/待推进事项（回车保存，如：待点提测 / 待走评审）')
+        self.platform_note_edit.setMinimumHeight(24)
+        self.platform_note_edit.setMaximumHeight(26)
+        self.platform_note_edit.setStyleSheet(
+            'QLineEdit { background: rgba(255,255,255,0.85); border: 1px solid #E3DEF2;'
+            ' border-radius: 6px; padding: 1px 8px; color: #3D3952; }'
+            'QLineEdit:focus { border-color: #6C58D9; background: #FFFFFF; }'
+        )
+        self.platform_note_edit.editingFinished.connect(self._save_inline_platform_note)
+        platform_layout.addWidget(self.platform_note_edit, 1, Qt.AlignmentFlag.AlignVCenter)
+        self.platform_copy_code_btn = QPushButton('复制编号')
+        self.platform_copy_code_btn.setToolTip('复制当前需求/BUG 全部编号，方便登录管理平台后粘贴搜索')
+        self.platform_copy_code_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        size_compact_button(self.platform_copy_code_btn)
+        self.platform_copy_code_btn.clicked.connect(self._copy_current_codes_for_platform)
+        platform_layout.addWidget(self.platform_copy_code_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.platform_toggle_btn = QPushButton('✓ 已在平台推进')
+        self.platform_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        size_compact_button(self.platform_toggle_btn)
+        self.platform_toggle_btn.clicked.connect(self._toggle_current_platform_pending)
+        platform_layout.addWidget(self.platform_toggle_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.platform_bar.hide()
+        card.addWidget(self.platform_bar, 0)
 
         # 需求说明速览条：有说明时在顶部摘要卡片显示 1~2 行预览 + 一键查看全文，无说明时自动隐藏不占高
         self.desc_summary_bar = QFrame()
@@ -2656,27 +2831,23 @@ class RequirementPanel(QWidget):
         self._arrange_detail_tabs()
 
         from ui.layout_metrics import REQ_LEFT_DEFAULT, REQ_LEFT_MIN, REQ_RIGHT_MIN
-        wide_left_default = max(520, REQ_LEFT_DEFAULT)
-        requirement_ui = load_requirement_ui()
-        sizes = requirement_ui.get('splitter_sizes') or [wide_left_default, 760]
-        if len(sizes) >= 2 and sizes[0] < 420:
-            sizes = [wide_left_default, max(REQ_RIGHT_MIN, sizes[1])]
+        wide_left_default = max(620, REQ_LEFT_DEFAULT)
+        left_min_init = max(420, REQ_LEFT_MIN)
         try:
             from ui.splitter_prefs import install_splitter_prefs, layout_bucket
             install_splitter_prefs(
                 self.detail_splitter,
-                defaults=[wide_left_default, 760],
-                saved=sizes,
+                defaults=[wide_left_default, 740],
                 page_id='requirement',
-                tab_id='tree-detail-v2',
+                tab_id='tree-detail-v3',
                 bucket=layout_bucket('standard'),
-                min_sizes=[REQ_LEFT_MIN, REQ_RIGHT_MIN],
+                min_sizes=[left_min_init, REQ_RIGHT_MIN],
                 accessible_name='需求管理列表/详情分隔',
                 on_changed=lambda _sizes: self._save_splitter_sizes(),
                 double_click_reset=False,
             )
         except Exception:
-            self.detail_splitter.setSizes(sizes)
+            self.detail_splitter.setSizes([wide_left_default, 740])
             self._splitter_save_timer = QTimer(self)
             self._splitter_save_timer.setSingleShot(True)
             self._splitter_save_timer.setInterval(250)
@@ -2819,14 +2990,19 @@ class RequirementPanel(QWidget):
         """rows: 已按月份/系统/类型/搜索过滤、未按状态过滤的需求。"""
         from panels.requirement_views import STATUS_GROUP_LABELS, STATUS_GROUP_ORDER, status_group
         counts = {key: 0 for key in STATUS_GROUP_ORDER}
+        platform_pending_count = 0
         for item in rows:
             counts[status_group(item.get('status'))] += 1
+            if item.get('platform_pending'):
+                platform_pending_count += 1
         entries = [('', f'全部 {len(rows)}')]
         entries.extend(
             (key, f'{STATUS_GROUP_LABELS[key]} {counts[key]}')
             for key in STATUS_GROUP_ORDER
             if counts[key] or key == self._status_group_filter
         )
+        if platform_pending_count or self._status_group_filter == '__platform_pending__':
+            entries.append(('__platform_pending__', f'平台待推进 {platform_pending_count}'))
         new_keys = [key for key, _text in entries]
         if list(self._status_chips.keys()) == new_keys:
             for key, text in entries:
@@ -2864,8 +3040,17 @@ class RequirementPanel(QWidget):
             chip.setCheckable(True)
             chip.setChecked(key == self._status_group_filter)
             chip.setCursor(Qt.CursorShape.PointingHandCursor)
-            chip.setProperty('tone', key or 'all')
-            chip.setToolTip('点击只看该状态，再点一次取消' if key else '显示全部状态')
+            chip.setProperty('tone', 'testing' if key == '__platform_pending__' else (key or 'all'))
+            if key == '__platform_pending__':
+                chip.setStyleSheet(
+                    'QPushButton { background: #FFF7ED; color: #C2410C; border: 1px solid #FDBA74;'
+                    ' border-radius: 11px; padding: 2px 10px; font-weight: 600; }'
+                    'QPushButton:hover { background: #FFEDD5; border-color: #FB923C; }'
+                    'QPushButton:checked { background: #EA580C; color: #FFFFFF; border-color: #EA580C; }'
+                )
+                chip.setToolTip('点击只看需要在管理平台推进状态的需求/BUG，再点一次取消')
+            else:
+                chip.setToolTip('点击只看该状态，再点一次取消' if key else '显示全部状态')
             chip.clicked.connect(lambda _checked=False, value=key: self._on_status_chip_clicked(value))
             layout.addWidget(chip)
             self._status_chips[key] = chip
@@ -2910,6 +3095,7 @@ class RequirementPanel(QWidget):
         for item in candidate:
             if isinstance(item, dict) and item.get('id') in ids and item.get('status') != status:
                 item['status'] = status
+                item['platform_pending'] = True
                 item['updated_at'] = now
                 changed = True
         if not changed:
@@ -2964,10 +3150,12 @@ class RequirementPanel(QWidget):
         if not hasattr(self, 'detail_splitter') or self.detail_splitter is None:
             return
         from ui.layout_metrics import REQ_LEFT_DEFAULT, REQ_LEFT_MIN, REQ_RIGHT_MIN
+        default_left = max(600, REQ_LEFT_DEFAULT)
+        min_left = max(420, REQ_LEFT_MIN)
         requirement_ui = load_requirement_ui()
-        sizes = requirement_ui.get('splitter_sizes') or [REQ_LEFT_DEFAULT, 780]
-        if len(sizes) >= 2 and sizes[0] < REQ_LEFT_MIN:
-            sizes = [REQ_LEFT_DEFAULT, max(REQ_RIGHT_MIN, sizes[1])]
+        sizes = requirement_ui.get('splitter_sizes') or [default_left, 740]
+        if len(sizes) >= 2 and sizes[0] < min_left:
+            sizes = [default_left, max(REQ_RIGHT_MIN, sizes[1])]
         self.detail_splitter.setSizes(sizes)
 
     def apply_layout_mode(self, mode, low_height=False):
@@ -2985,16 +3173,16 @@ class RequirementPanel(QWidget):
         left_pane = self.detail_splitter.widget(0)
         right_pane = self.detail_splitter.widget(1)
         if mode == 'wide':
-            left_min, right_min, left_def = REQ_LEFT_MIN, REQ_RIGHT_MIN, 540
+            left_min, right_min, left_def = max(440, REQ_LEFT_MIN), REQ_RIGHT_MIN, 640
         elif mode == 'compact':
-            left_min, right_min, left_def = 300, 440, 400
+            left_min, right_min, left_def = 360, 440, 480
         elif mode == 'narrow':
-            left_min, right_min, left_def = 260, 360, 340
+            left_min, right_min, left_def = 300, 360, 380
         else:  # standard
-            left_min, right_min, left_def = 340, REQ_RIGHT_MIN, 480
+            left_min, right_min, left_def = 420, REQ_RIGHT_MIN, 580
         if left_pane is not None:
             left_pane.setMinimumWidth(left_min)
-            left_pane.setMaximumWidth(max(720, REQ_LEFT_MAX) if mode in ('wide', 'standard') else 16777215)
+            left_pane.setMaximumWidth(max(860, REQ_LEFT_MAX) if mode in ('wide', 'standard') else 16777215)
         if right_pane is not None:
             right_pane.setMinimumWidth(right_min)
         from ui.splitter_prefs import install_splitter_prefs, layout_bucket
@@ -3002,7 +3190,7 @@ class RequirementPanel(QWidget):
             self.detail_splitter,
             defaults=[left_def, 740],
             page_id='requirement',
-            tab_id='tree-detail-v2',
+            tab_id='tree-detail-v3',
             bucket=layout_bucket(mode),
             min_sizes=[left_min, right_min],
             accessible_name='需求管理列表/详情分隔',
@@ -3376,15 +3564,20 @@ class RequirementPanel(QWidget):
             scoped.append(requirement)
         self._rebuild_status_strip(scoped)
         group_filter = getattr(self, '_status_group_filter', '')
-        visible = [item for item in scoped if not group_filter or status_group(item.get('status')) == group_filter]
+        if group_filter == '__platform_pending__':
+            visible = [item for item in scoped if item.get('platform_pending')]
+        else:
+            visible = [item for item in scoped if not group_filter or status_group(item.get('status')) == group_filter]
         total_all = len(self._requirements)
         self.tree_count_label.setText(f'{len(visible)}/{total_all}' if len(visible) != total_all else f'{total_all} 条')
 
         def _recent_key(item):
             if self._preserve_tree_order:
-                return (item.get('online_month', ''), -self._preserve_tree_order.get(item.get('id'), -1), '')
+                return (item.get('online_month', ''), '', -self._preserve_tree_order.get(item.get('id'), -1), '')
+            actual = valid_iso_date(item.get('actual_release_date')) or valid_iso_date(item.get('actual_online_date'))
             return (
                 item.get('online_month', ''),
+                actual,
                 item.get('source_modified_at') or item.get('updated_at', ''),
                 item.get('title', ''),
             )
@@ -3500,7 +3693,7 @@ class RequirementPanel(QWidget):
         self._on_requirement_selection_changed()
 
     def _fill_requirement_row(self, item, requirement):
-        """单行：编号 | 标题 | 状态 | 测试点；细节放 tooltip。"""
+        """单行：编号 | 标题 | 任务状态 | 升级日期 | 测试点；细节放 tooltip。"""
         from tools.list_pin import is_pinned
         from tools.requirements import test_points_progress
         from panels.requirement_views import status_vivid_color
@@ -3512,14 +3705,27 @@ class RequirementPanel(QWidget):
             or requirement.get('svn_url', '').rstrip('/').rsplit('/', 1)[-1]
             or '未命名'
         )
-        code = str(requirement.get('code') or '').strip() or '未编号'
+        code_badge = requirement_code_badge(requirement, empty='未编号')
+        code_full = requirement_codes_display(requirement, sep=' / ', empty='未编号')
         status_text = requirement.get('status') or '待分析'
+        actual_date = valid_iso_date(requirement.get('actual_release_date')) or valid_iso_date(requirement.get('actual_online_date'))
+        online_month = valid_year_month(requirement.get('online_month'))
+        if actual_date:
+            date_text = actual_date
+        elif online_month:
+            # 在「按月」分组且非置顶行里月份已在分组头展示，显示“待定”更直观；置顶/按状态则保留 YYYY-MM
+            parent_item = item.parent()
+            parent_role = str(parent_item.data(0, GROUP_MONTH_ROLE) or '') if parent_item is not None else ''
+            date_text = '待定' if (self._group_mode == 'month' and parent_role == online_month) else online_month
+        else:
+            date_text = '—'
         done, total = test_points_progress(requirement.get('test_points'))
         is_bug = requirement.get('record_kind') == 'BUG'
-        item.setText(0, code)
+        item.setText(0, code_badge)
         item.setText(1, title)
         item.setText(2, status_text)
-        item.setText(3, f'{done}/{total}' if total else '')
+        item.setText(3, date_text)
+        item.setText(4, f'{done}/{total}' if total else '')
         try:
             from ui.theme_manager import ThemeManager
             manager = ThemeManager.instance()
@@ -3531,6 +3737,7 @@ class RequirementPanel(QWidget):
         item.setForeground(0, code_c)
         item.setForeground(2, tone_c)
         item.setForeground(3, mute_c)
+        item.setForeground(4, mute_c)
         code_font = item.font(0); code_font.setBold(True); item.setFont(0, code_font)
         status_font = item.font(2); status_font.setBold(True); item.setFont(2, status_font)
         if is_pinned(requirement):
@@ -3542,20 +3749,42 @@ class RequirementPanel(QWidget):
         raw_desc = str(requirement.get('description') or '').strip()
         desc_first = next((ln.strip() for ln in raw_desc.splitlines() if ln.strip()), '') if raw_desc else ''
         desc_line = f"说明：{desc_first[:72]}{'…' if len(desc_first) > 72 or raw_desc.count(chr(10)) > 0 else ''}\n" if desc_first else ''
+        platform_note = str(requirement.get('platform_note') or '').strip()
+        if requirement.get('platform_pending'):
+            platform_line = f"管理平台：待推进（{platform_note or '本地状态已变，请登录管理平台推进'}）\n"
+        elif platform_note:
+            platform_line = f"管理平台：已跟进（{platform_note}）\n"
+        else:
+            platform_line = ''
+        online_tip = actual_date or format_online_month_label(online_month) or '未安排'
+        if actual_date:
+            from panels.requirement_views import status_group as _status_group
+            _grp = _status_group(status_text)
+            if _grp not in ('online', 'paused'):
+                _qd = QDate.fromString(actual_date, 'yyyy-MM-dd')
+                if _qd.isValid():
+                    _days = QDate.currentDate().daysTo(_qd)
+                    if _days == 0:
+                        online_tip += '（今天升级）'
+                    elif _days < 0:
+                        online_tip += f'（已过 {abs(_days)} 天）'
+                    else:
+                        online_tip += f'（还有 {_days} 天）'
         full_tip = (
-            f"{requirement.get('record_kind', '需求')}：{code}\n"
+            f"{requirement.get('record_kind', '需求')}：{code_full}\n"
             f"{title}\n"
             f"{'置顶：是' + chr(10) if is_pinned(requirement) else ''}"
+            f"{platform_line}"
             f"{desc_line}"
             f"进度：{status_text} · 测试点：{done}/{total} · SQL：{count} 个 · 文件：{file_count} 个\n"
             f"{chr(10).join(flag_lines) if flag_lines else '无上线事项'}\n"
             f"系统：{systems_display_text(requirement, empty='—')}\n"
-            f"上线：{requirement.get('actual_release_date') or format_online_month_label(requirement.get('online_month') or '') or '未安排'}\n"
+            f"上线：{online_tip}\n"
             f"更新：{modified_text}\n"
             f"路径：{requirement.get('local_path') or requirement.get('svn_url') or '—'}\n"
             f"开发目录：{requirement.get('dev_local_path') or '—'}"
         )
-        for column in range(4):
+        for column in range(5):
             item.setToolTip(column, full_tip)
         item.setSizeHint(0, QSize(0, 32))
 
@@ -3579,17 +3808,60 @@ class RequirementPanel(QWidget):
                 group.setExpanded(bool(state[key]))
 
     def _fit_requirement_code_column(self):
-        """按当前需求号内容自适应第 0 列，避免编号被裁切。"""
+        """自适应需求列表列宽：确保任务状态与升级日期固定完整展示，标题列弹性伸缩。"""
         if not hasattr(self, 'requirement_list'):
             return
-        metrics = QFontMetrics(self.requirement_list.font())
-        widest = 0
+        base_font = self.requirement_list.font()
+        code_font = QFont(base_font)
+        code_font.setBold(True)
+        code_metrics = QFontMetrics(code_font)
+
+        pill_font = QFont(base_font)
+        pill_font.setBold(True)
+        base_pt = pill_font.pointSizeF() if pill_font.pointSizeF() > 0 else 9.0
+        pill_font.setPointSizeF(max(7.5, base_pt * 0.88))
+        pill_metrics = QFontMetrics(pill_font)
+
+        date_font = QFont(base_font)
+        date_font.setBold(True)
+        date_font.setPointSizeF(max(7.5, base_pt * 0.86))
+        date_metrics = QFontMetrics(date_font)
+
+        tp_metrics = QFontMetrics(base_font)
+
+        widest_code = 0
+        widest_status = pill_metrics.horizontalAdvance('集成测试')
+        widest_date = date_metrics.horizontalAdvance('2027-01-21')
+        widest_tp = 0
         for group_index in range(self.requirement_list.topLevelItemCount()):
             group = self.requirement_list.topLevelItem(group_index)
             for child_index in range(group.childCount()):
-                widest = max(widest, metrics.horizontalAdvance(group.child(child_index).text(0)))
-        width = widest + self.requirement_list.indentation() * 2 + 28
-        self.requirement_list.setColumnWidth(0, max(96, min(width, 200)))
+                child = group.child(child_index)
+                widest_code = max(widest_code, code_metrics.horizontalAdvance(child.text(0)))
+                status_t = child.text(2)
+                if status_t:
+                    widest_status = max(widest_status, pill_metrics.horizontalAdvance(status_t))
+                date_t = child.text(3)
+                if date_t:
+                    widest_date = max(widest_date, date_metrics.horizontalAdvance(date_t))
+                tp_t = child.text(4)
+                if tp_t:
+                    widest_tp = max(widest_tp, tp_metrics.horizontalAdvance(tp_t))
+
+        status_w = max(62, min(widest_status + 20, 108))
+        date_w = max(84, min(widest_date + 22, 108))
+        tp_w = max(32, min(widest_tp + 12, 54)) if widest_tp > 0 else 12
+        self.requirement_list.setColumnWidth(2, status_w)
+        self.requirement_list.setColumnWidth(3, date_w)
+        self.requirement_list.setColumnWidth(4, tp_w)
+
+        code_w = widest_code + self.requirement_list.indentation() * 2 + 24
+        max_code_w = 212
+        viewport_w = self.requirement_list.viewport().width()
+        if viewport_w > 320:
+            available_for_code = viewport_w - status_w - date_w - tp_w - 96
+            max_code_w = min(212, max(120, available_for_code))
+        self.requirement_list.setColumnWidth(0, max(96, min(code_w, max_code_w)))
 
     def _open_ticket_submit(self, _checked=False, *, target_requirements=None):
         from tools.requirements import requirement_identity
@@ -3635,6 +3907,9 @@ class RequirementPanel(QWidget):
         if hasattr(self, 'batch_release_date_btn'):
             self.batch_release_date_btn.setEnabled(count > 0)
             self.batch_release_date_btn.setText('改上线日期' if count <= 1 else f'改上线日期({count})')
+        if hasattr(self, 'batch_platform_done_btn'):
+            self.batch_platform_done_btn.setEnabled(count > 0)
+            self.batch_platform_done_btn.setText('平台已推进' if count <= 1 else f'平台已推进({count})')
         if hasattr(self, 'selection_bar'):
             self.selection_label.setText(f'已选 {count} 项')
             self.selection_bar.setVisible(count > 1)
@@ -3756,6 +4031,22 @@ class RequirementPanel(QWidget):
         ticket_action.triggered.connect(
             lambda _=False, reqs=ticket_targets: self._open_ticket_submit(target_requirements=reqs)
         )
+        if len(ticket_targets) > 1:
+            platform_menu = menu.addMenu(f'管理平台状态（选中 {len(ticket_targets)} 项）')
+            platform_menu.addAction(
+                '全部标为平台已推进',
+                lambda _=False, reqs=ticket_targets: self._set_platform_pending(reqs, False),
+            )
+            platform_menu.addAction(
+                '全部标为平台待推进',
+                lambda _=False, reqs=ticket_targets: self._set_platform_pending(reqs, True),
+            )
+        else:
+            is_pending = bool(requirement.get('platform_pending'))
+            plat_action = menu.addAction('标记平台已推进' if is_pending else '标记平台待推进')
+            plat_action.triggered.connect(
+                lambda _=False, req=requirement, pending=(not is_pending): self._set_platform_pending([req], pending)
+            )
         flags = active_flags(requirement)
         if flags:
             status_menu = menu.addMenu('完成标记')
@@ -4159,6 +4450,8 @@ class RequirementPanel(QWidget):
             incoming = None
         next_req_id = str(incoming.get('id') or '') if isinstance(incoming, dict) else ''
         self._flush_dirty_inline_description(next_req_id=next_req_id)
+        if isinstance(self._current, dict) and str(self._current.get('id') or '') != next_req_id:
+            self._save_inline_platform_note()
         if next_req_id:
             incoming = next(
                 (item for item in self._requirements if isinstance(item, dict) and str(item.get('id') or '') == next_req_id),
@@ -4188,6 +4481,8 @@ class RequirementPanel(QWidget):
             for btn in self._flag_buttons.values():
                 btn.hide()
             self.flag_section.hide()
+            if hasattr(self, 'platform_bar'):
+                self.platform_bar.hide()
             self.desc_summary_bar.hide()
             self._set_desc_edit_mode(False)
             self._refresh_desc_tab_badge('')
@@ -4219,7 +4514,7 @@ class RequirementPanel(QWidget):
         requirement = normalize_requirement(self._current)
         self._current = next((item for item in self._requirements if item.get('id') == requirement.get('id')), requirement)
         title = requirement.get('title') or '未命名需求'
-        code = requirement.get('code') or '无编号'
+        code = requirement_codes_display(requirement, sep=' / ', empty='无编号')
         kind = requirement.get('record_kind', '需求')
         system = systems_display_text(requirement, empty='未选系统')
         status = requirement.get('status') or '待分析'
@@ -4253,6 +4548,7 @@ class RequirementPanel(QWidget):
         self.open_dev_btn.setToolTip('打开本地开发工程目录' if dev_path else '还没有配置本地开发目录，可在「编辑」里设置')
 
         self._apply_flag_ui(requirement)
+        self._apply_platform_ui(requirement)
         self._apply_description_ui(requirement)
 
         local_path = requirement.get('local_path') or ''
@@ -5040,6 +5336,7 @@ class RequirementPanel(QWidget):
         else:
             entries = list(payload or [])
         self._file_entries_cache = entries
+        self._sync_related_codes_from_entries(entries)
         self._populate_file_tree_from_cache()
 
     def _apply_synced_svn_locks(self, locks: dict):
@@ -5751,8 +6048,11 @@ class RequirementPanel(QWidget):
             target = candidate[index]
 
         old_done = dict(target.get('flag_done') or {})
+        old_status = str(target.get('status') or '')
         # 原地更新，保持列表引用稳定
         target.update(values)
+        if not is_new and old_status and str(values.get('status') or '') != old_status:
+            target['platform_pending'] = True
         if not str(values.get('local_path') or '').strip():
             clear_workspace_binding(target)
         target['id'] = req_id
@@ -5791,7 +6091,7 @@ class RequirementPanel(QWidget):
         self._refresh(preserve_view=not is_new)
         self.requirement_saved.emit(target)
         self.svn_activity.setText(
-            f'已保存：{target.get("code") or "无编号"} · {target.get("title") or "未命名"}'
+            f'已保存：{requirement_codes_display(target, sep=" / ", empty="无编号")} · {target.get("title") or "未命名"}'
             f' · 标记 {flag_status_text(target)}'
         )
         self.svn_activity.show()
@@ -5882,7 +6182,10 @@ class RequirementPanel(QWidget):
         if not selected:
             show_info(self, '删除需求', '请先在左侧树勾选或选中要删除的需求/BUG。')
             return
-        names = '\n'.join(f"• {item.get('code') or '无编号'}  {item.get('title') or '未命名'}" for item in selected[:8])
+        names = '\n'.join(
+            f"• {requirement_codes_display(item, sep=' / ', empty='无编号')}  {item.get('title') or '未命名'}"
+            for item in selected[:8]
+        )
         if len(selected) > 8:
             names += f"\n• 另外 {len(selected) - 8} 项……"
         if not confirm_action(
@@ -5917,3 +6220,178 @@ class RequirementPanel(QWidget):
         if self._current: self.send_to_docx.emit(self._current.get('title', '需求 SQL'), merged_sql(self._current))
     def _send_daily(self):
         if self._current: self.add_to_daily.emit(self._current)
+
+    def _sync_related_codes_from_entries(self, entries):
+        """从需求目录顶层文档名自动补充关联需求编号（尊重用户手动编辑后的结果）。"""
+        current = self._current
+        if not isinstance(current, dict) or current.get('related_codes_manual'):
+            return
+        top_docs = []
+        for entry in entries or []:
+            if not isinstance(entry, dict) or entry.get('is_dir'):
+                continue
+            rel = str(entry.get('relative_path') or '').replace('\\', '/').strip('/')
+            if not rel or '/' in rel or rel.startswith('~$'):
+                continue
+            top_docs.append(rel)
+        if not top_docs:
+            return
+        discovered = extract_folder_doc_codes(
+            current.get('local_path') or '',
+            doc_names=top_docs,
+        )
+        if not discovered:
+            return
+        old_code = str(current.get('code') or '').strip()
+        old_related = list(current.get('related_codes') or [])
+        new_code = old_code or discovered[0]
+        new_related = normalize_related_codes(new_code, old_related + discovered)
+        if new_code == old_code and [c.casefold() for c in new_related] == [c.casefold() for c in old_related]:
+            return
+        rid = current.get('id')
+        candidate = copy.deepcopy(list(self._requirements))
+        target = next((item for item in candidate if item.get('id') == rid), None)
+        if target is None:
+            return
+        target['code'] = new_code
+        target['related_codes'] = new_related
+        try:
+            saved = save_requirements(candidate, baseline=self._requirements)
+        except Exception:
+            return
+        self._requirements = saved
+        current = next((item for item in saved if item.get('id') == rid), target)
+        if isinstance(self._current, dict) and self._current.get('id') == rid:
+            self._current = current
+        # 刷新当前详情头部和左侧树对应条目（不重拉文件树）
+        title = current.get('title') or '未命名需求'
+        code_text = requirement_codes_display(current, sep=' / ', empty='无编号')
+        kind = current.get('record_kind', '需求')
+        system = systems_display_text(current, empty='未选系统')
+        month = current.get('online_month') or ''
+        actual = current.get('actual_release_date') or current.get('actual_online_date') or ''
+        online_text = f'上线 {actual}' if actual else (f'{format_online_month_label(month)}上线' if month else '未安排上线')
+        self.detail_eyebrow.setText(f'{code_text}  ·  {kind}  ·  {system}  ·  {online_text}')
+        self._set_detail_title_text(title, code_text)
+        for i in range(self.requirement_list.topLevelItemCount()):
+            group = self.requirement_list.topLevelItem(i)
+            for j in range(group.childCount()):
+                child = group.child(j)
+                data = child.data(0, Qt.ItemDataRole.UserRole)
+                if isinstance(data, dict) and data.get('id') == rid:
+                    child.setData(0, Qt.ItemDataRole.UserRole, current)
+                    self._fill_requirement_row(child, current)
+                    self._fit_requirement_code_column()
+                    return
+
+    def _apply_platform_ui(self, requirement):
+        """同步右侧管理平台任务推进提示条（独立于本地状态）。"""
+        if not hasattr(self, 'platform_bar'):
+            return
+        if not isinstance(requirement, dict):
+            self.platform_bar.hide()
+            return
+        pending = bool(requirement.get('platform_pending'))
+        note = str(requirement.get('platform_note') or '').strip()
+        updated_at = str(requirement.get('platform_updated_at') or '').strip()
+        short_time = updated_at[5:16].replace('T', ' ') if len(updated_at) >= 16 else ''
+        if pending:
+            self.platform_bar.setStyleSheet(
+                'QFrame#req-platform-bar { background: #FFF7ED; border: 1px solid #FDBA74; border-radius: 8px; }'
+            )
+            self.platform_status_label.setText('● 平台待推进')
+            self.platform_status_label.setStyleSheet('color: #C2410C; font-weight: 700; background: transparent;')
+            self.platform_toggle_btn.setText('✓ 已在平台推进')
+            self.platform_toggle_btn.setToolTip('在管理平台推进完成后点此销项')
+            self.platform_toggle_btn.setStyleSheet(
+                'QPushButton { background: #EA580C; color: #FFFFFF; border: 1px solid #EA580C;'
+                ' border-radius: 6px; padding: 2px 10px; font-weight: 600; }'
+                'QPushButton:hover { background: #C2410C; border-color: #C2410C; }'
+            )
+        else:
+            self.platform_bar.setStyleSheet(
+                'QFrame#req-platform-bar { background: #F8F7FC; border: 1px solid #E6E1F4; border-radius: 8px; }'
+            )
+            label_text = f'✓ 平台已跟进（{short_time}）' if short_time else '✓ 平台已跟进'
+            self.platform_status_label.setText(label_text)
+            self.platform_status_label.setStyleSheet('color: #5E5974; font-weight: 600; background: transparent;')
+            self.platform_toggle_btn.setText('标为待推进')
+            self.platform_toggle_btn.setToolTip('手动标为待推进，提醒自己下次登录管理平台处理')
+            self.platform_toggle_btn.setStyleSheet('')
+        self.platform_note_edit.blockSignals(True)
+        try:
+            if self.platform_note_edit.text() != note:
+                self.platform_note_edit.setText(note)
+        finally:
+            self.platform_note_edit.blockSignals(False)
+        self.platform_copy_code_btn.setEnabled(bool(requirement_codes(requirement)))
+        self.platform_bar.show()
+
+    def _set_platform_pending(self, requirements, pending: bool):
+        targets = [r for r in (requirements or []) if isinstance(r, dict) and r.get('id')]
+        ids = {str(r.get('id')) for r in targets}
+        if not ids:
+            return False
+        now = datetime.datetime.now().isoformat(timespec='seconds')
+        candidate = copy.deepcopy(self._requirements)
+        changed = False
+        for item in candidate:
+            if isinstance(item, dict) and str(item.get('id') or '') in ids:
+                if bool(item.get('platform_pending')) != bool(pending):
+                    item['platform_pending'] = bool(pending)
+                    item['platform_updated_at'] = now
+                    item['updated_at'] = now
+                    changed = True
+                elif not pending and not item.get('platform_updated_at'):
+                    item['platform_updated_at'] = now
+                    changed = True
+        if not changed:
+            return False
+        if not self._save_requirements_candidate(candidate, error_message='无法保存管理平台状态'):
+            return False
+        if isinstance(self._current, dict):
+            self._current = next(
+                (item for item in self._requirements if item.get('id') == self._current.get('id')),
+                self._current,
+            )
+        self._refresh(preserve_view=True)
+        self.requirements_changed.emit()
+        return True
+
+    def _toggle_current_platform_pending(self):
+        if not isinstance(self._current, dict):
+            return
+        self._save_inline_platform_note()
+        self._set_platform_pending([self._current], not bool(self._current.get('platform_pending')))
+
+    def _save_inline_platform_note(self):
+        if not isinstance(self._current, dict) or not hasattr(self, 'platform_note_edit'):
+            return
+        new_note = self.platform_note_edit.text().strip()[:120]
+        old_note = str(self._current.get('platform_note') or '').strip()
+        if new_note == old_note:
+            return
+        rid = self._current.get('id')
+        now = datetime.datetime.now().isoformat(timespec='seconds')
+        candidate = copy.deepcopy(self._requirements)
+        target = next((item for item in candidate if isinstance(item, dict) and item.get('id') == rid), None)
+        if target is None:
+            return
+        target['platform_note'] = new_note
+        target['updated_at'] = now
+        if not self._save_requirements_candidate(candidate, error_message='无法保存平台备注'):
+            return
+        self._current = next((item for item in self._requirements if item.get('id') == rid), self._current)
+        clear_requirement_search_cache()
+        self._patch_requirement_tree_item(self._current)
+
+    def _copy_current_codes_for_platform(self):
+        if not isinstance(self._current, dict):
+            return
+        code_text = requirement_codes_display(self._current, sep=' ')
+        if not code_text:
+            return
+        QApplication.clipboard().setText(code_text)
+        parent = self.window()
+        if parent and hasattr(parent, 'status_bar'):
+            parent.status_bar.showMessage(f'已复制编号：{code_text}（可切到管理平台直接粘贴搜索）', 3500)

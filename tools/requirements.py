@@ -479,7 +479,8 @@ def clear_workspace_binding(item):
 
 
 def normalize_requirement(requirement):
-    item = dict(requirement or {})
+    raw = requirement if isinstance(requirement, dict) else {}
+    item = dict(raw)
     # 保留 id，避免保存后无法回写同一条
     if not item.get('id'):
         item['id'] = uuid.uuid4().hex
@@ -502,8 +503,33 @@ def normalize_requirement(requirement):
         item['source_files'] = []
     if item.get('title') is None:
         item['title'] = ''
-    if item.get('code') is None:
-        item['code'] = ''
+    primary_code, extra_from_code = parse_code_input(item.get('code', ''))
+    item['code'] = primary_code
+    has_related_key = 'related_codes' in raw
+    seed_related = list(extra_from_code)
+    if has_related_key:
+        seed_related.extend(normalize_related_codes('', raw.get('related_codes')))
+    elif not raw.get('related_codes_manual'):
+        # 兼容历史台账：未保存过 related_codes 时，从目录名/文档名/导入说明首行自动补全关联编号（不触发磁盘扫描）
+        auto_sources = [item.get('title', '')]
+        local_path = str(item.get('local_path') or '').strip()
+        if local_path:
+            auto_sources.append(os.path.basename(local_path.rstrip('/\\')))
+        for part in item['source_files']:
+            if isinstance(part, dict) and part.get('name'):
+                auto_sources.append(str(part.get('name')))
+        desc_first = str(item.get('description') or '').lstrip().splitlines()[:1]
+        if desc_first and desc_first[0].startswith('从本地需求目录扫描导入：'):
+            auto_sources.append(desc_first[0])
+        seed_related.extend(extract_requirement_codes(*auto_sources))
+    item['related_codes'] = normalize_related_codes(item['code'], seed_related)
+    if item.get('related_codes_manual'):
+        item['related_codes_manual'] = True
+    else:
+        item.pop('related_codes_manual', None)
+    item['platform_pending'] = bool(item.get('platform_pending', False))
+    item['platform_note'] = str(item.get('platform_note') or '').strip()[:120]
+    item['platform_updated_at'] = str(item.get('platform_updated_at') or '').strip()[:19]
     item['pinned'] = bool(item.get('pinned'))
     if item['pinned']:
         item['pinned_at'] = str(item.get('pinned_at') or '')
@@ -671,7 +697,10 @@ def mark_requirement_online(requirement_id, path=None, online_date=None):
 
     def _apply(item):
         from tools.requirement_workflow import target_status
-        item['status'] = target_status('online', ONLINE_STATUS)
+        new_status = target_status('online', ONLINE_STATUS)
+        if item.get('status') != new_status:
+            item['platform_pending'] = True
+        item['status'] = new_status
         if not str(item.get('actual_release_date') or item.get('actual_online_date') or '').strip():
             item['actual_release_date'] = day
             item['actual_online_date'] = day
@@ -717,6 +746,7 @@ def _requirement_corpus(requirement):
         return str(requirement or '')
     chunks = [
         requirement.get('code', ''),
+        ' '.join(requirement.get('related_codes') or ()),
         requirement.get('title', ''),
         requirement.get('description', ''),
         requirement.get('svn_url', ''),
@@ -878,15 +908,20 @@ def requirement_from_text(text, source_name='直接粘贴', systems=None):
     normalized = str(text or '').strip()
     lines = [re.sub(r'^\s*[#>*\-]+\s*', '', line).strip() for line in normalized.splitlines()]
     lines = [line for line in lines if line]
-    code_match = re.search(r'(?i)\b(?:REQ|DEF|BUG)[-_A-Z0-9]{4,}\b', normalized)
+    codes = extract_requirement_codes(source_name)
+    if not codes:
+        codes = extract_requirement_codes('\n'.join(lines[:12])) or extract_requirement_codes(normalized)
+    primary_code = codes[0] if codes else ''
+    related_codes = codes[1:] if len(codes) > 1 else []
     title = next((line for line in lines[:12] if len(line) <= 80), os.path.splitext(source_name)[0])
-    if code_match and title.casefold() == code_match.group(0).casefold() and len(lines) > 1:
+    if primary_code and title.casefold() == primary_code.casefold() and len(lines) > 1:
         title = lines[1]
     now = datetime.datetime.now().isoformat(timespec='seconds')
     flags = infer_upgrade_flags(normalized)
     seed = normalize_requirement({
         'id': uuid.uuid4().hex,
-        'code': code_match.group(0) if code_match else '',
+        'code': primary_code,
+        'related_codes': related_codes,
         'title': title or '未命名需求',
         'record_kind': 'BUG' if re.search(r'(?i)(?:\bBUG\b|\bDEF[-_]|缺陷|问题单)', normalized) else '需求',
         'description': normalized,
@@ -958,7 +993,9 @@ def _requirement_search_cache_key(requirement) -> str:
         str(requirement.get('source_modified_at') or ''),
         str(requirement.get('title') or ''),
         str(requirement.get('code') or ''),
+        ','.join(requirement.get('related_codes') or ()),
         str(requirement.get('status') or ''),
+        str(requirement.get('platform_note') or ''),
         str(requirement.get('system') or ''),
         str(requirement.get('online_month') or ''),
         str(len(str(requirement.get('description') or ''))),
@@ -974,9 +1011,10 @@ def _requirement_search_parts(requirement) -> tuple[list, list]:
         'code', 'title', 'record_kind', 'category', 'status', 'priority',
         'system', 'owner', 'online_month', 'svn_status',
     )]
+    meta_values.extend(requirement.get('related_codes') or ())
     meta_values.extend(requirement_systems(requirement))
     body_values = [requirement.get(key, '') for key in (
-        'description', 'svn_url', 'local_path', 'dev_local_path', 'svn_revision',
+        'description', 'platform_note', 'svn_url', 'local_path', 'dev_local_path', 'svn_revision',
     )]
     bindings = requirement.get('system_bindings')
     if isinstance(bindings, dict):
@@ -1063,7 +1101,8 @@ def requirement_search_text(requirement):
 
 
 def daily_template(requirement):
-    name = ' '.join(part for part in (requirement.get('code'), requirement.get('title')) if part)
+    code_text = requirement_codes_display(requirement, sep=' / ')
+    name = ' '.join(part for part in (code_text, requirement.get('title')) if part)
     flags = []
     if requirement.get('has_sql') or requirement.get('sql_parts'):
         flags.append('含 SQL')
@@ -1090,6 +1129,14 @@ def requirement_from_working_copy(copy_info, systems=None):
     path = copy_info.get('local_path', '')
     title = os.path.basename(path.rstrip(os.sep)) or copy_info.get('relative_path') or '未命名需求'
     seed = requirement_from_text(title, title, systems=systems)
+    codes = extract_folder_doc_codes(
+        path,
+        doc_names=copy_info.get('doc_names'),
+        extra_texts=(title, copy_info.get('relative_path', '')),
+    )
+    if codes:
+        seed['code'] = codes[0]
+        seed['related_codes'] = codes[1:]
     seed.update({
         'title': title,
         'record_kind': copy_info.get('record_kind', '需求'),
@@ -1132,6 +1179,17 @@ def merge_working_copies(requirements, copies):
                 'file_count': copy_info.get('file_count', existing.get('file_count', 0)),
                 'source_modified_at': copy_info.get('source_modified_at', existing.get('source_modified_at', '')),
             })
+            if not existing.get('related_codes_manual'):
+                discovered = extract_folder_doc_codes(
+                    path,
+                    doc_names=copy_info.get('doc_names'),
+                    extra_texts=(copy_info.get('relative_path', ''),),
+                )
+                if discovered:
+                    if not str(existing.get('code') or '').strip():
+                        existing['code'] = discovered[0]
+                    merged_related = list(existing.get('related_codes') or []) + discovered
+                    existing['related_codes'] = normalize_related_codes(existing.get('code', ''), merged_related)
             actual = valid_iso_date(existing.get('actual_release_date')) or valid_iso_date(existing.get('actual_online_date'))
             existing['online_month'] = (
                 actual[:7]
@@ -1148,3 +1206,132 @@ def merge_working_copies(requirements, copies):
             by_url[url] = item
         added += 1
     return result, added, updated
+
+
+# 匹配 REQ / DEF / BUG 编号：兼容紧跟中文（如 REQ-20261015-0007-SP宁波...）与 & 连接，避免误匹配 REQUEST / DEFAULT 等英文词
+_REQ_CODE_RE = re.compile(
+    r'(?i)(?<![A-Za-z0-9])(?:REQ|DEF|BUG)(?:[-_][A-Za-z0-9]+|[0-9][A-Za-z0-9]*)(?:[-_][A-Za-z0-9]+)*(?![A-Za-z0-9])'
+)
+_CODE_SPLIT_RE = re.compile(r'[&/,，、;；\s]+')
+
+
+def extract_requirement_codes(*texts) -> list[str]:
+    """从目录名、需求文档名或文本中按出现顺序提取去重后的 REQ/DEF/BUG 编号列表。"""
+    found: list[str] = []
+    seen: set[str] = set()
+    for raw in texts:
+        text = str(raw or '').strip()
+        if not text:
+            continue
+        # 跳过 Office 临时锁文件名（~$...）
+        if os.path.basename(text).startswith('~$'):
+            continue
+        for match in _REQ_CODE_RE.finditer(text):
+            token = match.group(0).strip('-_')
+            if len(token) < 7 or not any(ch.isdigit() for ch in token):
+                continue
+            key = token.casefold()
+            if key not in seen:
+                seen.add(key)
+                found.append(token)
+    return found
+
+
+def parse_code_input(raw_text) -> tuple[str, list[str]]:
+    """解析用户输入的编号串：支持单个自定义编号，也支持 A&B / A,B / 含中文的需求文档名自动拆分。"""
+    text = str(raw_text or '').strip()
+    if not text:
+        return '', []
+    extracted = extract_requirement_codes(text)
+    if extracted and (len(extracted) > 1 or re.search(r'[\u4e00-\u9fff]', text)):
+        return extracted[0], extracted[1:]
+    parts: list[str] = []
+    seen: set[str] = set()
+    for part in _CODE_SPLIT_RE.split(text):
+        token = part.strip()
+        if not token:
+            continue
+        key = token.casefold()
+        if key not in seen:
+            seen.add(key)
+            parts.append(token)
+    if not parts:
+        return '', []
+    return parts[0], parts[1:]
+
+
+def normalize_related_codes(primary_code, related_codes) -> list[str]:
+    """规范化关联编号列表：去重、保序并排除主编号本身。"""
+    primary_key = str(primary_code or '').strip().casefold()
+    raw_items = []
+    if isinstance(related_codes, str):
+        first, rest = parse_code_input(related_codes)
+        if first:
+            raw_items.append(first)
+        raw_items.extend(rest)
+    elif isinstance(related_codes, (list, tuple, set)):
+        for entry in related_codes:
+            first, rest = parse_code_input(entry)
+            if first:
+                raw_items.append(first)
+            raw_items.extend(rest)
+    result: list[str] = []
+    seen: set[str] = set()
+    for token in raw_items:
+        clean = str(token or '').strip()
+        if not clean:
+            continue
+        key = clean.casefold()
+        if key == primary_key or key in seen:
+            continue
+        seen.add(key)
+        result.append(clean)
+    return result
+
+
+def requirement_codes(requirement) -> list[str]:
+    """返回需求的全部编号（主编号在前，关联编号依次在后，去重保序）。"""
+    if not isinstance(requirement, dict):
+        return []
+    primary, extra = parse_code_input(requirement.get('code', ''))
+    related = normalize_related_codes(primary, extra + list(requirement.get('related_codes') or []))
+    return ([primary] if primary else []) + related
+
+
+def requirement_codes_display(requirement, sep=' / ', empty='') -> str:
+    """格式化完整编号串（用于详情头部、发版清单、提签、日报与悬停提示）。"""
+    codes = requirement_codes(requirement)
+    return sep.join(codes) if codes else empty
+
+
+def requirement_code_badge(requirement, empty='未编号') -> str:
+    """格式化紧凑编号徽标（用于左侧窄列表，多编号显示为 `主编号 +N`）。"""
+    codes = requirement_codes(requirement)
+    if not codes:
+        return empty
+    if len(codes) == 1:
+        return codes[0]
+    return f'{codes[0]} +{len(codes) - 1}'
+
+
+def extract_folder_doc_codes(folder_path='', doc_names=None, extra_texts=()) -> list[str]:
+    """按目录名 → 目录顶层非临时文档名 → 补充文本顺序提取全部需求编号。"""
+    sources: list[str] = []
+    path = str(folder_path or '').strip()
+    if path:
+        sources.append(os.path.basename(path.rstrip('/\\')))
+    names = list(doc_names) if doc_names is not None else None
+    if names is None and path and os.path.isdir(path):
+        names = []
+        try:
+            with os.scandir(path) as it:
+                for entry in it:
+                    if entry.is_file() and not entry.name.startswith('~$'):
+                        names.append(entry.name)
+        except OSError:
+            names = []
+        names.sort()
+    if names:
+        sources.extend(str(name) for name in names if not os.path.basename(str(name or '')).startswith('~$'))
+    sources.extend(str(t) for t in (extra_texts or ()) if t)
+    return extract_requirement_codes(*sources)

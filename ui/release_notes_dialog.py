@@ -25,6 +25,7 @@ from tools.release_notes import (
 )
 from ui.design_system import apply_button
 from ui.dialog_buttons import clamp_dialog_geometry
+from ui.motion import play_dialog_enter
 
 
 _TAG_STYLE = {
@@ -61,10 +62,10 @@ class ReleaseNotesDialog(QDialog):
         self._selected_index = 0
         self._version_buttons: list[QPushButton] = []
 
-        self.setObjectName('confirm-dialog')
+        self.setObjectName('release-notes-dialog')
         self.setWindowTitle('更新公告' if self._zh else "What's New")
         self.setModal(True)
-        clamp_dialog_geometry(self, 596, 520, min_width=500, min_height=420)
+        clamp_dialog_geometry(self, 608, 540, min_width=510, min_height=440)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 18, 20, 16)
@@ -146,17 +147,17 @@ class ReleaseNotesDialog(QDialog):
             root.addLayout(ver_bar)
 
         # ── 更新亮点滚动区 ──
-        scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setStyleSheet('QScrollArea { background: transparent; border: none; }')
+        self._scroll = QScrollArea(self)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setStyleSheet('QScrollArea { background: transparent; border: none; }')
         self._content_host = QWidget()
         self._content_host.setStyleSheet('background: transparent;')
         self._content_layout = QVBoxLayout(self._content_host)
         self._content_layout.setContentsMargins(0, 2, 4, 2)
         self._content_layout.setSpacing(8)
-        scroll.setWidget(self._content_host)
-        root.addWidget(scroll, 1)
+        self._scroll.setWidget(self._content_host)
+        root.addWidget(self._scroll, 1)
 
         # ── 底部分割线 + 「不再提醒」勾选与按钮 ──
         divider = QFrame(self)
@@ -192,6 +193,7 @@ class ReleaseNotesDialog(QDialog):
         )
         self.mute_all_chk.setChecked(bool(muted_all))
         self.mute_all_chk.toggled.connect(self._on_mute_all_toggled)
+        self._on_mute_all_toggled(bool(muted_all))
         footer.addWidget(self.mute_all_chk)
 
         footer.addStretch(1)
@@ -228,10 +230,10 @@ class ReleaseNotesDialog(QDialog):
                 )
             else:
                 btn.setStyleSheet(
-                    'QPushButton { background-color: #F7F6FC; color: #615D73;'
-                    ' border: 1px solid #E6E2F0; border-radius: 8px;'
+                    'QPushButton { background-color: #FFFFFF; color: #615D73;'
+                    ' border: 1px solid #DFD9F0; border-radius: 8px;'
                     ' padding: 2px 10px; font-size: 11px; font-weight: 500; }'
-                    'QPushButton:hover { background-color: #EFEBF9; color: #262438; }'
+                    'QPushButton:hover { background-color: #EFEBF9; color: #262438; border-color: #C8BCF6; }'
                 )
 
     def _select_release(self, index: int) -> None:
@@ -270,7 +272,7 @@ class ReleaseNotesDialog(QDialog):
             h_desc = str(item.get('desc') or '').strip()
             card = QFrame(self._content_host)
             card.setStyleSheet(
-                'QFrame { background-color: #FDFDFF; border: 1px solid #E6E2F0; border-radius: 12px; }'
+                'QFrame { background-color: #FFFFFF; border: 1px solid #E4DFF5; border-radius: 12px; }'
             )
             cl = QVBoxLayout(card)
             cl.setContentsMargins(14, 10, 14, 10)
@@ -306,6 +308,8 @@ class ReleaseNotesDialog(QDialog):
             self._content_layout.addWidget(card)
 
         self._content_layout.addStretch(1)
+        if hasattr(self, '_scroll'):
+            self._scroll.verticalScrollBar().setValue(0)
 
     def _open_guide(self) -> None:
         self.accept()
@@ -320,6 +324,10 @@ class ReleaseNotesDialog(QDialog):
             mute_all=self.mute_all_chk.isChecked(),
             previous_dismissed=self._previous_dismissed,
         )
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        play_dialog_enter(self)
 
 
 def show_release_notes_dialog(
