@@ -88,6 +88,10 @@ HARNESS_SKILLS_FILE = os.path.join(HARNESS_DIR, 'skills.json')
 AGENT_DIR = os.path.join(CONFIG_DIR, 'agent')
 AGENT_WORKSPACES_DIR = os.path.join(AGENT_DIR, 'workspaces')
 AGENT_INDEX_FILE = os.path.join(AGENT_DIR, 'index.json')
+# AI 代码合并：项目合并规则配置与任务记录（存放于目标工作副本外）
+CODE_MERGE_DIR = os.path.join(CONFIG_DIR, 'code_merge')
+CODE_MERGE_PROJECTS_FILE = os.path.join(CODE_MERGE_DIR, 'projects.json')
+CODE_MERGE_TASKS_DIR = os.path.join(CODE_MERGE_DIR, 'tasks')
 DEFAULT_SETTINGS = {
     'font_size': 12,
     'ui_theme': 'calm',  # calm | black

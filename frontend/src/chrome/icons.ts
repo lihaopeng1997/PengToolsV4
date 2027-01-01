@@ -13,6 +13,7 @@ const ROLE_TO_SYMBOL: Record<string, string> = {
   database: 'i-db',
   chat: 'i-chat',
   requirements: 'i-req',
+  'code-merge': 'i-code-merge',
   release: 'i-rocket',
   'doc-update': 'i-docsync',
   'daily-report': 'i-daily',

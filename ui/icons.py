@@ -32,6 +32,7 @@ ICON_FILES = {
     'check': ('resources', 'check_white.svg'),
     'home': ('resources', 'icons', 'home.svg'),
     'requirements': ('resources', 'icons', 'requirements.svg'),
+    'code-merge': ('resources', 'icons', 'code-merge.svg'),
     'release': ('resources', 'icons', 'release.svg'),
     'doc-update': ('resources', 'icons', 'doc-update.svg'),
     'document-id': ('resources', 'icons', 'document-id.svg'),
@@ -119,6 +120,7 @@ NAV_ICON_BY_INDEX = {
     21: 'database',  # 达梦
     22: 'database',  # Redis
     23: 'database',  # MongoDB
+    24: 'code-merge',  # AI 代码合并
 }
 
 
